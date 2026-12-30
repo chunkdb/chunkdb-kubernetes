@@ -56,10 +56,10 @@ the requests of the operator. It reads Secrets by name and never lists them. */}
 - apiGroups: [""]
   resources: [configmaps]
   verbs: [get, create, update]
-# The operator labels pods. StatefulSets create them.
+# The operator labels pods, and deletes one to start it with other settings. StatefulSets create them.
 - apiGroups: [""]
   resources: [pods]
-  verbs: [get, list, watch, patch]
+  verbs: [get, list, watch, patch, delete]
 - apiGroups: [policy]
   resources: [poddisruptionbudgets]
   verbs: [get, list, watch, create, update, delete]

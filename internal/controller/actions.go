@@ -32,6 +32,10 @@ var actions = map[plan.StepKind]action{
 	plan.StepCreateUsers:     createUsers,
 	plan.StepOpenServices:    openServices,
 	plan.StepAddMember:       changeMembers,
+	plan.StepRemoveMember:    changeMembers,
+	plan.StepReplaceMember:   changeMembers,
+	plan.StepTransfer:        changeMembers,
+	plan.StepDeletePod:       deletePod,
 	plan.StepStopSet:         stopSet,
 	plan.StepDeleteSet:       deleteSet,
 	plan.StepDeleteClaim:     deleteClaim,
@@ -40,22 +44,15 @@ var actions = map[plan.StepKind]action{
 
 // operations has every operation whose steps are all built. The operator does not begin another one, because it would
 // stop in the middle.
-var operations = map[plan.OperationKind]bool{}
+var operations = map[plan.OperationKind]bool{plan.OperationGrow: true, plan.OperationShrink: true, plan.OperationReplace: true}
 
 // unbuilt says for people what a step does that has no action yet.
 var unbuilt = map[plan.StepKind]string{
-	plan.StepResizeClaim:   "raise the size of a volume",
-	plan.StepRunRestore:    "restore a backup",
-	plan.StepDeletePod:     "restart a member",
-	plan.StepTransfer:      "hand over the leadership",
-	plan.StepRemoveMember:  "remove a member",
-	plan.StepReplaceMember: "replace a member",
+	plan.StepResizeClaim: "raise the size of a volume",
+	plan.StepRunRestore:  "restore a backup",
 }
 
 var unbuiltOperations = map[plan.OperationKind]string{
-	plan.OperationGrow:    "add a member to a complete group",
-	plan.OperationShrink:  "remove a member",
-	plan.OperationReplace: "replace a member",
 	plan.OperationRestart: "restart or upgrade a member",
 }
 
@@ -175,6 +172,16 @@ func deleteSet(ctx context.Context, w *work, l *look, s plan.Step) error {
 		return errStale
 	}
 	return w.delete(ctx, set)
+}
+
+// deletePod lets the StatefulSet start a member with its present template. Only a kubelet ends the pod, so it stays
+// while its node does not report. The operator never forces it, because the server may still run.
+func deletePod(ctx context.Context, w *work, l *look, s plan.Step) error {
+	pod := l.pods[s.Member]
+	if pod == nil || string(pod.UID) != s.UID {
+		return errStale
+	}
+	return w.delete(ctx, pod)
 }
 
 func setBudget(ctx context.Context, w *work, l *look, s plan.Step) error {

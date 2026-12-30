@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"sync"
 	"time"
 
@@ -129,6 +130,7 @@ func (m *memory) doubt(readings map[string]server.Reading) {
 // attempt runs something whose failure costs a request each time. After a refusal it does not run again for a while and
 // gives the same problem meanwhile. What only waits for something else runs at every turn.
 func (m *memory) attempt(what string, now time.Time, run func() error) error {
+	maps.DeleteFunc(m.failures, func(_ string, f *failed) bool { return now.Sub(f.until) > 10*longest })
 	last := m.failures[what]
 	if last != nil && now.Before(last.until) {
 		return last.stop

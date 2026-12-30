@@ -1362,7 +1362,9 @@ spec:
                     name:
                       type: string
                     role:
-                      description: Role as the server reports it.
+                      description: Role as the server reports it, or "left" after
+                        the member has left the group. Its volume stays for seven
+                        days then.
                       type: string
                     voter:
                       description: Voter is true while the member has a vote.

@@ -1,0 +1,742 @@
+package plan
+
+import (
+	"fmt"
+	"reflect"
+	"slices"
+	"testing"
+	"time"
+)
+
+var noon = time.Date(2027, 1, 1, 12, 0, 0, 0, time.UTC)
+
+const group = "0123456789abcdef0123456789abcdef"
+
+// scene is an observation that a test case changes.
+type scene struct {
+	want Desired
+	seen Observed
+}
+
+func wanted(members int) Desired {
+	return Desired{Group: "world", Members: members, Image: "v1", Release: Release{2, 0, 0}, Revision: "r1",
+		Soak: 10 * minute, StorageSize: 10}
+}
+
+func empty(members int) *scene {
+	return &scene{want: wanted(members), seen: Observed{Now: noon, Lease: true, Direct: true, Members: map[string]Member{}}}
+}
+
+func node(n int) string { return fmt.Sprintf("world-%d", n) }
+
+// whole is a settled group with the voters 0 to n-1, and 0 leads.
+func whole(n int) *scene {
+	s := empty(n)
+	s.seen.Shared, s.seen.Users, s.seen.Services = true, true, true
+	s.seen.Record = Record{GroupID: group, Configuration: 5, LogVersion: 1, NextMember: n, Members: map[string]MemberRecord{}}
+	if n > 1 {
+		s.seen.Budget = n - 1
+	}
+	if n < 3 {
+		s.seen.Budget = n - n%2
+	}
+	var voters []Peer
+	for i := range n {
+		voters = append(voters, Peer{node(i), "id-" + node(i)})
+	}
+	for i := range n {
+		s.add(node(i))
+		s.seen.Record.Members[node(i)] = MemberRecord{ClaimUID: "claim-" + node(i), Identity: "id-" + node(i), Listed: true, Voter: true}
+	}
+	s.elect(node(0), 3, voters)
+	return s
+}
+
+// add makes the objects of one member.
+func (s *scene) add(name string) {
+	start := Start{GroupID: group, Peers: []string{node(0), node(1), node(2)}}
+	s.seen.Members[name] = Member{
+		Claim: &Claim{UID: "claim-" + name, Size: 10, Labels: Labels{GroupID: group, Identity: "id-" + name, NextMember: s.seen.Record.NextMember}},
+		Set:   &Set{Template: Template{Image: "v1", Revision: "r1", Start: start}},
+		Pod: &Pod{UID: "pod-" + name, Template: Template{Image: "v1", Revision: "r1", Start: start}, Process: ProcessRunning,
+			Started: true, Ready: true, ReadySince: noon.Add(-time.Hour), ProgressAt: noon.Add(-time.Hour)},
+	}
+}
+
+// elect gives every voter the answer that it follows the leader.
+func (s *scene) elect(leader string, term uint64, voters []Peer, learners ...Peer) {
+	for _, p := range append(slices.Clone(voters), learners...) {
+		m, ok := s.seen.Members[p.Name]
+		if !ok {
+			continue
+		}
+		m.Server = &Server{State: ServerMember, GroupID: group, Identity: p.Identity, Term: term, Leader: leader, Fenced: true,
+			Configuration: 5, Voters: voters, Learners: learners, Release: Release{2, 0, 0}, EntryVersion: 1, LogVersion: 1}
+		if p.Name == leader {
+			m.Server.Leads, m.Server.Fenced = true, false
+			for _, o := range append(slices.Clone(voters), learners...) {
+				if o.Name != leader {
+					m.Server.Progress = append(m.Server.Progress, Progress{Name: o.Name, Identity: o.Identity, Connected: true, Lag: 1})
+				}
+			}
+		}
+		s.seen.Members[p.Name] = m
+	}
+}
+
+func (s *scene) peers(names ...string) []Peer {
+	var out []Peer
+	for _, name := range names {
+		out = append(out, Peer{name, "id-" + name})
+	}
+	return out
+}
+
+// away takes a member out of the leader's sight.
+func (s *scene) away(name string) {
+	m := s.seen.Members[name]
+	m.Server = nil
+	if m.Pod != nil {
+		pod := *m.Pod
+		pod.Process, pod.Ready = ProcessUnknown, false
+		m.Pod = &pod
+	}
+	s.seen.Members[name] = m
+	for _, o := range s.seen.Members {
+		if o.Server != nil {
+			for i := range o.Server.Progress {
+				if o.Server.Progress[i].Name == name {
+					o.Server.Progress[i].Connected = false
+				}
+			}
+		}
+	}
+}
+
+func (s *scene) member(name string, change func(*Member)) {
+	m := s.seen.Members[name]
+	if m.Claim != nil {
+		c := *m.Claim
+		m.Claim = &c
+	}
+	if m.Set != nil {
+		c := *m.Set
+		m.Set = &c
+	}
+	if m.Pod != nil {
+		c := *m.Pod
+		m.Pod = &c
+	}
+	change(&m)
+	s.seen.Members[name] = m
+}
+
+func (s *scene) work(op Operation) {
+	op.Since = noon.Add(-minute)
+	s.seen.Record.Operation = &op
+	s.seen.Budget = len(s.seen.Record.Members)
+}
+
+func (s *scene) image(name, revision string, release Release) {
+	s.want.Image, s.want.Revision, s.want.Release = name, revision, release
+}
+
+// updated puts members on the wanted settings.
+func (s *scene) updated(names ...string) {
+	for _, name := range names {
+		s.member(name, func(m *Member) {
+			m.Set.Template.Image, m.Set.Template.Revision = s.want.Image, s.want.Revision
+			m.Pod.Template = m.Set.Template
+		})
+	}
+}
+
+// joined adds world-n as a learner that has caught up.
+func (s *scene) joined(name string, voters int) {
+	s.add(name)
+	s.seen.Record.Members[name] = MemberRecord{ClaimUID: "claim-" + name, Identity: "id-" + name, Listed: true}
+	s.seen.Record.NextMember++
+	var names []string
+	for i := range voters {
+		names = append(names, node(i))
+	}
+	s.elect(node(0), 3, s.peers(names...), s.peers(name)...)
+	for n := range s.seen.Members {
+		s.member(n, func(m *Member) { m.Claim.Labels.NextMember = s.seen.Record.NextMember })
+	}
+}
+
+// founding is a group of three before the first server has answered.
+func founding(claims, sets bool) *scene {
+	s := empty(3)
+	s.seen.Shared = true
+	s.seen.Record = Record{NextMember: 3, Members: map[string]MemberRecord{},
+		Bootstrap: &Bootstrap{Mode: BootstrapCreate, Founder: "world-0", Members: []string{"world-0", "world-1", "world-2"}}}
+	for i := range 3 {
+		name := node(i)
+		s.seen.Record.Members[name] = MemberRecord{}
+		if !claims {
+			continue
+		}
+		s.seen.Record.Members[name] = MemberRecord{ClaimUID: "claim-" + name}
+		m := Member{Claim: &Claim{UID: "claim-" + name, Size: 10}}
+		if sets {
+			t := Template{Image: "v1", Revision: "r1", Start: Start{Create: i == 0, Peers: []string{"world-0", "world-1", "world-2"}}}
+			m.Set = &Set{Template: t}
+			m.Pod = &Pod{UID: "pod-" + name, Template: t, Process: ProcessRunning, ProgressAt: noon}
+			m.Server = &Server{State: ServerWaiting}
+		}
+		s.seen.Members[name] = m
+	}
+	return s
+}
+
+type expect struct {
+	kind   StepKind
+	member string
+	to     string
+	reason Reason
+	decide bool
+	stall  bool
+	also   func(*testing.T, Decision)
+}
+
+// TestRows has the cases of each row of the design.
+func TestRows(t *testing.T) {
+	record := func(check func(Record) bool) func(*testing.T, Decision) {
+		return func(t *testing.T, d Decision) {
+			if d.Step.Record == nil || !check(*d.Step.Record) {
+				t.Errorf("wrong record: %+v", d.Step.Record)
+			}
+		}
+	}
+	operation := func(kind OperationKind, target, successor string) func(*testing.T, Decision) {
+		return record(func(r Record) bool {
+			op := r.Operation
+			return op != nil && op.Kind == kind && op.Target == target && op.Successor == successor && op.Since.Equal(noon)
+		})
+	}
+	cleared := record(func(r Record) bool { return r.Operation == nil })
+	flag := func(create bool) func(*testing.T, Decision) {
+		return func(t *testing.T, d Decision) {
+			if d.Step.Template == nil || d.Step.Template.Start.Create != create {
+				t.Errorf("wrong create flag in %+v", d.Step.Template)
+			}
+		}
+	}
+	upgrade := func(s *scene) { s.image("v2", "r2", Release{2, 1, 0}) }
+
+	rows := []struct {
+		row, name string
+		scene     *scene
+		change    func(*scene)
+		want      expect
+	}{
+		{"Create", "the plan comes first", empty(3), nil, expect{kind: StepWriteRecord, also: record(func(r Record) bool {
+			return r.NextMember == 3 && r.Bootstrap.Mode == BootstrapCreate && r.Bootstrap.Founder == "world-0" && len(r.Bootstrap.Members) == 3
+		})}},
+		{"Create", "then the secrets", founding(false, false), func(s *scene) { s.seen.Shared = false }, expect{kind: StepApplyShared}},
+		{"Create", "then the claims", founding(false, false), nil, expect{kind: StepCreateClaim, member: "world-0"}},
+		{"Create", "their UIDs before any set", founding(true, false), func(s *scene) {
+			s.seen.Record.Members = map[string]MemberRecord{}
+		}, expect{kind: StepWriteRecord, also: record(func(r Record) bool { return r.Members["world-2"].ClaimUID == "claim-world-2" })}},
+		{"Create", "the others start first, without the create flag", founding(true, false), nil, expect{kind: StepApplySet, member: "world-1", also: flag(false)}},
+		{"Create", "the founder gets it when they have answered", founding(true, true), func(s *scene) {
+			s.member("world-0", func(m *Member) { m.Set, m.Pod, m.Server = nil, nil, nil })
+		}, expect{kind: StepApplySet, member: "world-0", also: flag(true)}},
+		{"Create", "not while one is silent", founding(true, true), func(s *scene) {
+			s.member("world-0", func(m *Member) { m.Set, m.Pod, m.Server = nil, nil, nil })
+			s.member("world-2", func(m *Member) { m.Server = nil })
+		}, expect{kind: StepWait, reason: ReasonStarting}},
+		{"Create", "wait for the first answer", founding(true, true), nil, expect{kind: StepWait, reason: ReasonStarting}},
+		{"Create", "the founder has another claim, so the others are asked", founding(true, false), func(s *scene) {
+			s.member("world-0", func(m *Member) { m.Claim.UID = "other" })
+		}, expect{kind: StepApplySet, member: "world-1", also: flag(false)}},
+		{"Create", "the founder is lost and nobody knows a group", founding(true, true), func(s *scene) {
+			s.member("world-0", func(m *Member) { m.Claim.UID = "other" })
+		}, expect{kind: StepWait, reason: ReasonFounderLost, decide: true}},
+		{"Create", "a claim already has a group", founding(true, false), func(s *scene) {
+			s.member("world-1", func(m *Member) { m.Claim.Labels.GroupID = group })
+		}, expect{kind: StepWriteRecord, also: record(func(r Record) bool { return r.GroupID == group })}},
+		{"Create", "note the group ID", founding(true, true), func(s *scene) {
+			s.member("world-0", func(m *Member) { m.Server = &Server{State: ServerMember, GroupID: group} })
+		}, expect{kind: StepWriteRecord, also: record(func(r Record) bool { return r.GroupID == group && r.Bootstrap != nil })}},
+		{"Create", "take the create flag away", founding(true, true), func(s *scene) { s.seen.Record.GroupID = group },
+			expect{kind: StepApplySet, member: "world-0", also: flag(false)}},
+		{"Create", "wait for the votes", whole(3), func(s *scene) {
+			s.seen.Budget = 1
+			s.elect("world-0", 3, s.peers("world-0"), s.peers("world-1", "world-2")...)
+			s.seen.Budget = 0
+			s.seen.Record.Bootstrap = &Bootstrap{Mode: BootstrapCreate, Founder: "world-0", Members: []string{"world-0", "world-1", "world-2"}}
+			for _, name := range []string{"world-1", "world-2"} {
+				m := s.seen.Record.Members[name]
+				m.Voter = false
+				s.seen.Record.Members[name] = m
+			}
+		}, expect{kind: StepWait, reason: ReasonJoining}},
+		{"Create", "then the users", whole(3), func(s *scene) { s.seen.Users = false }, expect{kind: StepCreateUsers}},
+		{"Create", "then the Services", whole(3), func(s *scene) { s.seen.Services = false }, expect{kind: StepOpenServices}},
+
+		{"Resource created again", "find the group on the claims", whole(3), func(s *scene) { s.seen.Record = Record{} },
+			expect{kind: StepWriteRecord, also: record(func(r Record) bool {
+				return r.GroupID == group && r.Bootstrap == nil && r.NextMember == 3 && r.Members["world-1"].ClaimUID == "claim-world-1"
+			})}},
+		{"Resource created again", "start without the create flag", whole(3), func(s *scene) {
+			for i := range 3 {
+				s.member(node(i), func(m *Member) { m.Set, m.Pod, m.Server = nil, nil, nil })
+			}
+		}, expect{kind: StepApplySet, member: "world-0", also: flag(false)}},
+		{"Resource created again", "claims without a group ID", founding(true, false), func(s *scene) { s.seen.Record = Record{} },
+			expect{kind: StepWriteRecord, also: record(func(r Record) bool { return r.Bootstrap.Mode == BootstrapAdopt })}},
+		{"Resource created again", "these start without the flag too", founding(true, false), func(s *scene) {
+			s.seen.Record.Bootstrap.Mode = BootstrapAdopt
+		}, expect{kind: StepApplySet, member: "world-0", also: flag(false)}},
+		{"Resource created again", "nobody has a group", founding(true, true), func(s *scene) {
+			s.seen.Record.Bootstrap.Mode = BootstrapAdopt
+			s.member("world-0", func(m *Member) {
+				m.Set.Template.Start.Create = false
+				m.Pod.Template.Start.Create = false
+			})
+		}, expect{kind: StepWait, reason: ReasonNoGroup, decide: true}},
+		{"Resource created again", "a retired member keeps its number", whole(3), func(s *scene) {
+			s.seen.Record = Record{}
+			s.seen.Members["world-1"] = Member{Claim: s.seen.Members["world-1"].Claim}
+			s.member("world-1", func(m *Member) { m.Claim.Labels.RetiredAt, m.Claim.Labels.NextMember = noon, 8 })
+		}, expect{kind: StepWriteRecord, also: record(func(r Record) bool { return r.NextMember == 8 && !has(r.Members, "world-1") })}},
+
+		{"Grow", "reserve the name first", whole(3), func(s *scene) { s.want.Members = 5 },
+			expect{kind: StepWriteRecord, also: func(t *testing.T, d Decision) {
+				operation(OperationGrow, "world-3", "")(t, d)
+				record(func(r Record) bool { return r.NextMember == 4 })(t, d)
+			}}},
+		{"Grow", "then the claim", whole(3), func(s *scene) {
+			s.want.Members = 5
+			s.work(Operation{Kind: OperationGrow, Target: "world-3"})
+			s.seen.Record.NextMember = 4
+		}, expect{kind: StepCreateClaim, member: "world-3"}},
+		{"Grow", "a voter ends it", whole(3), func(s *scene) {
+			s.want.Members = 5
+			s.work(Operation{Kind: OperationGrow, Target: "world-2"})
+		}, expect{kind: StepWriteRecord, also: cleared}},
+		{"Grow", "a name is not used again", whole(3), func(s *scene) {
+			s.want.Members = 5
+			s.seen.Record.NextMember = 9
+		}, expect{kind: StepWriteRecord, also: operation(OperationGrow, "world-9", "")}},
+
+		{"Grow", "a member that left is no candidate", whole(3), func(s *scene) {
+			s.want.Members = 5
+			s.joined("world-3", 3)
+			s.member("world-3", func(m *Member) { m.Claim.Labels.RetiredAt = noon })
+		}, expect{kind: StepRemoveMember, member: "world-3"}},
+		{"Grow", "a number that a person used is taken", whole(3), func(s *scene) {
+			s.want.Members = 5
+			s.elect("world-0", 3, s.peers("world-0", "world-1", "world-2", "world-7"))
+		}, expect{kind: StepWriteRecord, also: record(func(r Record) bool { return r.NextMember == 8 && r.Members["world-7"].Voter })}},
+
+		{"Shrink", "the highest number leaves", whole(5), func(s *scene) { s.want.Members = 3 },
+			expect{kind: StepWriteRecord, also: operation(OperationShrink, "world-4", "")}},
+		{"Shrink", "one that is down leaves first", whole(5), func(s *scene) {
+			s.want.Members = 3
+			s.away("world-1")
+		}, expect{kind: StepWriteRecord, also: operation(OperationShrink, "world-1", "")}},
+		{"Shrink", "a leader hands over", whole(5), func(s *scene) {
+			s.want.Members = 3
+			s.work(Operation{Kind: OperationShrink, Target: "world-0"})
+		}, expect{kind: StepTransfer, member: "world-0", to: "world-1"}},
+		{"Shrink", "remove", whole(5), func(s *scene) {
+			s.want.Members = 3
+			s.work(Operation{Kind: OperationShrink, Target: "world-4"})
+		}, expect{kind: StepRemoveMember, member: "world-4", also: func(t *testing.T, d Decision) {
+			if d.Step.Leader != "world-0" || d.Step.Configuration != 5 {
+				t.Errorf("the statement does not say what it was decided on: %+v", d.Step)
+			}
+		}}},
+		{"Shrink", "an unlisted member stops", whole(4), func(s *scene) {
+			s.want.Members = 3
+			s.elect("world-0", 3, s.peers("world-0", "world-1", "world-2"))
+			m := s.seen.Record.Members["world-3"]
+			m.Voter = false
+			s.seen.Record.Members["world-3"] = m
+			s.work(Operation{Kind: OperationShrink, Target: "world-3"})
+			s.seen.Budget = 3
+			s.member("world-3", func(m *Member) { m.Server, m.Claim.Labels.RetiredAt = nil, noon })
+		}, expect{kind: StepStopSet, member: "world-3"}},
+		{"Shrink", "one voter lags and the rest is still a majority", whole(4), func(s *scene) {
+			s.want.Members = 3
+			s.seen.Members["world-1"].Server.Term = 2
+			s.seen.Budget = 4
+		}, expect{kind: StepWriteRecord, also: operation(OperationShrink, "world-3", "")}},
+		{"Shrink", "a voter that lags leaves if the group needs the others", whole(5), func(s *scene) {
+			s.want.Members = 3
+			s.seen.Members["world-1"].Server.Term, s.seen.Members["world-2"].Server.Term = 2, 2
+			s.seen.Budget = 5
+		}, expect{kind: StepWriteRecord, also: operation(OperationShrink, "world-2", "")}},
+
+		{"Replace a lost member", "the claim is missing", whole(3), func(s *scene) {
+			s.away("world-1")
+			s.member("world-1", func(m *Member) { m.Claim = nil })
+			s.seen.Budget = 3
+		}, expect{kind: StepWriteRecord, also: operation(OperationReplace, "world-1", "world-3")}},
+		{"Replace a lost member", "the claim is lost", whole(3), func(s *scene) {
+			s.away("world-1")
+			s.member("world-1", func(m *Member) { m.Claim.Lost = true })
+			s.seen.Budget = 3
+		}, expect{kind: StepWriteRecord, also: operation(OperationReplace, "world-1", "world-3")}},
+		{"Replace a lost member", "a volume of somebody else has the name", whole(3), func(s *scene) {
+			s.away("world-1")
+			s.member("world-1", func(m *Member) { m.Claim.UID = "other" })
+			s.seen.Budget = 3
+		}, expect{kind: StepWriteRecord, also: operation(OperationReplace, "world-1", "world-3")}},
+		{"Replace a lost member", "the successor joins as learner", whole(3), func(s *scene) {
+			s.away("world-1")
+			s.member("world-1", func(m *Member) { m.Claim = nil })
+			s.work(Operation{Kind: OperationReplace, Target: "world-1", Successor: "world-3"})
+			s.seen.Record.NextMember = 4
+			s.seen.Record.Members["world-3"] = MemberRecord{ClaimUID: "claim-world-3"}
+			s.seen.Members["world-3"] = Member{Claim: &Claim{UID: "claim-world-3"}}
+			s.seen.Budget = 3
+		}, expect{kind: StepApplySet, member: "world-3", also: func(t *testing.T, d Decision) {
+			if s := d.Step.Template.Start; !s.Learner || s.Create || s.GroupID != group {
+				t.Errorf("wrong start flags %+v", s)
+			}
+		}}},
+		{"Replace a lost member", "swap in one step", whole(3), func(s *scene) {
+			s.joined("world-3", 3)
+			s.away("world-1")
+			s.member("world-1", func(m *Member) { m.Claim = nil })
+			s.work(Operation{Kind: OperationReplace, Target: "world-1", Successor: "world-3"})
+			s.seen.Budget = 3
+		}, expect{kind: StepReplaceMember, member: "world-1", to: "world-3"}},
+		{"Replace a lost member", "not while the others lag", whole(5), func(s *scene) {
+			s.joined("world-5", 5)
+			s.away("world-1")
+			s.member("world-1", func(m *Member) { m.Claim = nil })
+			for _, i := range []int{1, 2, 3} {
+				s.seen.Members["world-0"].Server.Progress[i].Lag = maxLag + 1
+			}
+			s.work(Operation{Kind: OperationReplace, Target: "world-1", Successor: "world-5"})
+			s.seen.Budget = 5
+		}, expect{kind: StepWait, reason: ReasonQuorumAtRisk}},
+		{"Replace a lost member", "an empty server stops first, or it joins again", whole(3), func(s *scene) {
+			s.joined("world-3", 3)
+			s.away("world-1")
+			s.member("world-1", func(m *Member) { m.Replace, m.Server = true, &Server{State: ServerWaiting} })
+			s.work(Operation{Kind: OperationReplace, Target: "world-1", Successor: "world-3"})
+			s.seen.Budget = 3
+		}, expect{kind: StepStopSet, member: "world-1"}},
+		{"Replace a lost member", "another successor if this one is lost too", whole(3), func(s *scene) {
+			s.joined("world-3", 3)
+			s.away("world-1")
+			s.member("world-1", func(m *Member) { m.Claim = nil })
+			s.member("world-3", func(m *Member) { m.Claim.Lost = true })
+			s.work(Operation{Kind: OperationReplace, Target: "world-1", Successor: "world-3"})
+			s.seen.Budget = 3
+		}, expect{kind: StepWriteRecord, also: operation(OperationReplace, "world-1", "world-4")}},
+		{"Replace a lost member", "the only member votes together with its successor", whole(1), func(s *scene) {
+			s.joined("world-3", 1)
+			s.seen.Record.NextMember = 4
+			s.member("world-0", func(m *Member) { m.Replace = true })
+			s.work(Operation{Kind: OperationReplace, Target: "world-0", Successor: "world-3"})
+			s.seen.Budget = 0
+		}, expect{kind: StepAddMember, member: "world-3"}},
+
+		{"Node is dead", "only a report", whole(3), func(s *scene) {
+			s.away("world-1")
+			s.seen.Budget = 3
+		}, expect{kind: StepWait, reason: ReasonMemberAway, also: func(t *testing.T, d Decision) {
+			if len(d.Warnings) != 1 || d.Warnings[0].Reason != ReasonNodeUnknown || d.Warnings[0].Member != "world-1" {
+				t.Errorf("wrong warnings %+v", d.Warnings)
+			}
+		}}},
+		{"Node is dead", "a person asks", whole(3), func(s *scene) {
+			s.away("world-1")
+			s.member("world-1", func(m *Member) { m.Replace = true })
+			s.seen.Budget = 3
+		}, expect{kind: StepWriteRecord, also: operation(OperationReplace, "world-1", "world-3")}},
+
+		{"All volumes of a group lost", "nothing is created", whole(3), func(s *scene) { s.seen.Members = map[string]Member{} },
+			expect{kind: StepWait, reason: ReasonMajorityLost, decide: true}},
+		{"All volumes of a group lost", "two of three", whole(3), func(s *scene) {
+			for i := range 3 {
+				s.away(node(i))
+			}
+			s.member("world-0", func(m *Member) { m.Claim = nil })
+			s.member("world-1", func(m *Member) { m.Claim.Lost = true })
+		}, expect{kind: StepWait, reason: ReasonMajorityLost, decide: true}},
+
+		{"Upgrade, configuration", "followers first", whole(3), upgrade,
+			expect{kind: StepWriteRecord, also: func(t *testing.T, d Decision) {
+				operation(OperationRestart, "world-2", "")(t, d)
+				record(func(r Record) bool { return *r.Update == Update{From: "v1", To: "v2", Reads: 1} })(t, d)
+			}}},
+		{"Upgrade, configuration", "the budget is full before the stop", whole(3), func(s *scene) {
+			upgrade(s)
+			s.work(Operation{Kind: OperationRestart, Target: "world-2"})
+			s.seen.Budget = 2
+		}, expect{kind: StepSetBudget}},
+		{"Upgrade, configuration", "write the template", whole(3), func(s *scene) {
+			upgrade(s)
+			s.work(Operation{Kind: OperationRestart, Target: "world-2"})
+		}, expect{kind: StepApplySet, member: "world-2"}},
+		{"Upgrade, configuration", "delete the pod", whole(3), func(s *scene) {
+			upgrade(s)
+			s.work(Operation{Kind: OperationRestart, Target: "world-2"})
+			s.member("world-2", func(m *Member) { m.Set.Template.Image, m.Set.Template.Revision = "v2", "r2" })
+		}, expect{kind: StepDeletePod, member: "world-2"}},
+		{"Upgrade, configuration", "not while another voter is away", whole(3), func(s *scene) {
+			upgrade(s)
+			s.away("world-1")
+			s.seen.Members["world-1"].Pod.Template.Revision = "r2"
+			s.seen.Members["world-1"].Set.Template.Revision = "r2"
+			s.seen.Budget = 3
+		}, expect{kind: StepWait, reason: ReasonQuorumAtRisk}},
+		{"Upgrade, configuration", "not with a volume that is being deleted", whole(3), func(s *scene) {
+			upgrade(s)
+			s.work(Operation{Kind: OperationRestart, Target: "world-2"})
+			s.member("world-2", func(m *Member) { m.Claim.Deleting = true })
+		}, expect{kind: StepWriteRecord, also: cleared}},
+		{"Upgrade, configuration", "soak before the last", whole(3), func(s *scene) {
+			upgrade(s)
+			s.updated("world-1", "world-2")
+			s.seen.Members["world-1"].Pod.ReadySince = noon.Add(-minute)
+		}, expect{kind: StepWait, reason: ReasonSoak}},
+		{"Upgrade, configuration", "the leader goes last", whole(3), func(s *scene) {
+			upgrade(s)
+			s.updated("world-1", "world-2")
+		}, expect{kind: StepWriteRecord, also: operation(OperationRestart, "world-0", "")}},
+		{"Upgrade, configuration", "the leader hands over", whole(3), func(s *scene) {
+			upgrade(s)
+			s.updated("world-1", "world-2")
+			s.work(Operation{Kind: OperationRestart, Target: "world-0"})
+			s.seen.Members["world-0"].Server.Progress[0].Lag = maxLag + 1
+			s.seen.Members["world-1"].Pod.Ready = false
+		}, expect{kind: StepWriteRecord, also: cleared}},
+		{"Upgrade, configuration", "only a healthy voter takes over", whole(5), func(s *scene) {
+			upgrade(s)
+			s.updated("world-1", "world-2", "world-3", "world-4")
+			s.work(Operation{Kind: OperationRestart, Target: "world-0"})
+			s.seen.Members["world-0"].Server.Progress[0].Lag = maxLag + 1
+		}, expect{kind: StepTransfer, member: "world-0", to: "world-2"}},
+		{"Upgrade, configuration", "the only member just restarts", whole(1), func(s *scene) {
+			upgrade(s)
+			s.work(Operation{Kind: OperationRestart, Target: "world-0"})
+			s.seen.Budget = 0
+		}, expect{kind: StepApplySet, member: "world-0"}},
+		{"Upgrade, configuration", "a difference in the peers restarts nobody", whole(3), func(s *scene) {
+			s.member("world-1", func(m *Member) { m.Set.Template.Start.Peers = []string{"world-1", "world-7"} })
+		}, expect{kind: StepNone, reason: ReasonSettled}},
+
+		{"Rollback", "the broken member goes first", whole(3), func(s *scene) {
+			s.image("v2", "r2", Release{2, 1, 0})
+			s.updated("world-1")
+			s.away("world-1")
+			s.image("v1", "r3", Release{2, 0, 0})
+			s.seen.Record.Update = &Update{From: "v1", To: "v2", Reads: 1}
+			s.seen.Budget = 3
+		}, expect{kind: StepWriteRecord, also: operation(OperationRestart, "world-1", "")}},
+		{"Rollback", "possible while the log has nothing new", whole(3), func(s *scene) {
+			s.image("v2", "r2", Release{2, 1, 0})
+			s.updated("world-0", "world-1", "world-2")
+			s.image("v1", "r3", Release{2, 0, 0})
+			s.seen.Record.Update = &Update{From: "v1", To: "v2", Reads: 1}
+		}, expect{kind: StepWriteRecord, also: operation(OperationRestart, "world-2", "")}},
+		{"Rollback", "refused after that", whole(3), func(s *scene) {
+			s.image("v2", "r2", Release{2, 1, 0})
+			s.updated("world-0", "world-1", "world-2")
+			s.image("v1", "r3", Release{2, 0, 0})
+			s.seen.Record.Update = &Update{From: "v1", To: "v2", Reads: 1}
+			s.seen.Record.LogVersion = 2
+		}, expect{kind: StepWait, reason: ReasonRollbackRefused}},
+		{"Rollback", "an older version that nobody ran", whole(3), func(s *scene) { s.image("v0", "r0", Release{1, 9, 0}) },
+			expect{kind: StepWait, reason: ReasonDowngradeRefused}},
+
+		{"Failed upgrade", "stop after half an hour", whole(3), func(s *scene) {
+			upgrade(s)
+			s.updated("world-2")
+			s.away("world-2")
+			s.work(Operation{Kind: OperationRestart, Target: "world-2"})
+			s.seen.Record.Operation.Since = noon.Add(-time.Hour)
+		}, expect{kind: StepWait, reason: ReasonStalled, stall: true}},
+		{"Failed upgrade", "not while its phase moves", whole(3), func(s *scene) {
+			upgrade(s)
+			s.updated("world-2")
+			s.away("world-2")
+			s.work(Operation{Kind: OperationRestart, Target: "world-2"})
+			s.seen.Record.Operation.Since = noon.Add(-time.Hour)
+			s.seen.Members["world-2"].Pod.ProgressAt = noon.Add(-minute)
+		}, expect{kind: StepWait, reason: ReasonStarting}},
+		{"Failed upgrade", "another image starts from the present state", whole(3), func(s *scene) {
+			upgrade(s)
+			s.updated("world-2")
+			s.away("world-2")
+			s.work(Operation{Kind: OperationRestart, Target: "world-2"})
+			s.image("v3", "r3", Release{2, 1, 1})
+		}, expect{kind: StepApplySet, member: "world-2"}},
+
+		{"Failed upgrade", "without a leader only what does not run is repaired", whole(3), func(s *scene) {
+			upgrade(s)
+			for i := range 3 {
+				s.away(node(i))
+			}
+			s.member("world-1", func(m *Member) { m.Pod.Process = ProcessStopped })
+		}, expect{kind: StepApplySet, member: "world-1"}},
+		{"Failed upgrade", "a silent member may still vote", whole(3), func(s *scene) {
+			upgrade(s)
+			for i := range 3 {
+				s.away(node(i))
+			}
+		}, expect{kind: StepWait, reason: ReasonNoLeader}},
+
+		{"Failed upgrade", "a server that hangs is repaired after half an hour", whole(3), func(s *scene) {
+			upgrade(s)
+			for i := range 3 {
+				s.away(node(i))
+			}
+			s.member("world-1", func(m *Member) { m.Pod.Process, m.Pod.Started = ProcessRunning, false })
+		}, expect{kind: StepApplySet, member: "world-1"}},
+		{"Failed upgrade", "not while another member follows a leader", whole(3), func(s *scene) {
+			upgrade(s)
+			s.away("world-0")
+			s.away("world-1")
+			s.member("world-1", func(m *Member) { m.Pod.Process, m.Pod.Started = ProcessRunning, false })
+		}, expect{kind: StepWait, reason: ReasonNoLeader}},
+
+		// The backup job does the work of the next two rows. A settled group
+		// gets no step, whatever its backups are.
+		{"Scheduled backup", "no step", whole(3), nil, expect{kind: StepNone, reason: ReasonSettled}},
+		{"Retention", "no step", whole(1), nil, expect{kind: StepNone, reason: ReasonSettled}},
+
+		{"Restore into a new group", "the plan says so", empty(3), func(s *scene) { s.want.RestoreFrom = "b" },
+			expect{kind: StepWriteRecord, also: record(func(r Record) bool { return r.Bootstrap.Mode == BootstrapRestore })}},
+		{"Restore into a new group", "never over other volumes", whole(3), func(s *scene) {
+			s.want.RestoreFrom = "b"
+			s.seen.Record = Record{}
+		}, expect{kind: StepWait, reason: ReasonVolumesExist, decide: true}},
+		{"Restore into a new group", "the job runs before any server", founding(true, false), func(s *scene) {
+			s.want.RestoreFrom = "b"
+			s.seen.Record.Bootstrap.Mode = BootstrapRestore
+		}, expect{kind: StepRunRestore, member: "world-0"}},
+		{"Restore into a new group", "wait for the job", founding(true, false), func(s *scene) {
+			s.want.RestoreFrom, s.seen.Restore = "b", JobRunning
+			s.seen.Record.Bootstrap.Mode = BootstrapRestore
+		}, expect{kind: StepWait, reason: ReasonRestoring}},
+		{"Restore into a new group", "the job failed", founding(true, false), func(s *scene) {
+			s.want.RestoreFrom, s.seen.Restore = "b", JobFailed
+			s.seen.Record.Bootstrap.Mode = BootstrapRestore
+		}, expect{kind: StepWait, reason: ReasonRestoreFailed, decide: true}},
+		{"Restore into a new group", "note that it is done", founding(true, false), func(s *scene) {
+			s.want.RestoreFrom, s.seen.Restore = "b", JobDone
+			s.seen.Record.Bootstrap.Mode = BootstrapRestore
+		}, expect{kind: StepWriteRecord, also: record(func(r Record) bool { return r.Bootstrap.Restored })}},
+		{"Restore into a new group", "then create as usual", founding(true, false), func(s *scene) {
+			s.want.RestoreFrom = "b"
+			s.seen.Record.Bootstrap.Mode, s.seen.Record.Bootstrap.Restored = BootstrapRestore, true
+		}, expect{kind: StepApplySet, member: "world-1", also: flag(false)}},
+
+		{"Operator down", "go on with the noted work", whole(3), func(s *scene) {
+			s.work(Operation{Kind: OperationRestart, Target: "world-2"})
+		}, expect{kind: StepWriteRecord, also: cleared}},
+		{"API server down", "no step without a lease", whole(3), func(s *scene) {
+			upgrade(s)
+			s.seen.Lease = false
+		}, expect{kind: StepWait, reason: ReasonNoLease}},
+		{"API server down", "no step from a cache", whole(3), func(s *scene) {
+			upgrade(s)
+			s.seen.Direct = false
+		}, expect{kind: StepRefresh}},
+
+		{"Volumes", "a drain that hangs on an unready pod", whole(3), func(s *scene) {
+			s.away("world-1")
+			s.seen.Members["world-1"].Pod.Evict = true
+			s.seen.Budget = 3
+		}, expect{kind: StepWriteRecord, also: record(func(r Record) bool { return r.Operation.PodUID == "pod-world-1" })}},
+		{"Volumes", "raise the size", whole(3), func(s *scene) { s.want.StorageSize = 20 },
+			expect{kind: StepResizeClaim, member: "world-0"}},
+		{"Volumes", "the storage cannot grow", whole(1), func(s *scene) {
+			s.want.StorageSize = 20
+			s.seen.Members["world-0"].Claim.Fixed = true
+		}, expect{kind: StepNone, reason: ReasonSettled, also: func(t *testing.T, d Decision) {
+			if len(d.Warnings) != 1 || d.Warnings[0].Reason != ReasonVolumeFixed {
+				t.Errorf("wrong warnings %+v", d.Warnings)
+			}
+		}}},
+		{"Volumes", "another class needs new members", whole(3), func(s *scene) { s.want.StorageClass = "fast" },
+			expect{kind: StepWriteRecord, also: operation(OperationReplace, "world-0", "world-3")}},
+		{"Volumes", "a former member keeps its volume for seven days", whole(3), func(s *scene) {
+			s.seen.Record.Members["world-3"] = MemberRecord{ClaimUID: "claim-world-3", Listed: true}
+			s.seen.Record.NextMember = 4
+			s.seen.Members["world-3"] = Member{Claim: &Claim{UID: "claim-world-3", Labels: Labels{RetiredAt: noon.Add(-6 * 24 * time.Hour)}}}
+			for i := range 3 {
+				s.seen.Members[node(i)].Claim.Labels.NextMember = 4
+			}
+		}, expect{kind: StepNone, reason: ReasonSettled}},
+		{"Volumes", "and loses it then", whole(3), func(s *scene) {
+			s.seen.Record.Members["world-3"] = MemberRecord{ClaimUID: "claim-world-3", Listed: true}
+			s.seen.Record.NextMember = 4
+			s.seen.Members["world-3"] = Member{Claim: &Claim{UID: "claim-world-3", Labels: Labels{RetiredAt: noon.Add(-7 * 24 * time.Hour)}}}
+			for i := range 3 {
+				s.seen.Members[node(i)].Claim.Labels.NextMember = 4
+			}
+		}, expect{kind: StepDeleteClaim, member: "world-3"}},
+
+		{"Delete", "the volumes stay by default", whole(3), func(s *scene) { s.want.Deleted = true }, expect{kind: StepRemoveFinalizer}},
+		{"Delete", "they get their notes first", whole(3), func(s *scene) {
+			s.want.Deleted = true
+			s.seen.Members["world-2"].Claim.Labels = Labels{}
+		}, expect{kind: StepLabelClaim, member: "world-2"}},
+		{"Delete", "servers stop before volumes go", whole(3), func(s *scene) { s.want.Deleted, s.want.DeleteVolumes = true, true },
+			expect{kind: StepStopSet, member: "world-0"}},
+
+		{"Contradiction", "two leaders in different terms", whole(3), func(s *scene) {
+			upgrade(s)
+			// world-2 leads the newer term with the vote of world-1. The old
+			// leader does not know it yet.
+			for _, name := range []string{"world-1", "world-2"} {
+				s.seen.Members[name].Server.Term, s.seen.Members[name].Server.Leader = 4, "world-2"
+			}
+			new := s.seen.Members["world-2"].Server
+			new.Leads, new.Fenced = true, false
+			new.Progress = []Progress{{Name: "world-1", Identity: "id-world-1", Connected: true}, {Name: "world-0", Identity: "id-world-0"}}
+			s.seen.Budget = 3
+		}, expect{kind: StepWriteRecord, also: operation(OperationRestart, "world-0", "")}},
+		{"Contradiction", "a leader that nobody confirms", whole(3), func(s *scene) {
+			upgrade(s)
+			s.seen.Members["world-1"].Server.Term, s.seen.Members["world-2"].Server.Term = 4, 4
+		}, expect{kind: StepWait, reason: ReasonNoLeader}},
+		{"Contradiction", "a member list that is older than the record", whole(3), func(s *scene) {
+			upgrade(s)
+			s.seen.Record.Configuration = 6
+		}, expect{kind: StepWait, reason: ReasonNoLeader}},
+		{"Contradiction", "volumes of two groups", whole(3), func(s *scene) {
+			s.seen.Members["world-2"].Claim.Labels.GroupID = "another"
+		}, expect{kind: StepWait, reason: ReasonTwoGroups, decide: true}},
+		{"Contradiction", "the members change", whole(3), func(s *scene) {
+			upgrade(s)
+			s.seen.Members["world-0"].Server.Incoming = s.peers("world-0", "world-1")
+		}, expect{kind: StepWait, reason: ReasonJointChange}},
+	}
+	for _, row := range rows {
+		t.Run(row.row+"/"+row.name, func(t *testing.T) {
+			if row.change != nil {
+				row.change(row.scene)
+			}
+			before := fmt.Sprintf("%#v", row.scene.seen.Record)
+			d := Next(row.scene.want, row.scene.seen)
+			if after := fmt.Sprintf("%#v", row.scene.seen.Record); after != before {
+				t.Errorf("Next changed its argument\n%s\n%s", before, after)
+			}
+			w := row.want
+			if d.Step.Kind != w.kind || w.member != "" && d.Step.Member != w.member || w.to != "" && d.Step.To != w.to ||
+				w.reason != "" && d.Reason != w.reason || d.NeedsDecision != w.decide || d.Stalled != w.stall {
+				t.Fatalf("got %s %s %s, reason %s (%s), decision %v, stalled %v",
+					d.Step.Kind, d.Step.Member, d.Step.To, d.Reason, d.Message, d.NeedsDecision, d.Stalled)
+			}
+			if w.also != nil {
+				w.also(t, d)
+			}
+			if again := Next(row.scene.want, row.scene.seen); !reflect.DeepEqual(again, d) {
+				t.Errorf("the same observation gives another step: %+v", again.Step)
+			}
+		})
+	}
+}

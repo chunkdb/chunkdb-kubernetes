@@ -1,0 +1,878 @@
+package plan
+
+import (
+	"fmt"
+	"maps"
+	"math/rand/v2"
+	"slices"
+	"strings"
+	"time"
+)
+
+// This file simulates the cluster around the group: the API server with
+// versions and old answers, nodes, volumes, pods, and people who interfere.
+
+type nodeState int
+
+const (
+	nodeUp nodeState = iota
+	// nodeCut runs its servers, but nobody can reach them.
+	nodeCut
+	nodeDead
+)
+
+type simPod struct {
+	uid, name, claim     string
+	node                 int // -1 while no node has room
+	template             Template
+	deleting, evict      bool
+	started, ready, hung bool
+	readySince, progress time.Time
+	proc                 *proc
+}
+
+type snapshot struct {
+	want     Desired
+	seen     Observed
+	versions map[string]int
+	facts    facts
+}
+
+type violation struct{ check, text string }
+
+type world struct {
+	rnd  *rand.Rand
+	next func(Desired, Observed) Decision
+	// mild histories never have two failures at once.
+	mild bool
+	now  time.Time
+	want Desired
+
+	exists   bool
+	rec      Record
+	versions map[string]int
+	claims   map[string]*Claim
+	sets     map[string]*Set
+	pods     map[string]*simPod
+	replace  map[string]bool
+	budget   int
+	shared   bool
+	users    bool
+	services bool
+	job      JobState
+	nodes    []nodeState
+	deaf     map[string]bool // members that only the operator cannot reach
+
+	disks map[string]*disk
+	acked *entry
+	// remade is true if the present group began on a wiped disk.
+	remade bool
+	// served holds the claim that each name started a server on.
+	served map[string]string
+	// hurt holds the voters that the operator stopped and that are not back.
+	hurt map[string]bool
+
+	history    []snapshot
+	ids        int
+	violations []violation
+	trace      []string
+	steps      map[StepKind]int
+	reasons    map[Reason]int
+	last       Decision
+}
+
+func newWorld(seed uint64, next func(Desired, Observed) Decision) *world {
+	w := &world{
+		rnd: rand.New(rand.NewPCG(seed, 489)), next: next,
+		now:      time.Date(2027, 1, 1, 0, 0, 0, 0, time.UTC),
+		versions: map[string]int{}, claims: map[string]*Claim{}, sets: map[string]*Set{},
+		pods: map[string]*simPod{}, replace: map[string]bool{}, deaf: map[string]bool{},
+		disks: map[string]*disk{}, served: map[string]string{}, hurt: map[string]bool{},
+		steps: map[StepKind]int{}, reasons: map[Reason]int{}, exists: true,
+	}
+	w.mild = w.chance(60)
+	w.nodes = make([]nodeState, 5+w.rnd.IntN(5))
+	w.want = Desired{Group: "world", Members: []int{1, 3, 3, 3, 5}[w.rnd.IntN(5)], StorageClass: "a", StorageSize: 10,
+		Soak: 10 * minute, DeleteVolumes: w.chance(20)}
+	w.setImage([]string{"v1", "v2"}[w.rnd.IntN(2)])
+	if w.chance(15) {
+		w.want.RestoreFrom = "backup"
+	}
+	return w
+}
+
+func (w *world) chance(percent int) bool { return w.rnd.IntN(100) < percent }
+
+func (w *world) id(kind string) string {
+	w.ids++
+	return fmt.Sprintf("%s%d", kind, w.ids)
+}
+
+func (w *world) log(format string, a ...any) {
+	w.trace = append(w.trace, w.now.Format("01-02 15:04 ")+fmt.Sprintf(format, a...))
+}
+
+func (w *world) fail(check, format string, a ...any) {
+	text := fmt.Sprintf(format, a...)
+	w.log("VIOLATION of %s: %s", check, text)
+	w.violations = append(w.violations, violation{check, text})
+}
+
+func (w *world) setImage(name string) {
+	w.want.Image, w.want.Release = name, images[name].release
+	w.want.Revision = w.id(name + "-r")
+}
+
+func sorted[V any](m map[string]V) []string { return slices.Sorted(maps.Keys(m)) }
+
+func (w *world) pick(names []string) string {
+	if len(names) == 0 {
+		return ""
+	}
+	return names[w.rnd.IntN(len(names))]
+}
+
+// answers is true if the operator can talk to the server of a pod.
+func (w *world) answers(p *simPod) bool {
+	return p != nil && p.proc != nil && p.node >= 0 && w.nodes[p.node] == nodeUp && !w.deaf[p.name]
+}
+
+// kubelets moves pods and volumes one step on.
+func (w *world) kubelets() {
+	for _, name := range sorted(w.pods) {
+		p := w.pods[name]
+		up := p.node < 0 || w.nodes[p.node] == nodeUp
+		c := w.claims[name]
+		if set := w.sets[name]; set == nil || set.Stopped {
+			p.deleting = true
+		}
+		if p.node >= 0 && w.nodes[p.node] == nodeDead || up && c != nil && c.Lost {
+			p.proc = nil
+		}
+		if p.deleting && up {
+			w.log("pod %s of %s is gone", p.uid, name)
+			delete(w.pods, name)
+		}
+	}
+	for _, name := range sorted(w.claims) {
+		if c := w.claims[name]; c.Deleting && (w.pods[name] == nil || w.pods[name].claim != c.UID) {
+			w.log("volume %s of %s is gone", c.UID, name)
+			delete(w.claims, name)
+			delete(w.disks, c.UID)
+			w.versions["claim/"+name]++
+		}
+	}
+	for _, name := range sorted(w.sets) {
+		set, c := w.sets[name], w.claims[name]
+		if set.Stopped || w.pods[name] != nil || c == nil || c.Deleting {
+			continue
+		}
+		w.pods[name] = &simPod{uid: w.id("pod"), name: name, node: -1, claim: c.UID, template: set.Template, progress: w.now}
+	}
+	for _, name := range sorted(w.pods) {
+		p, c := w.pods[name], w.claims[name]
+		if p.deleting || c == nil || c.Lost {
+			continue
+		}
+		if p.node < 0 {
+			used := map[int]bool{}
+			for _, o := range w.pods {
+				used[o.node] = true
+			}
+			for n := range w.nodes {
+				if w.nodes[n] == nodeUp && !used[n] {
+					p.node, p.progress = n, w.now
+					break
+				}
+			}
+		}
+		if p.node < 0 || w.nodes[p.node] != nodeUp || p.proc != nil || p.hung {
+			continue
+		}
+		w.boot(p, c)
+	}
+}
+
+func (w *world) boot(p *simPod, c *Claim) {
+	if w.job == JobRunning || w.want.RestoreFrom != "" && w.job == JobFailed {
+		w.fail("restore", "%s starts while the backup is not restored", p.name)
+	}
+	image := images[p.template.Image]
+	d := w.disks[c.UID]
+	switch {
+	case image.broken == "hang":
+		p.hung = true
+		return
+	case image.broken == "crash" || d.last != nil && image.reads < d.last.version:
+		return
+	}
+	w.served[p.name] = c.UID
+	p.started, p.ready, p.progress = false, false, w.now
+	p.proc = &proc{name: p.name, pod: p, disk: d}
+}
+
+// probes moves the results of the probes.
+func (w *world) probes() {
+	l := w.leader()
+	for _, name := range sorted(w.pods) {
+		p := w.pods[name]
+		ready := false
+		if p.proc != nil && w.nodes[p.node] == nodeUp && l != nil && w.reach(l, p.proc) && p.proc.disk.member() &&
+			l.disk.last.cfg.lists(p.proc.disk.id) && p.proc.leader == l.name {
+			ready = l.disk.last.at()-p.proc.disk.last.at() <= 2
+		}
+		if ready && !p.ready {
+			p.readySince, p.progress = w.now, w.now
+		}
+		p.started, p.ready = p.started && p.proc != nil || ready, ready
+	}
+	facts := w.facts()
+	for name := range w.hurt {
+		if facts.healthy[name] || !slices.Contains(facts.voters, name) {
+			delete(w.hurt, name)
+		}
+	}
+}
+
+// observe builds what an exact observer sees now.
+func (w *world) observe() snapshot {
+	o := Observed{
+		Now: w.now, Lease: true, Record: w.rec, Shared: w.shared, Users: w.users, Services: w.services,
+		Budget: w.budget, Restore: w.job, Members: map[string]Member{},
+	}
+	names := map[string]bool{}
+	for _, keys := range [][]string{sorted(w.claims), sorted(w.sets), sorted(w.pods)} {
+		for _, name := range keys {
+			names[name] = true
+		}
+	}
+	for name := range names {
+		m := Member{Replace: w.replace[name]}
+		if c := w.claims[name]; c != nil {
+			v := *c
+			m.Claim = &v
+		}
+		if s := w.sets[name]; s != nil {
+			v := *s
+			m.Set = &v
+		}
+		if p := w.pods[name]; p != nil {
+			v := &Pod{UID: p.uid, Template: p.template, Started: p.started, Ready: p.ready, ReadySince: p.readySince,
+				ProgressAt: p.progress, Deleting: p.deleting, Evict: p.evict}
+			switch {
+			case p.node >= 0 && w.nodes[p.node] != nodeUp:
+				v.Process, v.Ready = ProcessUnknown, false
+			case p.proc != nil || p.hung:
+				v.Process = ProcessRunning
+			default:
+				v.Process = ProcessStopped
+			}
+			m.Pod = v
+			if w.answers(p) {
+				m.Server = p.proc.answer()
+			}
+		}
+		o.Members[name] = m
+	}
+	return snapshot{want: w.want, seen: o, versions: maps.Clone(w.versions), facts: w.facts()}
+}
+
+// mix builds an observation whose parts come from different moments.
+func (w *world) mix(from []snapshot) snapshot {
+	one := func() snapshot { return from[w.rnd.IntN(len(from))] }
+	base := one()
+	out := snapshot{want: base.want, seen: base.seen, versions: map[string]int{}}
+	res := one()
+	out.want, out.seen.Record, out.versions["resource"] = res.want, res.seen.Record, res.versions["resource"]
+	out.seen.Budget = one().seen.Budget
+	out.seen.Now = from[len(from)-1].seen.Now
+	names := map[string]bool{}
+	for _, s := range from {
+		for name := range s.seen.Members {
+			names[name] = true
+		}
+	}
+	out.seen.Members = map[string]Member{}
+	for _, name := range sorted(names) {
+		a, b, c, d := one(), one(), one(), one()
+		m := Member{Claim: a.seen.Members[name].Claim, Set: b.seen.Members[name].Set, Pod: c.seen.Members[name].Pod,
+			Server: d.seen.Members[name].Server, Replace: b.seen.Members[name].Replace}
+		out.versions["claim/"+name], out.versions["set/"+name] = a.versions["claim/"+name], b.versions["set/"+name]
+		if m != (Member{}) {
+			out.seen.Members[name] = m
+		}
+	}
+	return out
+}
+
+// operator runs one step of the operator. The operator can stop at any
+// point, and the world can change between the observation and the action.
+func (w *world) operator(calm bool) {
+	if !w.exists {
+		return
+	}
+	w.history = append(w.history, w.observe())
+	if len(w.history) > 6 {
+		w.history = w.history[1:]
+	}
+	seen := w.mix(w.history)
+	if calm {
+		seen = w.history[len(w.history)-1]
+	}
+	d := w.ask(seen)
+	if d.Step.Kind != StepRefresh {
+		if d.Step.Kind.acts() {
+			w.fail("told", "%s from a cache", d.Step.Kind)
+		}
+		return
+	}
+	window := []snapshot{w.observe()}
+	if !calm && w.chance(15) {
+		w.disturb()
+		window = append(window, w.observe())
+	}
+	seen = w.mix(window)
+	seen.seen.Direct = true
+	d = w.ask(seen)
+	if !d.Step.Kind.acts() {
+		return
+	}
+	w.judge(d.Step, window)
+	switch {
+	case calm:
+		w.run(d.Step, seen.versions)
+	case w.chance(5):
+		w.log("the operator stops before the step")
+	default:
+		if w.chance(10) {
+			w.disturb()
+		}
+		w.run(d.Step, seen.versions)
+		if w.chance(15) {
+			w.log("the operator repeats the step")
+			w.run(d.Step, seen.versions)
+		}
+	}
+}
+
+func (w *world) ask(s snapshot) Decision {
+	d := w.next(s.want, s.seen)
+	w.last = d
+	w.steps[d.Step.Kind]++
+	w.reasons[d.Reason]++
+	if d.Reason == "" || d.Message == "" {
+		w.fail("told", "%s without a reason", d.Step.Kind)
+	}
+	if s.seen.Direct || d.Step.Kind != StepRefresh {
+		w.log("%s %s %s %s: %s", d.Step.Kind, d.Step.Member, d.Step.To, d.Reason, d.Message)
+	}
+	return d
+}
+
+// run carries out a step as the controller would. A change of an object that
+// has moved since the observation has no effect.
+func (w *world) run(s Step, seen map[string]int) {
+	fresh := func(key string) bool { return w.versions[key] == seen[key] }
+	claim, set, pod := w.claims[s.Member], w.sets[s.Member], w.pods[s.Member]
+	ck, sk := "claim/"+s.Member, "set/"+s.Member
+	if !w.exists {
+		return
+	}
+	switch s.Kind {
+	case StepWriteRecord:
+		if fresh("resource") {
+			w.rec = *s.Record
+			if b := w.rec.Bootstrap; b != nil && b.Mode != BootstrapAdopt && len(w.disks) == 0 {
+				w.served, w.users, w.replace = map[string]string{}, false, map[string]bool{}
+				w.acked = nil
+			}
+			w.versions["resource"]++
+		}
+	case StepApplyShared:
+		w.shared = true
+	case StepCreateClaim:
+		if claim == nil {
+			c := *s.Claim
+			c.UID = w.id("claim")
+			w.claims[s.Member], w.disks[c.UID] = &c, &disk{}
+			w.versions[ck]++
+			if uid := w.served[s.Member]; uid != "" {
+				w.fail("name", "%s had a server on %s and gets another volume", s.Member, uid)
+			}
+		}
+	case StepLabelClaim, StepResizeClaim, StepDeleteClaim:
+		if claim == nil || claim.UID != s.UID || !fresh(ck) {
+			return
+		}
+		w.versions[ck]++
+		switch s.Kind {
+		case StepLabelClaim:
+			claim.Labels = *s.Labels
+		case StepResizeClaim:
+			claim.Size = s.Claim.Size
+		default:
+			claim.Deleting = true
+		}
+	case StepRunRestore:
+		if claim != nil && claim.UID == s.UID && w.job == JobNone {
+			w.job = JobRunning
+			if w.disks[claim.UID].group != "" {
+				w.fail("restore", "the restore runs over a member")
+			}
+		}
+	case StepApplySet:
+		if set == nil || fresh(sk) {
+			w.sets[s.Member] = &Set{Template: *s.Template}
+			w.versions[sk]++
+		}
+	case StepStopSet:
+		if set != nil && fresh(sk) {
+			w.sets[s.Member] = &Set{Template: set.Template, Stopped: true}
+			w.versions[sk]++
+		}
+	case StepDeleteSet:
+		if set != nil && fresh(sk) {
+			delete(w.sets, s.Member)
+			w.versions[sk]++
+		}
+	case StepDeletePod:
+		if pod != nil && pod.uid == s.UID {
+			w.stop(pod)
+			if f := w.facts(); slices.Contains(f.voters, s.Member) {
+				w.hurt[s.Member] = true
+			}
+		}
+	case StepSetBudget:
+		w.budget = s.MinAvailable
+	case StepOpenServices:
+		w.services = true
+	case StepRemoveFinalizer:
+		w.exists, w.services = false, false
+		w.sets = map[string]*Set{}
+		for name := range w.versions {
+			w.versions[name]++
+		}
+	default:
+		if err := w.statement(s); err != nil {
+			w.log("refused: %v", err)
+		}
+	}
+}
+
+// stop ends the process of a pod if its node is there.
+func (w *world) stop(p *simPod) {
+	p.deleting = true
+	if p.node < 0 || w.nodes[p.node] == nodeUp {
+		p.proc = nil
+	}
+}
+
+// facts is the truth that the checks need.
+type facts struct {
+	leader           string
+	voters, incoming []string
+	identity         map[string]string
+	up, healthy      map[string]bool
+	claim            map[string]Claim
+	identityOf       map[string]string // claim UID to identity
+	hurt             []string
+	budget           int
+	groups           map[string]string // claim UID to group
+	deleted          bool
+}
+
+// config returns the newest member list. It is the committed one, unless a disk
+// has a newer list on top of it.
+func (w *world) config() *config {
+	best := w.acked
+	for _, uid := range sorted(w.disks) {
+		d := w.disks[uid]
+		if best != nil && d.last.at() > best.index && d.last.contains(w.acked) && (best == w.acked || d.last.term > best.term) {
+			best = d.last
+		}
+	}
+	if best == nil {
+		return nil
+	}
+	return best.cfg
+}
+
+func (w *world) facts() facts {
+	f := facts{up: map[string]bool{}, healthy: map[string]bool{}, claim: map[string]Claim{}, identity: map[string]string{},
+		identityOf: map[string]string{}, hurt: sorted(w.hurt), budget: w.budget, groups: map[string]string{},
+		deleted: w.want.Deleted}
+	for name, c := range w.claims {
+		f.claim[name] = *c
+	}
+	for uid, d := range w.disks {
+		f.identityOf[uid] = d.id
+		if d.group != "" {
+			f.groups[uid] = d.group
+		}
+	}
+	cfg := w.config()
+	l := w.leader()
+	if l != nil {
+		cfg = l.disk.last.cfg
+		f.leader = l.name
+	}
+	if cfg == nil {
+		return f
+	}
+	for _, p := range cfg.voters {
+		f.voters = append(f.voters, p.Name)
+	}
+	for _, p := range cfg.incoming {
+		f.incoming = append(f.incoming, p.Name)
+	}
+	for _, peer := range cfg.everyone() {
+		f.identity[peer.Name] = peer.Identity
+		p := w.byID(peer.Identity)
+		if p == nil || w.nodes[p.pod.node] != nodeUp || !p.disk.member() {
+			continue
+		}
+		if l == nil && !p.pod.started && w.now.Sub(p.pod.progress) >= patience {
+			continue // It takes part in nothing for half an hour.
+		}
+		f.up[peer.Name] = true
+		f.healthy[peer.Name] = l != nil && (p == l || p.leader == l.name && l.disk.last.at()-p.disk.last.at() <= 1)
+	}
+	return f
+}
+
+// judge compares a step with the truth. The operator reads one thing after
+// another, so a step is wrong only if it is wrong in every moment of the
+// window.
+func (w *world) judge(s Step, window []snapshot) {
+	wrong := map[string]int{}
+	text := map[string]string{}
+	for _, moment := range window {
+		for check, why := range moment.facts.check(s) {
+			wrong[check]++
+			text[check] = why
+		}
+	}
+	for _, check := range sorted(wrong) {
+		if wrong[check] == len(window) {
+			w.fail(check, "%s %s: %s", s.Kind, s.Member, text[check])
+		}
+	}
+}
+
+// check returns each rule that a step breaks.
+func (f facts) check(s Step) map[string]string {
+	out := map[string]string{}
+	voter := slices.Contains(f.voters, s.Member) || slices.Contains(f.incoming, s.Member)
+	count := func(set []string, good map[string]bool, without string) int {
+		n := 0
+		for _, name := range set {
+			if good[name] && name != without {
+				n++
+			}
+		}
+		return n
+	}
+	stops := s.Kind == StepDeletePod || s.Kind == StepStopSet || s.Kind == StepDeleteSet
+	if stops && voter && !f.deleted {
+		if c, ok := f.claim[s.Member]; ok && c.Deleting && f.identityOf[c.UID] == f.identity[s.Member] {
+			out["last-copy"] = "the volume goes away with the pod"
+		}
+		if s.Kind != StepDeletePod && f.up[s.Member] {
+			out["quorum"] = "a voter loses its set"
+		}
+		if len(f.voters) > 1 || len(f.incoming) > 0 {
+			for _, set := range [][]string{f.voters, f.incoming} {
+				for _, good := range []map[string]bool{f.up, f.healthy} {
+					need := majority(len(set))
+					if len(set) > 0 && count(set, good, "") >= need && count(set, good, s.Member) < need {
+						out["quorum"] = "the others are no majority"
+					}
+				}
+			}
+			if f.leader == s.Member {
+				out["leader"] = "it leads and did not hand over"
+			}
+			if f.up[s.Member] && f.budget < len(f.voters) {
+				out["budget"] = "a drain could stop another voter at the same time"
+			}
+			for _, other := range f.hurt {
+				if other != s.Member && f.up[s.Member] {
+					out["one-disruption"] = other + " is not back yet"
+				}
+			}
+		}
+	}
+	if (s.Kind == StepRemoveMember || s.Kind == StepReplaceMember) && slices.Contains(f.voters, s.Member) {
+		var next []string
+		for _, name := range f.voters {
+			if name != s.Member {
+				next = append(next, name)
+			}
+		}
+		if s.Kind == StepReplaceMember {
+			next = append(next, s.To)
+		}
+		if count(next, f.healthy, "") < majority(len(next)) {
+			out["quorum"] = "the new voters are no majority"
+		}
+		if f.leader == s.Member {
+			out["leader"] = "it leads and did not hand over"
+		}
+	}
+	if s.Kind == StepDeleteClaim && !f.deleted {
+		c := f.claim[s.Member]
+		id := f.identityOf[s.UID]
+		if id != "" && id == f.identity[s.Member] {
+			out["last-copy"] = "the volume belongs to a listed member"
+		} else if c.Labels.RetiredAt.IsZero() {
+			out["last-copy"] = "nobody noted that the member left"
+		}
+	}
+	if s.Kind == StepApplySet && s.Template.Start.Create {
+		if len(f.groups) > 0 && f.groups[f.claim[s.Member].UID] == "" {
+			out["one-group"] = "a group exists, and this server may create another one"
+		}
+	}
+	return out
+}
+
+// disturb lets one thing go wrong, or one person act.
+func (w *world) disturb() {
+	names := sorted(w.pods)
+	name := w.pick(names)
+	settled := true
+	f := w.facts()
+	for _, v := range f.voters {
+		settled = settled && f.healthy[v]
+	}
+	// In a mild history a failure waits until the group is whole.
+	hit := name != "" && (!w.mild || settled && len(f.voters) > 2 && len(w.hurt) == 0 && len(f.incoming) == 0)
+	switch n := w.rnd.IntN(100); {
+	case n < 8:
+		if hit {
+			if node := w.pods[name].node; node >= 0 {
+				w.nodes[node] = []nodeState{nodeCut, nodeDead}[w.rnd.IntN(2)]
+				w.log("node %d of %s fails (%d)", node, name, w.nodes[node])
+				w.kubelets()
+			}
+		}
+	case n < 28:
+		w.heal()
+	case n < 34:
+		if hit {
+			w.log("the pod of %s is deleted", name)
+			w.stop(w.pods[name])
+		}
+	case n < 38:
+		if c := w.claims[name]; hit && c != nil {
+			w.log("somebody deletes the volume of %s", name)
+			c.Deleting = true
+			w.versions["claim/"+name]++
+		}
+	case n < 42:
+		if c := w.claims[name]; hit && c != nil && !c.Lost {
+			w.log("the volume of %s is lost", name)
+			c.Lost = true
+			w.versions["claim/"+name]++
+			w.disks[c.UID] = &disk{}
+			w.kubelets()
+		}
+	case n < 44:
+		if c := w.claims[name]; hit && c != nil && w.pods[name].proc != nil && !c.Lost {
+			w.log("the disk of %s is wiped", name)
+			w.disks[c.UID] = &disk{wiped: true}
+			w.stop(w.pods[name])
+			w.pods[name].proc = nil
+		}
+	case n < 47:
+		if name != "" {
+			w.log("the operator cannot reach %s", name)
+			w.deaf[name] = true
+		}
+	case n < 52:
+		w.want.Members = []int{1, 3, 3, 5, 5, 7}[w.rnd.IntN(6)]
+		w.versions["resource"]++
+		w.log("somebody wants %d members", w.want.Members)
+	case n < 60:
+		w.setImage([]string{"v1", "v2", "v3", "v3", "crash", "hang", w.want.Image}[w.rnd.IntN(7)])
+		w.versions["resource"]++
+		w.log("somebody wants image %s as %s", w.want.Image, w.want.Revision)
+	case n < 62:
+		w.want.Paused = !w.want.Paused
+		w.versions["resource"]++
+	case n < 64:
+		w.want.StorageClass = []string{"a", "b"}[w.rnd.IntN(2)]
+		w.want.StorageSize += 5
+		w.versions["resource"]++
+		w.log("somebody wants class %s", w.want.StorageClass)
+	case n < 67:
+		if hit {
+			w.log("somebody asks to replace %s", name)
+			w.replace[name] = true
+			w.versions["set/"+name]++
+		}
+	case n < 72:
+		w.person(f)
+	case n < 78:
+		if name != "" {
+			w.drain(w.pods[name], f)
+		}
+	case n < 80:
+		if w.exists && (!w.mild || len(f.voters) > 0 && settled) {
+			w.log("somebody deletes the resource")
+			w.want.Deleted = true
+			w.versions["resource"]++
+		}
+	case n < 83:
+		if set := sorted(w.sets); hit && len(set) > 0 {
+			name := w.pick(set)
+			w.log("somebody deletes the set of %s", name)
+			delete(w.sets, name)
+			w.versions["set/"+name]++
+		}
+	case n < 85:
+		w.now = w.now.Add(8 * 24 * time.Hour)
+	case n < 87:
+		if l := w.leader(); l != nil {
+			ok := l.disk.last.version < 2
+			for _, p := range l.disk.last.cfg.everyone() {
+				o := w.byID(p.Identity)
+				ok = ok && o != nil && images[o.pod.template.Image].reads >= 2
+			}
+			if ok {
+				w.log("somebody starts the new log version")
+				w.append(l, l.disk.last.cfg, 2)
+				w.settle(l)
+			}
+		}
+	default:
+		w.talk(false)
+		w.probes()
+	}
+}
+
+// heal repairs one failure.
+func (w *world) heal() {
+	for n := range w.nodes {
+		if w.nodes[n] != nodeUp {
+			w.log("node %d is back", n)
+			w.nodes[n] = nodeUp
+			break
+		}
+	}
+	clear(w.deaf)
+	if w.want.Paused {
+		w.want.Paused = false
+		w.versions["resource"]++
+	}
+	if w.job == JobFailed {
+		w.job = JobNone
+	}
+}
+
+// person runs a statement by hand.
+func (w *world) person(f facts) {
+	l := w.leader()
+	if l == nil || len(f.voters) < 2 {
+		return
+	}
+	name := w.pick(f.voters)
+	s := Step{Kind: StepTransfer, Leader: l.name, To: name, Configuration: l.disk.last.cfg.index}
+	if w.chance(40) {
+		s.Kind, s.Member, s.To = StepRemoveMember, name, ""
+	}
+	w.log("somebody runs %s %s%s", s.Kind, s.Member, s.To)
+	if err := w.statement(s); err != nil {
+		w.log("refused: %v", err)
+	}
+}
+
+// drain asks the disruption budget as an eviction does.
+func (w *world) drain(p *simPod, f facts) {
+	ready := 0
+	for _, name := range f.voters {
+		if o := w.pods[name]; o != nil && o.ready && !o.deleting {
+			ready++
+		}
+	}
+	after := ready
+	if p.ready {
+		after--
+	}
+	if slices.Contains(f.voters, p.name) && after < w.budget {
+		w.log("the budget keeps %s", p.name)
+		p.evict = true
+		return
+	}
+	w.log("a drain stops %s", p.name)
+	w.stop(p)
+}
+
+// people do the work that only a person can do, in the last part of a
+// history.
+func (w *world) people() {
+	if !w.exists {
+		w.recreate()
+	}
+	if w.job == JobFailed {
+		w.job = JobNone
+	}
+	if w.last.Reason == ReasonDowngradeRefused || w.last.Reason == ReasonRollbackRefused {
+		w.setImage("v3")
+		w.versions["resource"]++
+	}
+	for _, warning := range w.last.Warnings {
+		if warning.Reason == ReasonVolumeEmpty && !w.replace[warning.Member] {
+			w.log("somebody asks to replace %s", warning.Member)
+			w.replace[warning.Member] = true
+			w.versions["set/"+warning.Member]++
+		}
+	}
+}
+
+// recreate makes a deleted resource again.
+func (w *world) recreate() {
+	w.log("somebody makes the resource again")
+	w.exists, w.want.Deleted, w.rec = true, false, Record{}
+	w.versions["resource"]++
+	w.budget, w.job = 0, JobNone
+}
+
+// tick lets time pass.
+func (w *world) tick(calm bool) {
+	w.now = w.now.Add(time.Duration(1+w.rnd.IntN(9)) * minute)
+	w.kubelets()
+	w.talk(calm)
+	w.probes()
+	if w.job == JobRunning && w.chance(40) {
+		w.job = JobDone
+		if !calm && w.chance(30) {
+			w.job = JobFailed
+		} else if c := w.claims["world-0"]; c != nil {
+			w.disks[c.UID].restored = true
+		}
+	}
+	if !w.exists && w.chance(30) {
+		w.recreate()
+	}
+}
+
+func (w *world) dump() string { return strings.Join(w.trace, "\n") }
+
+// describe writes the state of all volumes and pods to the trace.
+func (w *world) describe() {
+	for _, name := range sorted(w.claims) {
+		c := w.claims[name]
+		d := w.disks[c.UID]
+		w.log("claim %s: %+v", name, *c)
+		w.log("  disk %s of %s: term %d, last %d, commit %d, copying %d, removed %v", d.id, d.group, d.term, d.last.at(), d.commit.at(), d.copying, d.removed)
+		if d.last != nil {
+			w.log("  its list: %+v", *d.last.cfg)
+		}
+	}
+	for _, name := range sorted(w.pods) {
+		p := w.pods[name]
+		w.log("pod %s on node %d: %+v, runs %v, hung %v, deleting %v", name, p.node, p.template, p.proc != nil, p.hung, p.deleting)
+	}
+	w.log("record %+v, operation %+v, bootstrap %+v", w.rec, w.rec.Operation, w.rec.Bootstrap)
+}

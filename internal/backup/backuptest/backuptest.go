@@ -33,7 +33,10 @@ func GroupStream(id, table, group string, term, index uint64) []byte {
 	return stream(id, table, append(options, origin...))
 }
 
-func stream(id, table string, options []byte) []byte {
+// Manifest encodes the manifest of a data directory with this ID.
+func Manifest(id string) []byte { return manifest(id, nil) }
+
+func manifest(id string, options []byte) []byte {
 	le := binary.LittleEndian
 	directory, err := hex.DecodeString(id)
 	if err != nil {
@@ -43,7 +46,12 @@ func stream(id, table string, options []byte) []byte {
 	manifest = append(manifest, directory...)
 	manifest = le.AppendUint32(manifest, uint32(len(options)))
 	manifest = append(manifest, options...)
-	manifest = le.AppendUint32(manifest, crc32.ChecksumIEEE(manifest))
+	return le.AppendUint32(manifest, crc32.ChecksumIEEE(manifest))
+}
+
+func stream(id, table string, options []byte) []byte {
+	le := binary.LittleEndian
+	manifest := manifest(id, options)
 
 	container := append([]byte("CKST\x01\x00\x00\x00"), make([]byte, 8)...)
 	container = le.AppendUint32(container, 1)

@@ -134,10 +134,21 @@ func directoryID(file io.ReadSeeker) (string, error) {
 			}
 			continue
 		}
-		if manifest := read(36); size >= 44 && manifest != nil && string(manifest[:4]) == "CKDM" && !bytes.Equal(manifest[20:], make([]byte, 16)) {
-			return hex.EncodeToString(manifest[20:]), nil
+		if id := manifestID(read(manifestStart)); size >= 44 && id != "" {
+			return id, nil
 		}
 		return "", bad
 	}
 	return "", bad
+}
+
+// manifestStart is the part of a directory manifest up to the end of its ID.
+const manifestStart = 36
+
+// manifestID is the ID in the start of a directory manifest, or empty.
+func manifestID(start []byte) string {
+	if len(start) < manifestStart || string(start[:4]) != "CKDM" || bytes.Equal(start[20:manifestStart], make([]byte, 16)) {
+		return ""
+	}
+	return hex.EncodeToString(start[20:manifestStart])
 }

@@ -9,6 +9,7 @@ import (
 
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/utils/ptr"
 
@@ -93,11 +94,13 @@ func BackupCronJob(group *v1beta1.ChunkdbGroup, operator Operator, members []str
 		InitContainers: []corev1.Container{{
 			Name: "install", Image: operator.Image, Command: []string{"/chunkdb-backup", "install", "/tools/chunkdb-backup"},
 			SecurityContext: restricted(), VolumeMounts: []corev1.VolumeMount{{Name: "tools", MountPath: "/tools"}},
+			Resources: requests("10m", "32Mi"),
 		}},
 		Containers: []corev1.Container{{
 			Name: BackupContainer, Image: image, Command: []string{"/tools/chunkdb-backup", "run"}, Args: args,
 			TerminationMessagePolicy: corev1.TerminationMessageFallbackToLogsOnError,
 			SecurityContext:          restricted(),
+			Resources:                requests("100m", "256Mi"),
 			VolumeMounts: []corev1.VolumeMount{
 				{Name: "tools", MountPath: "/tools", ReadOnly: true}, {Name: "staging", MountPath: "/staging"}, storeMount, mount("backup"), mount("ca"),
 			},
@@ -155,6 +158,13 @@ func BackupCronJob(group *v1beta1.ChunkdbGroup, operator Operator, members []str
 	}
 	object.SetGroupVersionKind(batchv1.SchemeGroupVersion.WithKind("CronJob"))
 	return object
+}
+
+// requests are what a container needs at least. A quota of the namespace refuses a pod without them.
+func requests(cpu, memory string) corev1.ResourceRequirements {
+	return corev1.ResourceRequirements{Requests: corev1.ResourceList{
+		corev1.ResourceCPU: resource.MustParse(cpu), corev1.ResourceMemory: resource.MustParse(memory),
+	}}
 }
 
 // backupStore gives the flags, the volume and the mount for a place of backups.

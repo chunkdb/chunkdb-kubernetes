@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"maps"
+	"regexp"
 	"slices"
 	"strings"
 	"time"
@@ -33,9 +34,6 @@ const (
 
 // exitRetention is the exit code of a backup that is complete although old ones could not be deleted.
 const exitRetention = 3
-
-// clockSlack is how far a time from a server may be in the future.
-const clockSlack = 15 * time.Minute
 
 // backupMemory is what the finished jobs said. A new operator reads them again.
 type backupMemory struct {
@@ -83,7 +81,19 @@ func (w *work) scheduleBackups(ctx context.Context, l *look) error {
 	if len(members) == 0 {
 		return nil
 	}
-	return w.ensure(ctx, l.group, objects.BackupCronJob(l.group, w.Operator, members, l.backupImage(members)))
+	wanted := objects.BackupCronJob(l.group, w.Operator, members, l.backupImage(members))
+	present := &batchv1.CronJob{}
+	err := w.Client.Get(ctx, client.ObjectKeyFromObject(wanted), present)
+	switch {
+	case client.IgnoreNotFound(err) != nil:
+		return err
+	case err != nil: // Its own age says since when.
+	case present.Spec.Schedule != wanted.Spec.Schedule:
+		wanted.Annotations = map[string]string{scheduleAnnotation: l.seen.Now.Format(time.RFC3339)}
+	case present.Annotations[scheduleAnnotation] != "":
+		wanted.Annotations = map[string]string{scheduleAnnotation: present.Annotations[scheduleAnnotation]}
+	}
+	return w.ensure(ctx, l.group, wanted)
 }
 
 // backupImage is an image that runs in the group. The one in the spec can be new and wrong.
@@ -132,6 +142,7 @@ func (w *work) reportBackups(ctx context.Context, l *look, s *v1beta1.ChunkdbGro
 	if err := w.readBackupJobs(ctx, l, job, s); err != nil {
 		return
 	}
+	limit := objects.BackupTimeout(l.group)
 	schedule, err := cron.ParseStandard(l.group.Spec.Backup.Schedule)
 	if err != nil {
 		set(metav1.ConditionFalse, reasonBackupMissing, "the schedule is not valid: "+err.Error())
@@ -139,16 +150,21 @@ func (w *work) reportBackups(ctx context.Context, l *look, s *v1beta1.ChunkdbGro
 	}
 
 	const layout = "2006-01-02 15:04 UTC"
-	last, from := time.Time{}, job.CreationTimestamp.Time
+	last, newest := time.Time{}, ""
 	if b := s.LastBackup; b != nil && strings.HasPrefix(b.Name, backupFolder(l)) {
-		last = b.Time.Time
+		last, newest = b.Time.Time, "the newest backup is from "+b.Time.UTC().Format(layout)
 	}
-	// The operator can have missed a job that is gone since. The CronJob remembers its time.
-	if done := job.Status.LastSuccessfulTime; done != nil && done.After(last) {
-		last = done.Time
+	// The CronJob remembers the end of its last good job. If that was not the job of this backup, the operator has missed one
+	// that is gone since.
+	if done := job.Status.LastSuccessfulTime; done != nil && done.After(last.Add(limit)) {
+		last, newest = done.Time, "the job of the newest backup ended at "+done.UTC().Format(layout)
 	}
-	if !last.IsZero() {
-		from = last
+	// Nobody can expect a backup from the time before this schedule.
+	from := last
+	for _, since := range []time.Time{job.CreationTimestamp.Time, scheduledSince(job)} {
+		if since.After(from) {
+			from = since
+		}
 	}
 	due := schedule.Next(from.UTC())
 	failure := w.memory.backups.failure
@@ -157,18 +173,18 @@ func (w *work) reportBackups(ctx context.Context, l *look, s *v1beta1.ChunkdbGro
 		suffix = "; " + failure
 		w.tell(l, "backup", reasonBackupFailed, failure)
 	}
-	late := l.seen.Now.After(due.Add(objects.BackupTimeout(l.group))) || failure != "" && !w.memory.backups.began.Before(due)
+	late := l.seen.Now.After(due.Add(limit)) || failure != "" && !w.memory.backups.began.Before(due)
 	switch {
 	case due.IsZero():
 		set(metav1.ConditionFalse, reasonBackupMissing, "the schedule names no time that ever comes")
 	case late && last.IsZero():
 		set(metav1.ConditionFalse, reasonBackupMissing, "there is no backup yet, and the first one was due at "+due.Format(layout)+suffix)
 	case late:
-		set(metav1.ConditionFalse, reasonBackupMissing, "the newest backup is from "+last.UTC().Format(layout)+", and the next one was due at "+due.Format(layout)+suffix)
+		set(metav1.ConditionFalse, reasonBackupMissing, newest+", and the next one was due at "+due.Format(layout)+suffix)
 	case last.IsZero():
 		set(metav1.ConditionUnknown, reasonBackupFirst, "the first backup is due at "+due.Format(layout)+suffix)
 	default:
-		set(metav1.ConditionTrue, reasonBackupRecent, "the newest backup is from "+last.UTC().Format(layout)+suffix)
+		set(metav1.ConditionTrue, reasonBackupRecent, newest+suffix)
 	}
 }
 
@@ -179,6 +195,17 @@ func (w *work) tell(l *look, topic, reason, text string) {
 	}
 	w.memory.told[topic] = text
 	w.Events.Eventf(l.group, nil, corev1.EventTypeWarning, reason, "BackUp", "%s", short(text))
+}
+
+// scheduleAnnotation is on the CronJob: the time since when it has its present schedule.
+const scheduleAnnotation = "chunkdb.eventvoid.dev/scheduled-since"
+
+func scheduledSince(job *batchv1.CronJob) time.Time {
+	since, err := time.Parse(time.RFC3339, job.Annotations[scheduleAnnotation])
+	if err != nil {
+		return time.Time{}
+	}
+	return since
 }
 
 // backupFolder is where the backups of this group are, whatever the program says.
@@ -197,7 +224,8 @@ func (w *work) readBackupJobs(ctx context.Context, l *look, owner *batchv1.CronJ
 	present := map[types.UID]bool{}
 	for i := range list.Items {
 		job := &list.Items[i]
-		if !slices.ContainsFunc(job.OwnerReferences, func(o metav1.OwnerReference) bool { return o.UID == owner.UID }) {
+		// kubectl create job --from makes the CronJob the controller too.
+		if !metav1.IsControlledBy(job, owner) {
 			continue
 		}
 		over, failed, text := outcome(job)
@@ -217,7 +245,7 @@ func (w *work) readBackupJobs(ctx context.Context, l *look, owner *batchv1.CronJ
 		}
 		known.read[job.UID] = true
 		if result != nil {
-			made := &v1beta1.BackupStatus{Name: result.Name, SizeBytes: result.SizeBytes, Time: metav1.NewTime(result.CreatedAt.UTC().Truncate(time.Second))}
+			made := &v1beta1.BackupStatus{Name: result.Name, SizeBytes: result.SizeBytes, Time: metav1.NewTime(timeOf(result, job, l.seen.Now))}
 			if newerBackup(l, made, known.last) {
 				known.last = made
 			}
@@ -242,11 +270,40 @@ func (w *work) readBackupJobs(ctx context.Context, l *look, owner *batchv1.CronJ
 	return nil
 }
 
-// newerBackup compares two backups. One with a time in the future is from a clock that was wrong, so it does not win for ever.
-func newerBackup(l *look, a, b *v1beta1.BackupStatus) bool {
-	return b == nil || !strings.HasPrefix(b.Name, backupFolder(l)) || a.Time.After(b.Time.Time) ||
-		b.Time.After(l.seen.Now.Add(clockSlack)) && !a.Time.After(l.seen.Now.Add(clockSlack))
+// timeOf is the time of a backup by the clock of the server, but never outside of the time of its job. With a server whose
+// clock is ahead, the backup would look recent long after the last one.
+func timeOf(result *backupResult, job *batchv1.Job, now time.Time) time.Time {
+	end := now
+	if job.Status.CompletionTime != nil {
+		end = job.Status.CompletionTime.Time
+	} else {
+		for _, c := range job.Status.Conditions {
+			if c.Status == corev1.ConditionTrue && !c.LastTransitionTime.IsZero() && c.LastTransitionTime.Time.Before(end) {
+				end = c.LastTransitionTime.Time
+			}
+		}
+	}
+	made := result.CreatedAt
+	if made.After(end) {
+		made = end
+	}
+	if made.Before(job.CreationTimestamp.Time) {
+		made = job.CreationTimestamp.Time
+	}
+	return made.UTC().Truncate(time.Second)
 }
+
+func newerBackup(l *look, a, b *v1beta1.BackupStatus) bool {
+	return b == nil || !strings.HasPrefix(b.Name, backupFolder(l)) || a.Time.After(b.Time.Time)
+}
+
+// isBackupOf is true for a whole name that the program gives to a backup of this group.
+func (l *look) isBackupOf(name string) bool {
+	rest, found := strings.CutPrefix(name, backupFolder(l))
+	return found && backupName.MatchString(rest)
+}
+
+var backupName = regexp.MustCompile(`^[0-9]{8}T[0-9]{6}Z-t[0-9]{1,20}-i[0-9]{1,20}-[0-9a-f]{16}$`)
 
 // outcome tells whether a job is over. The first condition of a failure is there while a pod on a lost node still blocks
 // the last one.
@@ -274,6 +331,8 @@ func (w *work) readBackupPods(ctx context.Context, l *look, job *batchv1.Job) (*
 	if err := w.Direct.List(ctx, pods, client.InNamespace(w.key.Namespace), labels); err != nil {
 		return nil, "", err
 	}
+	// Anybody who may create pods can give them these labels, but only the job is their controller.
+	pods.Items = slices.DeleteFunc(pods.Items, func(pod corev1.Pod) bool { return !metav1.IsControlledBy(&pod, job) })
 	slices.SortFunc(pods.Items, func(a, b corev1.Pod) int { return a.CreationTimestamp.Compare(b.CreationTimestamp.Time) })
 	var result *backupResult
 	reason := ""
@@ -285,7 +344,7 @@ func (w *work) readBackupPods(ctx context.Context, l *look, job *batchv1.Job) (*
 			}
 			r := &backupResult{}
 			if status.Name == objects.BackupContainer && (end.ExitCode == 0 || end.ExitCode == exitRetention) &&
-				json.Unmarshal([]byte(end.Message), r) == nil && strings.HasPrefix(r.Name, backupFolder(l)) && len(r.Name) <= 512 && r.SizeBytes > 0 {
+				json.Unmarshal([]byte(end.Message), r) == nil && l.isBackupOf(r.Name) && r.SizeBytes > 0 {
 				result = r
 				continue
 			}

@@ -409,7 +409,10 @@ spec:
             - run
             image: ghcr.io/chunkdb/chunkdb:2.0.0
             name: backup
-            resources: {}
+            resources:
+              requests:
+                cpu: 100m
+                memory: 256Mi
             securityContext:
               allowPrivilegeEscalation: false
               capabilities:
@@ -441,7 +444,10 @@ spec:
             - /tools/chunkdb-backup
             image: ghcr.io/chunkdb/chunkdb-operator:0.1.0
             name: install
-            resources: {}
+            resources:
+              requests:
+                cpu: 10m
+                memory: 32Mi
             securityContext:
               allowPrivilegeEscalation: false
               capabilities:

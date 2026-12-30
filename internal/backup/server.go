@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"io"
 	"net"
-	"os"
 	"slices"
 	"strconv"
 	"time"
@@ -64,19 +63,8 @@ func (s *Server) Stream(ctx context.Context, scratch string, w io.Writer) (Strea
 	}
 	s.Log("copying from %s", from.name())
 
-	// The client puts its temporary file into the temporary directory and gives it to w after its own checks.
-	before, set := os.LookupEnv("TMPDIR")
-	if err := os.Setenv("TMPDIR", scratch); err != nil {
-		return Streamed{}, err
-	}
-	defer func() {
-		if set {
-			_ = os.Setenv("TMPDIR", before)
-		} else {
-			_ = os.Unsetenv("TMPDIR")
-		}
-	}()
-	result, err := from.client.BackupStream(ctx, w)
+	// The client gives the backup to w after its own checks.
+	result, err := from.client.BackupStreamWithOptions(ctx, w, chunkdb.BackupStreamOptions{StagingDir: scratch})
 	if err != nil {
 		return Streamed{}, err
 	}

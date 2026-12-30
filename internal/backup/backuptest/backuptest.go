@@ -14,7 +14,26 @@ import (
 )
 
 // Stream encodes a backup of one table in the format of the server. id is the ID of the data directory in hex.
-func Stream(id, table string) []byte {
+func Stream(id, table string) []byte { return stream(id, table, nil) }
+
+// GroupStream is a Stream of a member of a group. It names the last entry of the log that it has.
+func GroupStream(id, table, group string, term, index uint64) []byte {
+	le := binary.LittleEndian
+	groupID, err := hex.DecodeString(group)
+	if err != nil {
+		panic(err)
+	}
+	origin := make([]byte, 100)
+	le.PutUint16(origin, 1)
+	copy(origin[4:], groupID)
+	le.PutUint64(origin[52:], term)
+	le.PutUint64(origin[60:], index)
+	options := le.AppendUint16(nil, 4)
+	options = le.AppendUint16(options, uint16(len(origin)))
+	return stream(id, table, append(options, origin...))
+}
+
+func stream(id, table string, options []byte) []byte {
 	le := binary.LittleEndian
 	directory, err := hex.DecodeString(id)
 	if err != nil {
@@ -22,7 +41,8 @@ func Stream(id, table string) []byte {
 	}
 	manifest := append([]byte("CKDM\x02\x00\x00\x00"), make([]byte, 12)...)
 	manifest = append(manifest, directory...)
-	manifest = le.AppendUint32(manifest, 0)
+	manifest = le.AppendUint32(manifest, uint32(len(options)))
+	manifest = append(manifest, options...)
 	manifest = le.AppendUint32(manifest, crc32.ChecksumIEEE(manifest))
 
 	container := append([]byte("CKST\x01\x00\x00\x00"), make([]byte, 8)...)

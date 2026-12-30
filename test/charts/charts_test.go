@@ -17,6 +17,7 @@ import (
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
 	networkingv1 "k8s.io/api/networking/v1"
+	policyv1 "k8s.io/api/policy/v1"
 	rbacv1 "k8s.io/api/rbac/v1"
 	apiextensionsv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -34,6 +35,7 @@ type object struct {
 var kinds = map[string]func() any{
 	"apps/v1 Deployment":                               func() any { return &appsv1.Deployment{} },
 	"apps/v1 StatefulSet":                              func() any { return &appsv1.StatefulSet{} },
+	"policy/v1 PodDisruptionBudget":                    func() any { return &policyv1.PodDisruptionBudget{} },
 	"batch/v1 CronJob":                                 func() any { return &batchv1.CronJob{} },
 	"v1 Secret":                                        func() any { return &corev1.Secret{} },
 	"v1 Service":                                       func() any { return &corev1.Service{} },
@@ -250,7 +252,7 @@ func TestBackupName(t *testing.T) {
 	}
 }
 
-// withoutBackup is the chart as it was before it had backups. Its values are those of a release that --reuse-values upgrades.
+// withoutBackup is the chart as it was before it had backups and groups. Its values are those of a release that --reuse-values upgrades.
 func withoutBackup(t *testing.T) string {
 	t.Helper()
 	chart := t.TempDir()
@@ -262,8 +264,8 @@ func withoutBackup(t *testing.T) string {
 	if err != nil {
 		t.Fatal(err)
 	}
-	old := regexp.MustCompile(`(?ms)^backup:\n(?:^[ ].*?\n)+`).ReplaceAll(data, nil)
-	if len(old) == len(data) || bytes.Contains(old, []byte("retention:")) {
+	old := regexp.MustCompile(`(?ms)^(?:backup|group):\n(?:^[ ].*?\n)+`).ReplaceAll(data, nil)
+	if len(old) == len(data) || bytes.Contains(old, []byte("retention:")) || bytes.Contains(old, []byte("peerSecret:")) {
 		t.Fatal("the values for backups are still there")
 	}
 	if err := os.WriteFile(path, old, 0o600); err != nil {
@@ -287,6 +289,10 @@ func TestUpgradeWithTheValuesOfAnOlderChart(t *testing.T) {
 	if output, stderr, err := helm(t, old, "auth: {existingSecret: people}", "--show-only", "templates/statefulset.yaml", "--set", "backup.enabled=true"); err == nil ||
 		!strings.Contains(stderr, "--reset-then-reuse-values") {
 		t.Errorf("%v\n%s%s", err, output, stderr)
+	}
+	if _, stderr, err := helm(t, old, "auth: {existingSecret: people}\ngroup: {enabled: true}"); err == nil ||
+		!strings.Contains(stderr, "--reset-then-reuse-values") {
+		t.Errorf("%v\n%s", err, stderr)
 	}
 }
 

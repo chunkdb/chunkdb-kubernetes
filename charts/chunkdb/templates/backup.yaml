@@ -81,7 +81,7 @@ spec:
               command: [/tools/chunkdb-backup, run]
               args:
                 - --uri
-                - {{ printf "%s://%s@%s/" (ternary "chunks" "chunk" .Values.tls.enabled) $backup.user (include "chunkdb.podAddress" .) | quote }}
+                - {{ printf "%s://%s@%s/" (ternary "chunks" "chunk" .Values.tls.enabled) $backup.user (include "chunkdb.addresses" .) | quote }}
                 - --password-file
                 - {{ printf "/run/chunkdb/login/%s" $backup.passwordKey | quote }}
                 {{- if .Values.tls.enabled }}

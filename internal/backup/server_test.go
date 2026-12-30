@@ -37,15 +37,14 @@ func serverAt(t *testing.T, uri string) *Server {
 func TestStreamFromAStandaloneServer(t *testing.T) {
 	stream := backuptest.Stream(directory, "world")
 	fake := backuptest.Serve(t, map[string]string{"HELLO": backuptest.Hello(""), "BACKUP STREAM": backuptest.Frames(stream)}, nil)
-	before := os.Getenv("TMPDIR")
 	scratch := t.TempDir()
 	var got bytes.Buffer
 	streamed, err := serverAt(t, "chunk://"+fake.Address+"/").Stream(t.Context(), scratch, &got)
 	if err != nil || !bytes.Equal(got.Bytes(), stream) || streamed != (Streamed{Tables: 1, Files: 2, Bytes: backuptest.Bytes}) {
 		t.Errorf("%+v, %d bytes, %v", streamed, got.Len(), err)
 	}
-	if left, _ := os.ReadDir(scratch); len(left) != 0 || os.Getenv("TMPDIR") != before {
-		t.Errorf("left behind: %v, TMPDIR %q", left, os.Getenv("TMPDIR"))
+	if left, _ := os.ReadDir(scratch); len(left) != 0 {
+		t.Errorf("left behind: %v", left)
 	}
 }
 
@@ -108,7 +107,7 @@ func TestStreamChecksTheCertificate(t *testing.T) {
 // view encodes SHOW REPLICATION GROUP of a member. progress is only on the leader.
 func view(member, role string, commit, applied uint64, voters, progress []string) string {
 	fields := []string{
-		"state", backuptest.Bulk("bootstrapped"), "writes_fenced", backuptest.Bool(role != "leader"), "elections_fenced", backuptest.Bool(false),
+		"state", backuptest.Bulk("bootstrapped"), "writes_fenced", backuptest.Bool(role != "leader"),
 		"group_id", backuptest.Bulk(groupID), "member_id", backuptest.Bulk(member), "identity", backuptest.Bulk(identity(member)),
 		"genesis", backuptest.Bulk(strings.Repeat("0", 64)), "configuration_index", backuptest.Int(1), "term", backuptest.Int(4),
 		"role", backuptest.Bulk(role), "leader_id", backuptest.Bulk(""), "leader_endpoint", backuptest.Bulk(""),
@@ -130,7 +129,7 @@ func TestStreamFromAGroup(t *testing.T) {
 	servers := map[string]*backuptest.Server{}
 	var voters []string
 	for _, name := range names {
-		servers[name] = backuptest.Serve(t, map[string]string{"BACKUP STREAM": backuptest.Frames(backuptest.Stream(directory, "world"))}, nil)
+		servers[name] = backuptest.Serve(t, map[string]string{"BACKUP STREAM": backuptest.Frames(backuptest.GroupStream(directory, "world", groupID, 4, 4990))}, nil)
 		voters = append(voters, backuptest.Map("member_id", backuptest.Bulk(name), "identity", backuptest.Bulk(identity(name)),
 			"endpoint", backuptest.Bulk("chunk://"+servers[name].Address+"/")))
 	}
@@ -196,7 +195,7 @@ func TestFindRefuses(t *testing.T) {
 		return backuptest.Serve(t, map[string]string{"HELLO": backuptest.Hello("")}, nil)
 	}
 	other := strings.Replace(view("b", "follower", 1, 1, nil, nil), groupID, identity("f"), 1)
-	joining := backuptest.Map("state", backuptest.Bulk("bootstrap_required"), "writes_fenced", backuptest.Bool(true), "elections_fenced", backuptest.Bool(true), "voters", backuptest.Array())
+	joining := backuptest.Map("state", backuptest.Bulk("bootstrap_required"), "writes_fenced", backuptest.Bool(true), "voters", backuptest.Array())
 	in := func(state string) *backuptest.Server {
 		return backuptest.Serve(t, map[string]string{"HELLO": backuptest.Hello(state), "SHOW REPLICATION GROUP": state}, nil)
 	}

@@ -75,6 +75,35 @@
         "clusterDomain": {"type": "string", "minLength": 1}
       }
     },
+    "group": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "enabled": {"type": "boolean"},
+        "members": {"description": "An even number tolerates no more failures than the odd one below it.", "enum": [3, 5, 7]},
+        "id": {"type": "string", "pattern": "^([0-9a-f]{32})?$"},
+        "replacesID": {"type": "string", "pattern": "^([0-9a-f]{32})?$"},
+        "peerSecret": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "existingSecret": {"$ref": "#/definitions/name"},
+            "key": {"$ref": "#/definitions/key"}
+          }
+        },
+        "hosts": {"enum": ["Require", "Prefer"]},
+        "zones": {"enum": ["Require", "Prefer"]},
+        "probe": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "user": {"$ref": "#/definitions/user"},
+            "existingSecret": {"$ref": "#/definitions/name"},
+            "passwordKey": {"$ref": "#/definitions/key"}
+          }
+        }
+      }
+    },
     "flags": {
       "description": "Server flags by name. The chart sets the refused ones itself.",
       "type": ["object", "null"],
@@ -84,7 +113,10 @@
         "not": {
           "anyOf": [
             {"enum": ["host", "port", "listen-uri", "data-dir", "auth", "admin-user", "admin-password-file", "tls-cert", "tls-key", "print-replication-genesis", "convert-shared-durability-log", "help", "version"]},
-            {"pattern": "^replication-"}
+            {"allOf": [
+              {"pattern": "^replication-"},
+              {"not": {"enum": ["replication-quorum-timeout-ms", "replication-handover-ms", "replication-log-retain-bytes"]}}
+            ]}
           ]
         }
       },

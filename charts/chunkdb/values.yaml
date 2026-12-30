@@ -15,7 +15,8 @@ auth:
   # The first administrator. Both settings apply only while the volume has no users.
   adminUser: admin
   # A Secret with the password. Without it the first install makes a Secret with a random password.
-  # Set it if a tool renders the chart without access to the cluster.
+  # Set it if a tool renders the chart without access to the cluster. Such a tool would replace the password at each run,
+  # although the users in the volume keep the first one.
   existingSecret: ""
   passwordKey: password
 
@@ -36,9 +37,35 @@ tls:
   # The domain of the cluster, for the names in the certificate of cert-manager.
   clusterDomain: cluster.local
 
+# Runs a replication group in place of one server. Needs tls.enabled. Read docs/GROUP.md first, also before each upgrade.
+group:
+  enabled: false
+  # The number of servers: 3, 5 or 7. It can grow later but not shrink. Never scale the StatefulSet.
+  members: 3
+  # The ID of the group, which SHOW REPLICATION GROUP prints as group_id. Set it once the group runs. Then no server can create another group,
+  # also if all volumes are lost.
+  id: ""
+  # To correct a wrong ID, set id to the right one and this to the wrong one.
+  replacesID: ""
+  # The secret that admits a server to the group. Without existingSecret the first install makes a Secret with a random one.
+  # Set it, and auth.existingSecret, if a tool renders the chart without access to the cluster. The chart refuses a group otherwise.
+  peerSecret:
+    existingSecret: ""
+    key: secret
+  # Whether two members can share a node, and whether zones must have an equal number of members: Require or Prefer.
+  hosts: Require
+  zones: Prefer
+  # A user without rights, which you create in the group. With its Secret, a member is ready only while it serves reads.
+  # Without it a member is ready while it answers.
+  probe:
+    user: probe
+    existingSecret: ""
+    passwordKey: password
+
 # Server flags by name, without the dashes. true gives a flag that takes no value, null or false leaves a flag out.
 # https://github.com/chunkdb/chunkdb/blob/main/docs/SERVER_FLAGS.md
 flags:
+  # Each write to a group keeps a worker until a majority has it.
   workers: 4
 
 # The address on which the server listens. Use "[::]" in a cluster with IPv6 only.
@@ -55,6 +82,7 @@ persistence:
   # A claim that you made. The server refuses a volume whose last writer had another host name than <name>-0.
   existingClaim: ""
 
+# In a group, clients outside the cluster cannot follow the leader, because the members name each other by addresses inside it.
 service:
   type: ClusterIP
   port: 4242
@@ -93,7 +121,7 @@ backup:
   enabled: false
   # In the format of cron, in UTC.
   schedule: "0 3 * * *"
-  # A user with the right BACKUP, which you create in the server.
+  # A user with the right BACKUP, which you create in the server. In a group it also needs MONITOR, to find the best member.
   user: backup
   # A Secret with the password of that user.
   existingSecret: ""
@@ -149,6 +177,7 @@ probes:
   readiness: {periodSeconds: 5, timeoutSeconds: 5, failureThreshold: 3}
 
 # The time for a clean stop. A server that is killed recovers from its log at the next start.
+# The leader of a group first hands over, for up to replication-handover-ms.
 terminationGracePeriodSeconds: 120
 
 # The image runs as 999:999.
@@ -170,6 +199,7 @@ priorityClassName: ""
 # Backup jobs use the same nodeSelector and tolerations.
 nodeSelector: {}
 tolerations: []
+# In a group, podAntiAffinity here takes the place of group.hosts.
 affinity: {}
 
 # More environment variables, volumes and mounts of the server.

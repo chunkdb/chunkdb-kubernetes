@@ -107,6 +107,9 @@ chunkdb.eventvoid.dev/backup-of: {{ include "chunkdb.fullname" . }}
 - --tls-key
 - /run/chunkdb/tls/tls.key
 {{- end }}
+{{- if (.Values.group).enabled }}
+{{ include "chunkdb.groupArgs" . }}
+{{- end }}
 {{- range $name, $value := .Values.flags }}
 {{- if not (or (kindIs "invalid" $value) (and (kindIs "bool" $value) (not $value))) }}
 - --{{ $name }}

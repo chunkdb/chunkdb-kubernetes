@@ -56,9 +56,9 @@ same() {
     fi
 }
 
-# The chart as it was before it had backups, to upgrade from its values.
+# The chart as it was before it had backups and groups, to upgrade from its values.
 cp -R charts/chunkdb "$work/old-chart"
-awk '/^backup:/ {skip = 1; next} /^[^ ]/ {skip = 0} !skip' charts/chunkdb/values.yaml > "$work/old-chart/values.yaml"
+awk '/^(backup|group):/ {skip = 1; next} /^[^ ]/ {skip = 0} !skip' charts/chunkdb/values.yaml > "$work/old-chart/values.yaml"
 chart=charts/chunkdb
 
 install() {

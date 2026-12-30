@@ -13,6 +13,8 @@ chunk-cli --uri chunk://admin@localhost:4242/ "GRANT BACKUP ON * TO backup"
 kubectl create secret generic world-backup --from-file=password=backup.password
 ```
 
+For a [group](GROUP.md), send these statements to the leader and add `GRANT MONITOR ON * TO backup`. See [Groups](#groups).
+
 Then choose one place for the backups.
 
 **A bucket with the S3 interface.** Put the keys of its user into the files `accessKeyID` and `secretAccessKey`, and make a Secret of them:
@@ -59,6 +61,12 @@ kubectl logs job/world-first-backup
 | `backup.s3.prefix` | none | A folder in the bucket. |
 
 With `tls.enabled` the job checks the certificate of the server, so the Secret of the certificate needs `ca.crt`.
+
+## Groups
+
+The job asks all members and copies from a healthy follower, the one that is least behind. If there is none, it takes the leader. One member that is away does not stop it. While no member leads, it takes the member with the newest data. Its log names the member.
+
+The folder of the backups is `group-<group.id>`, and all members share it. The name of a backup also has the position in the log of the group, for example `20261230T030000Z-t4-i18211-9f3a2b1c8d7e6f50`. The backup with the highest term `t`, then the highest index `i`, is the newest. A restored group has a new ID and so a new folder.
 
 ## What is stored
 

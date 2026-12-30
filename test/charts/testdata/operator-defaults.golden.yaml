@@ -82,6 +82,7 @@ rules:
   - list
   - watch
   - patch
+  - delete
 - apiGroups:
   - policy
   resources:
@@ -119,6 +120,7 @@ rules:
   - get
   - create
   - update
+  - delete
 - apiGroups:
   - monitoring.coreos.com
   resources:

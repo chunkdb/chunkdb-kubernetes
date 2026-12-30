@@ -1,6 +1,7 @@
 package server
 
 import (
+	"cmp"
 	"context"
 	"regexp"
 	"slices"
@@ -38,7 +39,7 @@ func (r Reading) Changing() bool {
 
 // Read asks one member. It never asks another one instead.
 func (c *Client) Read(ctx context.Context, t Target) Reading {
-	ctx, cancel := c.limited(ctx, t.Member, readLimit)
+	ctx, cancel := c.limited(ctx, t.Member, cmp.Or(t.Limit, readLimit))
 	defer cancel()
 	r := Reading{Target: t}
 	db, failure := c.open(ctx, t, c.config.User, c.config.Password)

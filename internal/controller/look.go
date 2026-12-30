@@ -41,8 +41,8 @@ type look struct {
 // observe looks at a group in the order that the planner asks for: first it asks the servers, and then it reads the
 // objects. The first list of the pods gives only the addresses. If the pod of a member is another one in the second
 // list, its answer came from a server that is gone, and it does not count. With direct the objects come from the API
-// server and not from the cache.
-func (w *work) observe(ctx context.Context, direct bool) (*look, error) {
+// server and not from the cache. With grave every member gets the whole time for its answer.
+func (w *work) observe(ctx context.Context, direct, grave bool) (*look, error) {
 	var from client.Reader = w.Client
 	if direct {
 		from = w.Direct
@@ -67,11 +67,12 @@ func (w *work) observe(ctx context.Context, direct bool) (*look, error) {
 				targets = append(targets, server.Target{
 					Member: member, Endpoint: objects.Endpoint(group, member),
 					Address: net.JoinHostPort(pod.Status.PodIP, strconv.Itoa(objects.ServerPort)),
+					Limit:   w.memory.limit(pod, grave, w.Clock.Now()),
 				})
 			}
 		}
 		l.readings = servers.ReadAll(ctx, targets)
-		w.memory.doubt(l.readings)
+		w.memory.doubt(l.readings, w.Clock.Now())
 	}
 
 	if l.group, err = w.group(ctx, from); err != nil {
@@ -169,7 +170,7 @@ func (w *work) read(ctx context.Context, from client.Reader, l *look) error {
 func (w *work) translate(ctx context.Context, l *look) error {
 	l.want = w.wanted(l.group)
 	l.seen.Now = w.Clock.Now()
-	l.seen.Lease = ctx.Err() == nil && w.leads()
+	l.seen.Lease = ctx.Err() == nil // It ends as soon as the lease is lost.
 	l.seen.Record = recordOf(l.group.Status)
 	l.seen.Shared = l.shared.ready()
 	l.seen.Refusal = w.memory.refusal
@@ -206,7 +207,7 @@ func (w *work) translate(ctx context.Context, l *look) error {
 			if answered {
 				m.Server = reading.Server
 			}
-			m.Pod = podOf(l.group, pod, l.seen.Now)
+			m.Pod = podOf(l.group, pod, w.memory.watch(pod, answered && reading.Err == nil, l.seen.Now), l.seen.Now)
 			m.Pod.ProgressAt = w.memory.progress(pod, reading, l.seen.Now)
 			m.Replace = m.Replace || asksReplacement(pod)
 		}
@@ -282,15 +283,15 @@ func setOf(group *v1beta1.ChunkdbGroup, set *appsv1.StatefulSet) *plan.Set {
 	return &plan.Set{
 		Template: templateOf(group, set.Spec.Template.ObjectMeta, set.Spec.Template.Spec),
 		Stopped:  set.Spec.Replicas != nil && *set.Spec.Replicas == 0,
-		// A set of an earlier resource with this name goes away by itself.
+		// A set of an earlier resource with this name goes away by itself. One without any owner was adopted before.
 		Deleting: !set.DeletionTimestamp.IsZero() || !metav1.IsControlledBy(set, group),
 	}
 }
 
-func podOf(group *v1beta1.ChunkdbGroup, pod *corev1.Pod, now time.Time) *plan.Pod {
+func podOf(group *v1beta1.ChunkdbGroup, pod *corev1.Pod, seen signs, now time.Time) *plan.Pod {
 	p := &plan.Pod{
 		UID: string(pod.UID), Template: templateOf(group, pod.ObjectMeta, pod.Spec),
-		Process: processOf(pod, now), Deleting: !pod.DeletionTimestamp.IsZero(), ReadySince: readySince(pod),
+		Process: processOf(pod, seen, now), Deleting: !pod.DeletionTimestamp.IsZero(), ReadySince: readySince(pod),
 	}
 	for _, status := range pod.Status.ContainerStatuses {
 		if status.Name == objects.ServerContainer {
@@ -324,14 +325,22 @@ func readySince(pod *corev1.Pod) time.Time {
 	return since
 }
 
-// overtime is how long a pod may exist after the time that it had for its stop.
-const overtime = time.Minute
+const (
+	// overtime is how long a pod may exist after the time that it had for its stop.
+	overtime = time.Minute
+	// evictionDelay is how long Kubernetes takes to notice that a node does not report.
+	evictionDelay = 2 * time.Minute
+)
 
-// processOf says whether the server of a pod runs. The operator may not read nodes, so three signs in the pod itself
-// tell that its node does not report. If a node is lost, Kubernetes sets the pod to not ready and leaves the word of
-// the kubelet beside it, that the containers are. Later it deletes the pod, and says so. And a pod whose time for the
+// processOf says whether the server of a pod runs. The operator may not read nodes, and the pod itself keeps the last word
+// of the kubelet when its node is lost, so three signs tell that the node does not report. A pod that was ready becomes
+// not ready while its containers still are. Later Kubernetes evicts the pod, and says so. And a pod whose time for the
 // stop is over exists only while no kubelet confirms its end.
-func processOf(pod *corev1.Pod, now time.Time) plan.Process {
+//
+// A pod that was not ready when its node was lost has no first sign. Its kubelet may have said that no container runs,
+// and the server can have started since. So this word counts only once Kubernetes would have evicted the pod from a lost
+// node. Until then the server counts as running, which holds back every step that needs a stopped one.
+func processOf(pod *corev1.Pod, seen signs, now time.Time) plan.Process {
 	switch {
 	case pod.Status.Phase == corev1.PodUnknown || pod.Status.Reason == "NodeLost",
 		condition(pod, corev1.ContainersReady) == corev1.ConditionTrue && condition(pod, corev1.PodReady) == corev1.ConditionFalse:
@@ -343,16 +352,42 @@ func processOf(pod *corev1.Pod, now time.Time) plan.Process {
 				return plan.ProcessUnknown
 			}
 		}
-		if now.Sub(pod.DeletionTimestamp.Time) > overtime {
+		grace := time.Duration(0)
+		if pod.DeletionGracePeriodSeconds != nil {
+			grace = time.Duration(*pod.DeletionGracePeriodSeconds) * time.Second
+		}
+		if !seen.deleting.IsZero() && now.Sub(seen.deleting) > grace+overtime {
 			return plan.ProcessUnknown
 		}
+	}
+	if pod.Spec.NodeName == "" || pod.Status.Phase == corev1.PodSucceeded || pod.Status.Phase == corev1.PodFailed {
+		return plan.ProcessStopped // Nothing starts in this pod, or nothing starts again.
 	}
 	for _, status := range pod.Status.ContainerStatuses {
 		if status.Name == objects.ServerContainer && status.State.Running != nil {
 			return plan.ProcessRunning
 		}
 	}
-	return plan.ProcessStopped
+	stays, evicted := tolerates(pod)
+	if evicted && !seen.silent.IsZero() && now.Sub(seen.silent) > stays+evictionDelay {
+		return plan.ProcessStopped
+	}
+	return plan.ProcessRunning
+}
+
+// tolerates is how long a pod stays on a node that does not report, and false if it stays for ever.
+func tolerates(pod *corev1.Pod) (time.Duration, bool) {
+	stays := time.Duration(0)
+	for _, t := range pod.Spec.Tolerations {
+		if t.Effect != "" && t.Effect != corev1.TaintEffectNoExecute || t.Key != "" && t.Key != corev1.TaintNodeUnreachable {
+			continue
+		}
+		if t.TolerationSeconds == nil {
+			return 0, false
+		}
+		stays = max(stays, time.Duration(*t.TolerationSeconds)*time.Second)
+	}
+	return stays, true
 }
 
 // leader is the member that says that it leads and takes writes, with the highest term.

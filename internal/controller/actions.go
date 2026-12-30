@@ -187,8 +187,7 @@ func deletePod(ctx context.Context, w *work, l *look, s plan.Step) error {
 func setBudget(ctx context.Context, w *work, l *look, s plan.Step) error {
 	wanted := objects.DisruptionBudget(l.group, s.MinAvailable)
 	if wanted != nil {
-		_, err := w.ensure(ctx, l.group, wanted)
-		return err
+		return w.ensure(ctx, l.group, wanted)
 	}
 	budget := &policyv1.PodDisruptionBudget{}
 	if err := w.Direct.Get(ctx, w.key, budget); err != nil {
@@ -202,7 +201,7 @@ func setBudget(ctx context.Context, w *work, l *look, s plan.Step) error {
 
 func openServices(ctx context.Context, w *work, l *look, _ plan.Step) error {
 	for _, service := range objects.Services(l.group) {
-		if _, err := w.ensure(ctx, l.group, service); err != nil {
+		if err := w.ensure(ctx, l.group, service); err != nil {
 			return err
 		}
 	}
@@ -212,6 +211,22 @@ func openServices(ctx context.Context, w *work, l *look, _ plan.Step) error {
 func createUsers(ctx context.Context, w *work, l *look, s plan.Step) error {
 	leader, ok := l.readings[s.Leader]
 	if !ok {
+		return errStale
+	}
+	if l.shared.passwords[objects.AdminLogin] == "" {
+		name := objects.LoginSecretName(l.group, objects.AdminLogin)
+		if l.group.Spec.AdminSecretName != "" {
+			return ask(reasonSecretMissing, "the Secret %s with the password of the user %s does not exist", name, objects.AdminLogin.User)
+		}
+		// Nobody has used the first one yet.
+		w.memory.shared = nil
+		text, err := w.secretText()
+		if err != nil {
+			return err
+		}
+		if err := w.create(ctx, objects.LoginSecret(l.group, objects.AdminLogin, text)); err != nil {
+			return err
+		}
 		return errStale
 	}
 	return w.settle(s, w.memory.servers.CreateUsers(ctx, leader, l.shared.userPasswords()))

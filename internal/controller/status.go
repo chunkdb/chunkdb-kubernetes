@@ -4,7 +4,9 @@ import (
 	"context"
 	"fmt"
 	"math/bits"
+	"slices"
 	"strings"
+	"time"
 
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/equality"
@@ -31,7 +33,7 @@ func (w *work) report(ctx context.Context, l *look, d plan.Decision, stop, aside
 	}
 	group := l.group.DeepCopy()
 	group.Status = *w.statusOf(l, rec, d, trouble)
-	w.events(l, d, trouble)
+	w.events(l, &group.Status, d, trouble)
 	if equality.Semantic.DeepEqual(group.Status, l.group.Status) {
 		return nil
 	}
@@ -165,6 +167,8 @@ func (w *work) conditions(l *look, s *v1beta1.ChunkdbGroupStatus, rec plan.Recor
 		set(v1beta1.ConditionNeedsDecision, false, "NoQuestion", "the operator asks nothing")
 	}
 
+	w.certificateCondition(l, set)
+
 	if l.group.Spec.Backup != nil {
 		set(v1beta1.ConditionBackupRecent, false, reasonNotBuilt, "this version of the operator makes no backups; use the schedule of the chart chunkdb as a pattern")
 	} else {
@@ -175,8 +179,40 @@ func (w *work) conditions(l *look, s *v1beta1.ChunkdbGroupStatus, rec plan.Recor
 // roleLeft is the role of a member that has left the group. Its volume stays for seven days.
 const roleLeft = "left"
 
+// certificateCondition says until when the certificate of the servers is valid, and what is wrong with it.
+func (w *work) certificateCondition(l *look, set func(kind string, on bool, reason, message string)) {
+	s := l.shared
+	if s == nil || s.leaf == nil {
+		return // There is none yet.
+	}
+	const kind = v1beta1.ConditionCertificateValid
+	ends := "the certificate of the servers ends on " + s.ends.UTC().Format(time.DateOnly)
+	var missing []string
+	if l.group.Spec.TLS == nil || l.group.Spec.TLS.SecretName == "" {
+		for _, name := range objects.CertificateNames(l.group, w.Operator.ClusterDomain) {
+			if !slices.Contains(s.leaf.DNSNames, name) {
+				missing = append(missing, name)
+			}
+		}
+	}
+	old := w.oldCertificates(l)
+	switch {
+	case s.problem != nil && (s.problem.reason == reasonCertificate || s.problem.reason == reasonOtherSecret):
+		set(kind, false, s.problem.reason, s.problem.message)
+	case s.ends.Sub(l.seen.Now) < certificateWarning:
+		set(kind, false, reasonCertificateEnd, ends+"; "+wayOut(l.group))
+	case len(old) > 0:
+		set(kind, false, reasonNotShown, "these members still show another certificate than the one in the Secret "+objects.TLSSecret(l.group)+
+			", so look at their logs: "+strings.Join(old, ", "))
+	case len(missing) > 0:
+		set(kind, false, reasonNames, "the certificate does not have these names: "+strings.Join(missing, ", ")+"; "+wayOut(l.group))
+	default:
+		set(kind, true, "Valid", ends)
+	}
+}
+
 // events tells people what changed. The same text comes only once in a row.
-func (w *work) events(l *look, d plan.Decision, trouble *problem) {
+func (w *work) events(l *look, now *v1beta1.ChunkdbGroupStatus, d plan.Decision, trouble *problem) {
 	say := func(topic, kind, reason, action, text string) {
 		if w.memory.told[topic] == text {
 			return
@@ -199,9 +235,10 @@ func (w *work) events(l *look, d plan.Decision, trouble *problem) {
 	for _, warning := range d.Warnings {
 		warnings += warning.Member + ": " + warning.Message + "; "
 	}
-	if !l.shared.ends.IsZero() && l.shared.ends.Sub(l.seen.Now) < certificateWarning {
-		say("certificate", corev1.EventTypeWarning, reasonCertificateEnd, "CheckCertificate",
-			"the certificate of the servers ends on "+l.shared.ends.UTC().Format("2006-01-02"))
+	for _, c := range now.Conditions {
+		if c.Type == v1beta1.ConditionCertificateValid && c.Status == metav1.ConditionFalse {
+			say("certificate", corev1.EventTypeWarning, c.Reason, "CheckCertificate", c.Message)
+		}
 	}
 	// The beginning and the end of the work with a member are news. Its single steps are too, below.
 	if d.Step.Kind == plan.StepWriteRecord && trouble == nil {

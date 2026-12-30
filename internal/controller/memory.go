@@ -82,6 +82,8 @@ type memory struct {
 	written map[string]writing
 	// told is the last thing that an event said for each kind of event.
 	told map[string]string
+	// backups is what the operator has read of the backup jobs.
+	backups backupMemory
 }
 
 // failed is a step that did not work. Its next try waits longer each time, while the operator goes on looking.
@@ -241,6 +243,7 @@ func (m *memory) doubt(readings map[string]server.Reading, now time.Time) {
 // attempt runs something whose failure costs a request each time. After a refusal it does not run again for a while and
 // gives the same problem meanwhile. What only waits for something else runs at every turn.
 func (m *memory) attempt(what string, now time.Time, run func() error) error {
+	maps.DeleteFunc(m.failures, func(_ string, f *failed) bool { return now.Sub(f.until) > 10*longest })
 	last := m.failures[what]
 	if last != nil && now.Before(last.until) {
 		return last.stop

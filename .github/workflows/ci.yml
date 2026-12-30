@@ -129,6 +129,7 @@ jobs:
           - {name: Standalone chart, test: chart}
           - {name: Group of the chart, test: group, config: --config test/e2e/kind-group.yaml}
           - {name: Operator, test: operator, config: --config test/e2e/kind-group.yaml}
+          - {name: Members of the operator, test: members, config: --config test/e2e/kind-group.yaml}
     steps:
       - uses: actions/checkout@v5
       - name: Choose the branches of the server and the client

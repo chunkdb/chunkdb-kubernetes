@@ -139,7 +139,10 @@ spec:
             image: registry.example.com/chunkdb-operator@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
             imagePullPolicy: IfNotPresent
             name: install
-            resources: {}
+            resources:
+              requests:
+                cpu: 10m
+                memory: 32Mi
             securityContext:
               allowPrivilegeEscalation: false
               capabilities:

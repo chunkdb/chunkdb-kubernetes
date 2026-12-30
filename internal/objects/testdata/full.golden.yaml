@@ -339,6 +339,170 @@ spec:
     matchLabels:
       chunkdb.eventvoid.dev/group: world
 ---
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  labels:
+    app.kubernetes.io/instance: world
+    app.kubernetes.io/managed-by: chunkdb-operator
+    app.kubernetes.io/name: chunkdb
+    chunkdb.eventvoid.dev/group: world
+  name: world-backup
+  namespace: maps
+  ownerReferences:
+  - apiVersion: chunkdb.eventvoid.dev/v1beta1
+    blockOwnerDeletion: true
+    controller: true
+    kind: ChunkdbGroup
+    name: world
+    uid: 7d4c1a52-6a3e-4a57-9a53-0f0a4d1b7c11
+spec:
+  concurrencyPolicy: Allow
+  failedJobsHistoryLimit: 1
+  jobTemplate:
+    metadata:
+      labels:
+        app.kubernetes.io/instance: world
+        app.kubernetes.io/managed-by: chunkdb-operator
+        app.kubernetes.io/name: chunkdb
+        chunkdb.eventvoid.dev/group: world
+    spec:
+      activeDeadlineSeconds: 22200
+      backoffLimit: 2
+      podFailurePolicy:
+        rules:
+        - action: FailJob
+          onExitCodes:
+            containerName: backup
+            operator: In
+            values:
+            - 2
+            - 3
+      template:
+        metadata:
+          labels:
+            chunkdb.eventvoid.dev/backup-of: world
+        spec:
+          automountServiceAccountToken: false
+          containers:
+          - args:
+            - --uri
+            - chunks://chunkdb_backup@world-0-0.world-members.maps.svc:4242,world-7-0.world-members.maps.svc:4242,world.maps.svc:4242/
+            - --password-file
+            - /run/chunkdb/backup/password
+            - --ca-file
+            - /run/chunkdb/ca/ca.crt
+            - --staging-dir
+            - /staging
+            - --keep
+            - "7"
+            - --days
+            - "0"
+            - --timeout
+            - 21600s
+            - --result-file
+            - /dev/termination-log
+            - --dir
+            - /backups
+            command:
+            - /tools/chunkdb-backup
+            - run
+            image: ghcr.io/chunkdb/chunkdb:2.0.0
+            name: backup
+            resources:
+              requests:
+                cpu: 100m
+                memory: 256Mi
+            securityContext:
+              allowPrivilegeEscalation: false
+              capabilities:
+                drop:
+                - ALL
+              readOnlyRootFilesystem: true
+            terminationMessagePolicy: FallbackToLogsOnError
+            volumeMounts:
+            - mountPath: /tools
+              name: tools
+              readOnly: true
+            - mountPath: /staging
+              name: staging
+            - mountPath: /backups
+              name: backups
+            - mountPath: /run/chunkdb/backup
+              name: chunkdb-backup
+              readOnly: true
+            - mountPath: /run/chunkdb/ca
+              name: chunkdb-ca
+              readOnly: true
+          enableServiceLinks: false
+          imagePullSecrets:
+          - name: registry
+          initContainers:
+          - command:
+            - /chunkdb-backup
+            - install
+            - /tools/chunkdb-backup
+            image: ghcr.io/chunkdb/chunkdb-operator:0.1.0
+            name: install
+            resources:
+              requests:
+                cpu: 10m
+                memory: 32Mi
+            securityContext:
+              allowPrivilegeEscalation: false
+              capabilities:
+                drop:
+                - ALL
+              readOnlyRootFilesystem: true
+            volumeMounts:
+            - mountPath: /tools
+              name: tools
+          nodeSelector:
+            disk: ssd
+          restartPolicy: Never
+          securityContext:
+            fsGroup: 999
+            fsGroupChangePolicy: OnRootMismatch
+            runAsGroup: 999
+            runAsNonRoot: true
+            runAsUser: 999
+            seccompProfile:
+              type: RuntimeDefault
+          tolerations:
+          - effect: NoSchedule
+            key: database
+            operator: Exists
+          volumes:
+          - emptyDir: {}
+            name: tools
+          - ephemeral:
+              volumeClaimTemplate:
+                metadata: {}
+                spec:
+                  accessModes:
+                  - ReadWriteOnce
+                  resources:
+                    requests:
+                      storage: 1Ti
+                  storageClassName: fast
+            name: staging
+          - name: backups
+            persistentVolumeClaim:
+              claimName: backups
+          - name: chunkdb-backup
+            secret:
+              defaultMode: 288
+              secretName: world-backup
+          - configMap:
+              name: world-ca
+            name: chunkdb-ca
+      ttlSecondsAfterFinished: 86400
+  schedule: 0 3 * * *
+  startingDeadlineSeconds: 3600
+  successfulJobsHistoryLimit: 1
+  timeZone: Etc/UTC
+status: {}
+---
 apiVersion: v1
 kind: PersistentVolumeClaim
 metadata:

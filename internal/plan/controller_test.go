@@ -23,6 +23,7 @@ import (
 	"time"
 
 	appsv1 "k8s.io/api/apps/v1"
+	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
 	networkingv1 "k8s.io/api/networking/v1"
 	policyv1 "k8s.io/api/policy/v1"
@@ -130,7 +131,9 @@ type rig struct {
 type word struct {
 	ready bool
 	state corev1.ContainerState
-	lost  time.Time
+	// restarts grows while the container ends again and again.
+	restarts int32
+	lost     time.Time
 }
 
 type events struct {
@@ -153,6 +156,9 @@ func newRig(t testing.TB, seed uint64, spec v1beta1.ChunkdbGroupSpec) *rig {
 			if o.GetUID() == "" {
 				r.uids++
 				o.SetUID(types.UID(fmt.Sprintf("uid-%d", r.uids)))
+			}
+			if job, ok := o.(*batchv1.CronJob); ok {
+				job.CreationTimestamp = metav1.NewTime(r.sim.Now())
 			}
 			if claim, ok := o.(*corev1.PersistentVolumeClaim); ok {
 				claim.Finalizers = []string{"kubernetes.io/pvc-protection"}
@@ -227,7 +233,7 @@ func (r *rig) restart() {
 			r.connects++
 			return &simServers{r}, nil
 		},
-		Operator: objects.Operator{Namespace: "operators", PodLabels: map[string]string{"app": "operator"}, ClusterDomain: "cluster.local"},
+		Operator: objects.Operator{Namespace: "operators", PodLabels: map[string]string{"app": "operator"}, Image: "example/operator:1", ClusterDomain: "cluster.local"},
 	}
 }
 
@@ -533,6 +539,9 @@ func (r *rig) load() {
 	if group := r.group(); group != nil {
 		o.Want = plan.Desired{Group: group.Name, Members: int(group.Spec.Members), Image: group.Spec.Image,
 			Revision: objects.Revision(group, group.Spec.Image), Deleted: !group.DeletionTimestamp.IsZero()}
+		if op := group.Status.Operation; op != nil {
+			o.Record.Operation = &plan.Operation{Kind: plan.OperationKind(op.Kind), Target: op.Target, Successor: op.Successor}
+		}
 		o.Record.GroupID, o.Record.NextMember = group.Status.GroupID, int(group.Status.NextMember)
 		o.Record.Members = map[string]plan.MemberRecord{}
 		for _, m := range group.Status.Members {
@@ -639,9 +648,11 @@ func (r *rig) show(pod *corev1.Pod, p plan.SimulatedPod) {
 	}
 	if p.Process != plan.ProcessUnknown {
 		said.ready, said.lost = p.Ready, time.Time{}
-		said.state = corev1.ContainerState{Waiting: &corev1.ContainerStateWaiting{Reason: "CrashLoopBackOff"}}
 		if p.Process == plan.ProcessRunning {
 			said.state = corev1.ContainerState{Running: &corev1.ContainerStateRunning{}}
+		} else {
+			said.state = corev1.ContainerState{Waiting: &corev1.ContainerStateWaiting{Reason: "CrashLoopBackOff"}}
+			said.restarts++
 		}
 	} else if said.lost.IsZero() {
 		said.lost = r.sim.Now()
@@ -669,7 +680,8 @@ func (r *rig) show(pod *corev1.Pod, p plan.SimulatedPod) {
 		pod.Status.Conditions = append(pod.Status.Conditions, corev1.PodCondition{Type: corev1.DisruptionTarget, Status: corev1.ConditionTrue, Reason: "DeletionByTaintManager"})
 	}
 	pod.Status.Phase = corev1.PodRunning
-	pod.Status.ContainerStatuses = []corev1.ContainerStatus{{Name: objects.ServerContainer, State: said.state, Started: &p.Started, Ready: said.ready}}
+	pod.Status.ContainerStatuses = []corev1.ContainerStatus{{Name: objects.ServerContainer, State: said.state, RestartCount: said.restarts,
+		Started: &p.Started, Ready: said.ready}}
 	r.must(r.api.Status().Update(ctx, pod))
 	if evict && pod.DeletionTimestamp == nil {
 		r.must(r.api.Delete(ctx, pod))
@@ -704,7 +716,8 @@ func (r *rig) collect() {
 }
 
 func (r *rig) lists() []client.ObjectList {
-	return []client.ObjectList{&appsv1.StatefulSetList{}, &corev1.ServiceList{}, &corev1.ConfigMapList{}, &policyv1.PodDisruptionBudgetList{}, &networkingv1.NetworkPolicyList{}}
+	return []client.ObjectList{&appsv1.StatefulSetList{}, &corev1.ServiceList{}, &corev1.ConfigMapList{}, &policyv1.PodDisruptionBudgetList{}, &networkingv1.NetworkPolicyList{},
+		&batchv1.CronJobList{}}
 }
 
 // copy is what a cache has that gets no news for a while.
@@ -880,16 +893,227 @@ func TestControllerUnderStress(t *testing.T) {
 					r.sim.Break(fmt.Sprintf("world-%d", random.IntN(3)), []string{"cut", "dead", "silent"}[random.IntN(3)])
 				case 1, 2, 3:
 					r.sim.Heal()
+				case 4:
+					r.change(func(g *v1beta1.ChunkdbGroup) { g.Spec.Members = []int32{1, 3, 3, 5}[random.IntN(4)] })
+				case 5, 6:
+					// People lose or replace one member of a group that is whole.
+					if voters := r.sim.Voters(); r.sim.Whole() && len(voters) > 2 {
+						r.people(voters[random.IntN(len(voters))], random.IntN(3))
+					}
+				case 7:
+					r.sim.Pass(8 * 24 * time.Hour)
 				}
 			}
 			r.sim.Heal()
 			r.restart()
-			// The planner may want to replace a member that was away, which this version only reports.
-			r.until("a group that works", 200, func() bool { return r.is(v1beta1.ConditionAvailable, metav1.ConditionTrue) && r.sim.Leader() != "" })
+			r.until("a healthy group", 300, r.healthy)
 			if groups := r.sim.Groups(); len(groups) > 1 {
 				r.fatal("%d groups", len(groups))
 			}
 		})
+	}
+}
+
+// annotate writes a note on the StatefulSet of a member.
+func (r *rig) annotate(member, key, value string) {
+	r.t.Helper()
+	set := &appsv1.StatefulSet{}
+	r.must(r.api.Get(context.Background(), types.NamespacedName{Namespace: "maps", Name: member}, set))
+	if set.Annotations == nil {
+		set.Annotations = map[string]string{}
+	}
+	set.Annotations[key] = value
+	r.must(r.api.Update(context.Background(), set))
+}
+
+func (r *rig) claim(member string) *corev1.PersistentVolumeClaim {
+	claim := &corev1.PersistentVolumeClaim{}
+	if err := r.api.Get(context.Background(), types.NamespacedName{Namespace: "maps", Name: objects.ClaimName(member)}, claim); err != nil {
+		return nil
+	}
+	return claim
+}
+
+// people is what somebody or something does to a member: 0 asks for a successor, 1 deletes the volume, 2 loses it.
+func (r *rig) people(member string, what int) {
+	claim := r.claim(member)
+	if claim == nil {
+		return
+	}
+	switch what {
+	case 0:
+		if claim.Annotations == nil {
+			claim.Annotations = map[string]string{}
+		}
+		claim.Annotations[objects.ReplaceAnnotation] = "true"
+		r.must(r.api.Update(context.Background(), claim))
+	case 1:
+		r.must(r.api.Delete(context.Background(), claim))
+	case 2:
+		claim.Status.Phase = corev1.ClaimLost
+		r.must(r.api.Status().Update(context.Background(), claim))
+	}
+}
+
+// changes are the operations with members, from a healthy group of some members to another one.
+var changes = map[string]struct {
+	members int32
+	begin   func(*rig)
+	voters  string // at the end
+	left    string // a member whose volume stays for a while
+	kind    string
+}{
+	"grow": {members: 3, begin: func(r *rig) { r.change(func(g *v1beta1.ChunkdbGroup) { g.Spec.Members = 5 }) },
+		voters: "world-0 world-1 world-2 world-3 world-4", kind: "Grow"},
+	"grow from one": {members: 1, begin: func(r *rig) { r.change(func(g *v1beta1.ChunkdbGroup) { g.Spec.Members = 3 }) },
+		voters: "world-0 world-1 world-2", kind: "Grow"},
+	"shrink": {members: 5, begin: func(r *rig) { r.change(func(g *v1beta1.ChunkdbGroup) { g.Spec.Members = 3 }) },
+		voters: "world-0 world-1 world-2", left: "world-4", kind: "Shrink"},
+	"replace a follower": {members: 3, begin: func(r *rig) { r.annotate("world-1", objects.ReplaceAnnotation, "true") },
+		voters: "world-0 world-2 world-3", left: "world-1", kind: "Replace"},
+	"replace the leader": {members: 3, begin: func(r *rig) { r.annotate("world-0", objects.ReplaceAnnotation, "true") },
+		voters: "world-1 world-2 world-3", left: "world-0", kind: "Replace"},
+	"replace the only member": {members: 1, begin: func(r *rig) { r.annotate("world-0", objects.ReplaceAnnotation, "true") },
+		voters: "world-1", left: "world-0", kind: "Replace"},
+	"a deleted claim": {members: 3, begin: func(r *rig) {
+		r.people("world-2", 1)
+		pod := &corev1.Pod{}
+		r.must(r.api.Get(context.Background(), types.NamespacedName{Namespace: "maps", Name: "world-2-0"}, pod))
+		r.must(r.api.Delete(context.Background(), pod))
+	}, voters: "world-0 world-1 world-3", kind: "Replace"},
+	"a claim that waits for its pod": {members: 3, begin: func(r *rig) { r.people("world-2", 1) },
+		voters: "world-0 world-1 world-3", kind: "Replace"},
+	"a lost volume": {members: 3, begin: func(r *rig) { r.people("world-2", 2) },
+		voters: "world-0 world-1 world-3", left: "world-2", kind: "Replace"},
+	"a dead node": {members: 3, begin: func(r *rig) {
+		r.sim.Break("world-2", "dead")
+		r.annotate("world-2", objects.ReplaceAnnotation, "true")
+	}, voters: "world-0 world-1 world-3", left: "world-2", kind: "Replace"},
+	"a new storage class": {members: 1, begin: func(r *rig) {
+		r.change(func(g *v1beta1.ChunkdbGroup) { fast := "fast"; g.Spec.Storage.ClassName = &fast })
+	}, voters: "world-1", left: "world-0", kind: "Replace"},
+}
+
+// start makes a healthy group and begins a change.
+func (r *rig) start(change string) {
+	r.t.Helper()
+	r.until("a healthy group", 80, r.healthy)
+	r.restart()
+	changes[change].begin(r)
+}
+
+// changed checks the end of a change.
+func (r *rig) changed(change string) {
+	r.t.Helper()
+	want := changes[change]
+	r.until("the changed group", 200, func() bool { return strings.Join(r.sim.Voters(), " ") == want.voters && r.healthy() })
+	status := r.group().Status
+	if status.Operation != nil {
+		r.fatal("the operation %+v is still open", status.Operation)
+	}
+	if want.left == "" {
+		return
+	}
+	claim := r.claim(want.left)
+	if claim == nil || claim.Annotations[objects.RetiredAtAnnotation] == "" {
+		r.fatal("the claim of %s has no time: %+v", want.left, claim)
+	}
+	for _, m := range status.Members {
+		if m.Name == want.left && m.Role != "left" {
+			r.fatal("%s has left, and the status says %q", m.Name, m.Role)
+		}
+	}
+}
+
+// An operator can die at any request of a change too.
+func TestControllerChangesMembers(t *testing.T) {
+	for name, change := range changes {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			r := newRig(t, 1, minimal(change.members))
+			r.start(name)
+			seen := false
+			r.until("the operation", 20, func() bool {
+				op := r.group().Status.Operation
+				seen = seen || op != nil && op.Kind == change.kind
+				return seen
+			})
+			r.changed(name)
+			first, step := r.calls/3, r.calls
+			if *thorough {
+				first, step = 1, 1
+			}
+			for _, late := range []bool{false, true} {
+				for n := first; n <= r.calls; n += step {
+					t.Run(fmt.Sprintf("%d late=%v", n, late), func(t *testing.T) {
+						t.Parallel()
+						r := newRig(t, 1, minimal(change.members))
+						r.start(name)
+						r.late, r.dies = late, n
+						r.changed(name)
+					})
+				}
+			}
+			for _, word := range []string{"Begin", "End"} {
+				if !slices.ContainsFunc(r.events.texts, func(e string) bool { return strings.HasPrefix(e, "Normal "+change.kind+" "+word) }) {
+					t.Errorf("no event for the %s of the work: %v", word, r.events.texts)
+				}
+			}
+			if change.left == "" {
+				return
+			}
+			// The volume stays for seven days, and not longer. A pod on a dead node would hold it.
+			r.sim.Heal()
+			r.sim.Pass(6 * 24 * time.Hour)
+			for range 5 {
+				r.turns()
+				r.round()
+			}
+			if r.claim(change.left) == nil {
+				t.Fatal("the volume is gone too early")
+			}
+			r.sim.Pass(2 * 24 * time.Hour)
+			if change.members == 1 {
+				// A group that tolerates no failure keeps every copy, and is healthy with it.
+				r.until("a word about the volume", 20, func() bool {
+					return r.healthy() && strings.Contains(r.condition(v1beta1.ConditionHealthy).Message, "tolerates no failure")
+				})
+				if r.claim(change.left) == nil {
+					t.Error("the volume is gone")
+				}
+				return
+			}
+			r.until("the volume is gone", 20, func() bool { return r.claim(change.left) == nil })
+			r.until("a healthy group", 20, r.healthy)
+		})
+	}
+}
+
+// The status says at each moment of an operation what the operator does or waits for.
+func TestControllerShowsTheWork(t *testing.T) {
+	t.Parallel()
+	r := newRig(t, 1, minimal(3))
+	r.start("replace the leader")
+	r.statuses = nil
+	r.changed("replace the leader")
+	steps := map[string]bool{}
+	for _, status := range r.statuses {
+		op := status.Operation
+		if op == nil {
+			continue
+		}
+		if op.Target != "world-0" || op.Successor != "world-3" || op.Step == "" && op.Waiting == "" {
+			t.Errorf("%+v", op)
+		}
+		steps[op.Step] = true
+		if c := meta.FindStatusCondition(status.Conditions, v1beta1.ConditionProgressing); c == nil || c.Message == "" {
+			t.Errorf("no message beside %+v", op)
+		}
+	}
+	for _, step := range []string{"ApplySet", "Transfer", "ReplaceMember"} {
+		if !steps[step] {
+			t.Errorf("the status never showed %s: %v", step, steps)
+		}
 	}
 }
 
@@ -953,8 +1177,6 @@ func TestControllerReportsWhatIsNotBuilt(t *testing.T) {
 		edit func(*v1beta1.ChunkdbGroup)
 		want string
 	}{
-		"grow":    {func(g *v1beta1.ChunkdbGroup) { g.Spec.Members = 5 }, "add a member"},
-		"shrink":  {func(g *v1beta1.ChunkdbGroup) { g.Spec.Members = 1 }, "remove a member"},
 		"upgrade": {func(g *v1beta1.ChunkdbGroup) { g.Spec.Image = "example/chunkdb:2.0.1" }, "restart or upgrade"},
 		"flags":   {func(g *v1beta1.ChunkdbGroup) { g.Spec.Flags = map[string]v1beta1.FlagValue{"workers": "2"} }, "restart or upgrade"},
 		"restore": {func(g *v1beta1.ChunkdbGroup) {}, "restore a backup"},
@@ -1124,15 +1346,21 @@ func TestControllerRights(t *testing.T) {
 		}
 	}
 
-	spec := minimal(3)
+	spec := withBackups()
 	spec.Volumes.OnDelete = v1beta1.DeleteVolumes
 	spec.Monitoring = v1beta1.Monitoring{Exporter: true, PodMonitor: true}
 	r := newRig(t, 1, spec)
 	r.until("a healthy group", 60, r.healthy)
+	r.turns()
+	r.finish("one", 1, "failed")
+	r.turns()
 	r.change(func(g *v1beta1.ChunkdbGroup) {
+		g.Spec.Backup = nil
 		g.Spec.Monitoring.PodMonitor = false
 		g.Spec.NetworkPolicy.Enabled = new(bool)
+		g.Spec.Members = 5
 	})
+	r.until("new members", 80, r.healthy)
 	r.until("no policy", 20, func() bool {
 		return apierrors.IsNotFound(r.api.Get(context.Background(), r.key, &networkingv1.NetworkPolicy{}))
 	})
@@ -1147,7 +1375,8 @@ func TestControllerRights(t *testing.T) {
 	}
 	// The cache lists and watches. The recorder writes events. cert-manager and changes by people need the others.
 	for _, known := range []string{"create events", "patch events", "update chunkdbgroups/finalizers", "create certificates",
-		"update certificates", "delete certificates", "update podmonitors", "update services", "update configmaps", "update networkpolicies", "delete poddisruptionbudgets"} {
+		"update certificates", "delete certificates", "update podmonitors", "update services", "update configmaps", "update networkpolicies", "update cronjobs",
+		"delete poddisruptionbudgets", "delete pods"} {
 		if !given[known] {
 			t.Errorf("the right to %s is used or not given", known)
 		}
@@ -1258,10 +1487,20 @@ func TestControllerStatusFitsTheDefinition(t *testing.T) {
 	}
 	r.sim.Heal()
 	r.change(func(g *v1beta1.ChunkdbGroup) { g.Spec.Members = 5 })
+	r.until("a larger group", 80, r.healthy)
+	r.annotate("world-4", objects.ReplaceAnnotation, "true")
+	r.until("a successor", 80, func() bool { return r.healthy() && slices.Contains(r.sim.Voters(), "world-5") })
+	r.change(func(g *v1beta1.ChunkdbGroup) { g.Spec.Image = "v2" })
 	r.until("a report", 60, func() bool { return r.condition(v1beta1.ConditionProgressing).Reason == "NotBuilt" })
 	r.must(r.api.Delete(context.Background(), r.group()))
 	r.until("the resource is gone", 60, func() bool { return r.group() == nil })
+	var last []byte
 	for _, status := range r.statuses {
+		data, err := json.Marshal(status)
+		if err != nil || bytes.Equal(data, last) {
+			continue
+		}
+		last = data
 		group := &v1beta1.ChunkdbGroup{TypeMeta: metav1.TypeMeta{APIVersion: "chunkdb.eventvoid.dev/v1beta1", Kind: "ChunkdbGroup"},
 			ObjectMeta: metav1.ObjectMeta{Name: "world", Namespace: "maps"}, Spec: minimal(3), Status: status}
 		object, err := runtime.DefaultUnstructuredConverter.ToUnstructured(group)
@@ -1837,6 +2076,23 @@ func TestControllerWaitsBrieflyForASilentMember(t *testing.T) {
 	}
 	if len(r.limits) < 30 || long > 4 {
 		t.Errorf("%d of %d looks waited the whole time", long, len(r.limits))
+	}
+}
+
+// People correct an image that no server starts with. The operator deletes the pods that never worked, and nobody else.
+func TestControllerRepairsABadImage(t *testing.T) {
+	t.Parallel()
+	spec := minimal(3)
+	spec.Image = "crash"
+	r := newRig(t, 1, spec)
+	for range 20 {
+		r.turns()
+		r.round()
+	}
+	r.change(func(g *v1beta1.ChunkdbGroup) { g.Spec.Image = "v1" })
+	r.until("a healthy group", 200, r.healthy)
+	if !r.used["delete pods"] {
+		t.Error("no pod was deleted, so nothing tests this right")
 	}
 }
 

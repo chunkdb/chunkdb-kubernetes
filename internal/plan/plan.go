@@ -210,7 +210,9 @@ func (p *planner) warnings() []Warning {
 	}
 	for _, name := range p.names {
 		m := p.seen.Members[name]
-		if p.unreachable(name) {
+		if p.unreachable(name) && p.left(name) {
+			add(ReasonPodKept, name, "the member has left, but its pod stays until its node reports; delete the node if it does not come back")
+		} else if p.unreachable(name) {
 			text := "the node does not report; ask for a replacement if it does not come back"
 			if m.Pod.Deleting {
 				text = "the node does not report, so nobody stops the pod; ask for a replacement if it does not come back"

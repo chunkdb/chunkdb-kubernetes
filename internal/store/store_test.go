@@ -49,6 +49,18 @@ func behaves(t *testing.T, s Store) {
 	if _, err := s.Get(ctx, "a/two", 5); err == nil {
 		t.Error("an object above the limit is read")
 	}
+	if reader, err := s.Open(ctx, "a/two"); err != nil {
+		t.Errorf("open: %v", err)
+	} else if data, err := io.ReadAll(reader); err != nil || string(data) != "second" || reader.Close() != nil {
+		t.Errorf("open: %q, %v", data, err)
+	}
+	if reader, err := s.Open(ctx, "a/three"); err == nil {
+		if _, err = io.ReadAll(reader); !errors.Is(err, ErrNotFound) {
+			t.Errorf("open of nothing: %v", err)
+		}
+	} else if !errors.Is(err, ErrNotFound) {
+		t.Errorf("open of nothing: %v", err)
+	}
 	if _, err := s.Stat(ctx, "a/three"); !errors.Is(err, ErrNotFound) {
 		t.Errorf("stat of nothing: %v", err)
 	}

@@ -34,6 +34,7 @@ type settings struct {
 	domain, spaces    string
 	health, metrics   string
 	namespace, labels string
+	image             string
 }
 
 func parse(args []string) (settings, error) {
@@ -46,6 +47,7 @@ func parse(args []string) (settings, error) {
 	flags.StringVar(&s.metrics, "metrics-bind-address", ":8080", "the address of /metrics, or 0 for none")
 	flags.StringVar(&s.namespace, "namespace", os.Getenv("POD_NAMESPACE"), "the namespace of the operator itself")
 	flags.StringVar(&s.labels, "pod-labels", "", "the labels of the pods of the operator, for the network policies of the groups, as key=value with commas")
+	flags.StringVar(&s.image, "image", "", "the image of the operator itself, which the backup jobs of the groups use too")
 	if err := flags.Parse(args); err != nil {
 		return s, err
 	}
@@ -106,7 +108,7 @@ func run(args []string) error {
 	reconciler := &controller.Reconciler{
 		Client: manager.GetClient(), Direct: manager.GetAPIReader(), Events: manager.GetEventRecorder("chunkdb-operator"),
 		Clock: clock, Connect: controller.Connect, Random: rand.Reader,
-		Operator: objects.Operator{Namespace: s.namespace, PodLabels: pods, ClusterDomain: s.domain},
+		Operator: objects.Operator{Namespace: s.namespace, PodLabels: pods, Image: s.image, ClusterDomain: s.domain},
 	}
 	if err := reconciler.Watch(manager); err != nil {
 		return err

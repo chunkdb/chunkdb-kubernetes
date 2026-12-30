@@ -108,13 +108,25 @@ func (d *Dir) Stat(_ context.Context, key string) (Object, error) {
 }
 
 // Get reads a file.
-func (d *Dir) Get(_ context.Context, key string, limit int64) ([]byte, error) {
+func (d *Dir) Get(ctx context.Context, key string, limit int64) ([]byte, error) {
+	file, err := d.Open(ctx, key)
+	if err != nil {
+		return nil, err
+	}
+	defer file.Close()
+	return readAll(file, limit)
+}
+
+// Open opens a file for reading.
+func (d *Dir) Open(ctx context.Context, key string) (io.ReadCloser, error) {
 	file, err := d.root.Open(key)
 	if err != nil {
 		return nil, notFound(err)
 	}
-	defer file.Close()
-	return readAll(file, limit)
+	return struct {
+		io.Reader
+		io.Closer
+	}{withContext{ctx, file}, file}, nil
 }
 
 // List walks through the directory. It follows no links.

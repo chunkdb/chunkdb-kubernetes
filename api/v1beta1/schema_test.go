@@ -187,6 +187,8 @@ paused: true
 		"two destinations":         {spec: minimal + "backup: {schedule: \"@daily\", destination: {claimName: a, s3: {endpoint: \"https://a\", bucket: abc, credentialsSecretName: b}}}", want: "exactly one"},
 		"no TLS":                   {spec: minimal + "backup: {schedule: \"@daily\", destination: {s3: {endpoint: \"http://a\", bucket: abc, credentialsSecretName: b}}}", want: "endpoint has no TLS"},
 		"no TLS wanted":            {spec: minimal + "backup: {schedule: \"@daily\", destination: {s3: {endpoint: \"http://a\", allowHTTP: true, bucket: abc, credentialsSecretName: b}}}"},
+		"short backups":            {spec: minimal + "backup: {schedule: \"@daily\", destination: {claimName: a}, timeout: 10s}", want: "timeout is at least"},
+		"no room for backups":      {spec: minimal + "backup: {schedule: \"@daily\", destination: {claimName: a}, staging: {size: \"0\"}}", want: "above zero"},
 		"no destination":           {spec: minimal + "backup: {schedule: \"@daily\", destination: {}}", want: "exactly one"},
 		"restore added":            {spec: minimal + "restoreFrom: {source: {claimName: a}, name: b}", old: minimal, want: "restoreFrom cannot change"},
 		"negative soak":            {spec: minimal + "update: {soak: -5m}", want: "spec.update.soak"},

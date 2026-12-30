@@ -50,6 +50,12 @@ spec:
             # The network policies of the groups let the pods with these labels in.
             - --pod-labels=app.kubernetes.io/name={{ default .Chart.Name .Values.nameOverride | trunc 63 | trimSuffix "-" }},app.kubernetes.io/instance={{ .Release.Name }}
             - --cluster-domain={{ .Values.clusterDomain }}
+            # The backup jobs of the groups take their program from it.
+            {{- if .Values.image.digest }}
+            - {{ printf "--image=%s@%s" .Values.image.repository .Values.image.digest | quote }}
+            {{- else }}
+            - {{ printf "--image=%s:%s" .Values.image.repository (.Values.image.tag | default .Chart.AppVersion) | quote }}
+            {{- end }}
             {{- with .Values.watchNamespaces }}
             - --watch-namespaces={{ join "," . }}
             {{- end }}

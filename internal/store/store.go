@@ -39,6 +39,8 @@ type Store interface {
 	Stat(ctx context.Context, key string) (Object, error)
 	// Get reads a small object. A larger one than limit is an error.
 	Get(ctx context.Context, key string, limit int64) ([]byte, error)
+	// Open reads an object of any size. The reader gives an error if it ends early.
+	Open(ctx context.Context, key string) (io.ReadCloser, error)
 	// List returns the objects whose key begins with prefix, sorted by key.
 	List(ctx context.Context, prefix string) ([]Object, error)
 	// Delete removes an object. It is no error if there is none.

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"flag"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -14,6 +15,7 @@ import (
 
 	"github.com/chunkdb/chunkdb-kubernetes/internal/backup"
 	"github.com/chunkdb/chunkdb-kubernetes/internal/backup/backuptest"
+	"github.com/chunkdb/chunkdb-kubernetes/internal/command"
 	"github.com/chunkdb/chunkdb-kubernetes/internal/store"
 )
 
@@ -173,14 +175,18 @@ func TestSecretsStayOut(t *testing.T) {
 		t.Errorf("the log has the password:\n%s", output.String())
 	}
 
-	out := &redactor{output: &output}
-	if _, closeStore, err := (settings{s3: store.S3Options{Endpoint: "https://s3.example.com", Bucket: "maps"}, credentials: secrets}).store(out); err != nil {
-		t.Fatal(err)
-	} else {
-		closeStore()
-	}
 	output.Reset()
-	out.log("the service said: %s, %s and %s are wrong", "KEYID-1234", key, "token-1234")
+	out := command.NewLog("chunkdb-backup", &output)
+	var target command.Store
+	flags := flag.NewFlagSet("", flag.ContinueOnError)
+	target.Flags(flags)
+	if err := flags.Parse([]string{"--s3-endpoint", "https://s3.example.com", "--s3-bucket", "maps", "--s3-credentials-dir", secrets}); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := target.Open(out); err != nil {
+		t.Fatal(err)
+	}
+	out.Printf("the service said: %s, %s and %s are wrong", "KEYID-1234", key, "token-1234")
 	if text := output.String(); text != "chunkdb-backup: the service said: [secret], [secret] and [secret] are wrong\n" {
 		t.Error(text)
 	}

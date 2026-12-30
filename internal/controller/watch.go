@@ -5,6 +5,7 @@ import (
 	"time"
 
 	appsv1 "k8s.io/api/apps/v1"
+	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
 	networkingv1 "k8s.io/api/networking/v1"
 	policyv1 "k8s.io/api/policy/v1"
@@ -48,7 +49,7 @@ func CacheOptions(namespaces []string) cache.Options {
 	utilruntime.Must(err)
 	for _, object := range []client.Object{
 		&corev1.Pod{}, &corev1.PersistentVolumeClaim{}, &corev1.Service{}, &appsv1.StatefulSet{},
-		&policyv1.PodDisruptionBudget{}, &networkingv1.NetworkPolicy{},
+		&policyv1.PodDisruptionBudget{}, &networkingv1.NetworkPolicy{}, &batchv1.CronJob{}, &batchv1.Job{},
 	} {
 		options.ByObject[object] = cache.ByObject{Label: labels.NewSelector().Add(*member)}
 	}
@@ -81,6 +82,7 @@ func (r *Reconciler) Watch(manager ctrl.Manager) error {
 		Watches(&corev1.Pod{}, byLabel).
 		Watches(&appsv1.StatefulSet{}, byLabel).
 		Watches(&corev1.PersistentVolumeClaim{}, byLabel).
+		Watches(&batchv1.Job{}, byLabel).
 		WithOptions(controller.Options{MaxConcurrentReconciles: workers, ReconciliationTimeout: turnLimit,
 			// After an outage of the API server a group is not left alone for long.
 			RateLimiter: workqueue.NewTypedItemExponentialFailureRateLimiter[reconcile.Request](soon, longest)}).

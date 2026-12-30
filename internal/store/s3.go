@@ -138,13 +138,35 @@ func (s *S3) Stat(ctx context.Context, key string) (Object, error) {
 
 // Get reads an object.
 func (s *S3) Get(ctx context.Context, key string, limit int64) ([]byte, error) {
+	object, err := s.Open(ctx, key)
+	if err != nil {
+		return nil, err
+	}
+	defer object.Close()
+	return readAll(object, limit)
+}
+
+// Open reads an object. A missing one is an error of the first read.
+func (s *S3) Open(ctx context.Context, key string) (io.ReadCloser, error) {
 	object, err := s.client.GetObject(ctx, s.options.Bucket, s.options.Prefix+key, minio.GetObjectOptions{})
 	if err != nil {
 		return nil, failed("read", key, err)
 	}
-	defer object.Close()
-	data, err := readAll(object, limit)
-	return data, failed("read", key, err)
+	return &s3Reader{object, key}, nil
+}
+
+// s3Reader explains the errors of a download.
+type s3Reader struct {
+	*minio.Object
+	key string
+}
+
+func (r *s3Reader) Read(p []byte) (int, error) {
+	n, err := r.Object.Read(p)
+	if err != nil && err != io.EOF {
+		err = failed("read", r.key, err)
+	}
+	return n, err
 }
 
 // List returns the objects of the bucket below the prefix.

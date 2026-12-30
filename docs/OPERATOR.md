@@ -58,7 +58,17 @@ Without `tls`, the operator makes a CA for the group and a certificate for 90 da
 kubectl -n maps delete secret world-tls
 ```
 
-Set `tls.issuerRef` to use cert-manager, which renews the certificate, or `tls.secretName` for a Secret of your own with `tls.crt`, `tls.key` and `ca.crt`. If a renewed certificate comes from another CA, `world-ca` keeps the old CA beside the new one. To move a running group to another Secret, put the present CA into its `ca.crt` too. Otherwise the operator changes nothing and asks.
+Set `tls.issuerRef` to use cert-manager, which renews the certificate, or `tls.secretName` for a Secret of your own with `tls.crt`, `tls.key` and `ca.crt`. To move a running group to another Secret, put the present CA into its `ca.crt` too. Otherwise the operator changes nothing and asks.
+
+**A new CA.** If a renewed certificate comes from another CA, the operator adds it to `world-ca` within seconds and keeps the old one. Kubernetes brings the certificate and the ConfigMap into the pods at different times, so for up to two minutes some new connections can fail. To avoid that, add the new CA to `ca.crt` in the ConfigMap `world-ca` two minutes before you change the issuer. Clients need the new `ca.crt` too.
+
+The old CA stays trusted until you take it out. Do it when `CertificateValid` is `True`, and at once if its key has leaked:
+
+```sh
+kubectl -n maps delete configmap world-ca
+```
+
+The operator makes the ConfigMap again with the present CA alone, and the members use it within two minutes.
 
 The Secrets and the volumes stay when you delete the resource. Do not delete `world-operator`, `world-peer` or `world-ca-key` of a group that exists. The operator never makes new ones for it, because the members know the old ones.
 
@@ -135,4 +145,4 @@ The others must still be a majority. The new member gets the vote of the old one
 
 `kubectl delete chunkdbgroup world` stops the members and keeps the volumes. A new resource with the same name continues with the same group and data. To delete the volumes too, set `volumes.onDelete: Delete` first.
 
-The deletion waits for the operator. If it does not run, the resource stays with a time in `metadata.deletionTimestamp` until it runs again. Uninstall the operator only after the groups are deleted. `kubectl delete --cascade=orphan` leaves the servers running, and a new resource with the same name adopts them.
+The deletion waits for the operator. If it does not run, the resource stays with a time in `metadata.deletionTimestamp` until it runs again. Uninstall the operator only after the groups are deleted. `kubectl delete --cascade=orphan` leaves the servers running and keeps the volumes, also with `volumes.onDelete: Delete`, and a new resource with the same name adopts them.

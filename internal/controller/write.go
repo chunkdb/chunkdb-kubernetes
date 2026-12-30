@@ -124,7 +124,8 @@ func (w *work) adopt(ctx context.Context, l *look) (bool, error) {
 	adopted := false
 	for _, name := range slices.Sorted(maps.Keys(l.sets)) {
 		set := l.sets[name]
-		if metav1.GetControllerOf(set) != nil || !set.DeletionTimestamp.IsZero() {
+		// Only the operator gives such names. A copy that people made, with the labels that it kept, is theirs.
+		if metav1.GetControllerOf(set) != nil || !set.DeletionTimestamp.IsZero() || !l.numbered(name) {
 			continue
 		}
 		if p := w.owner(l.group, set); p != nil {

@@ -14,6 +14,7 @@ import (
 	"github.com/chunkdb/chunkdb-kubernetes/api/v1beta1"
 	"github.com/chunkdb/chunkdb-kubernetes/internal/objects"
 	"github.com/chunkdb/chunkdb-kubernetes/internal/plan"
+	"github.com/chunkdb/chunkdb-kubernetes/internal/server"
 )
 
 // The test of the whole controller is in internal/plan/controller_test.go, because it needs the simulated group there.
@@ -129,10 +130,8 @@ func TestProcess(t *testing.T) {
 	waiting := corev1.ContainerState{Waiting: &corev1.ContainerStateWaiting{}}
 	const yes, no = corev1.ConditionTrue, corev1.ConditionFalse
 	pod := func(ready, containers corev1.ConditionStatus, state corev1.ContainerState, edit ...func(*corev1.Pod)) *corev1.Pod {
-		stays := int64(300)
 		p := &corev1.Pod{
-			Spec: corev1.PodSpec{NodeName: "a", Tolerations: []corev1.Toleration{
-				{Key: corev1.TaintNodeUnreachable, Operator: corev1.TolerationOpExists, Effect: corev1.TaintEffectNoExecute, TolerationSeconds: &stays}}},
+			Spec: corev1.PodSpec{NodeName: "a"},
 			Status: corev1.PodStatus{Phase: corev1.PodRunning,
 				Conditions:        []corev1.PodCondition{{Type: corev1.PodReady, Status: ready}, {Type: corev1.ContainersReady, Status: containers}},
 				ContainerStatuses: []corev1.ContainerStatus{{Name: "exporter", State: running}, {Name: objects.ServerContainer, State: state}}}}
@@ -160,16 +159,17 @@ func TestProcess(t *testing.T) {
 		seen signs
 		want plan.Process
 	}{
-		"runs":                            {pod(yes, yes, running), signs{}, plan.ProcessRunning},
-		"starts":                          {pod(no, no, running), ago(time.Hour, 0), plan.ProcessRunning},
-		"has just crashed":                {pod(no, no, waiting), ago(time.Minute, 0), plan.ProcessRunning},
-		"crashed on a node that is there": {pod(no, no, waiting), ago(8*time.Minute, 0), plan.ProcessStopped},
-		"crashed and is never evicted":    {pod(no, no, waiting, func(p *corev1.Pod) { p.Spec.Tolerations[0].TolerationSeconds = nil }), ago(time.Hour, 0), plan.ProcessRunning},
-		"has no node":                     {pod(no, no, waiting, func(p *corev1.Pod) { p.Spec.NodeName = "" }), ago(time.Second, 0), plan.ProcessStopped},
-		"has ended":                       {pod(no, no, waiting, func(p *corev1.Pod) { p.Status.Phase = corev1.PodFailed }), ago(time.Second, 0), plan.ProcessStopped},
-		"was ready, the node is lost":     {pod(no, yes, running), ago(time.Minute, 0), plan.ProcessUnknown},
-		"stops":                           {pod(yes, yes, running, deleted), ago(0, 2*time.Minute), plan.ProcessRunning},
-		"nobody confirms the stop":        {pod(no, no, running, deleted), ago(0, 4*time.Minute), plan.ProcessUnknown},
+		"runs":                    {pod(yes, yes, running), signs{}, plan.ProcessRunning},
+		"starts":                  {pod(no, no, running), ago(time.Hour, 0), plan.ProcessRunning},
+		"has just crashed":        {pod(no, no, waiting), ago(time.Minute, 0), plan.ProcessRunning},
+		"crashes again and again": {pod(no, no, waiting), signs{silent: now.Add(-time.Hour), wrote: now.Add(-5 * time.Minute)}, plan.ProcessStopped},
+		"crashed, and the kubelet says nothing any more": {pod(no, no, waiting), signs{silent: now.Add(-time.Hour), wrote: now.Add(-7 * time.Minute)}, plan.ProcessRunning},
+		"the last word is from before the silence":       {pod(no, no, waiting), signs{silent: now.Add(-time.Minute), wrote: now.Add(-2 * time.Minute)}, plan.ProcessRunning},
+		"has no node":                 {pod(no, no, waiting, func(p *corev1.Pod) { p.Spec.NodeName = "" }), ago(time.Second, 0), plan.ProcessStopped},
+		"has ended":                   {pod(no, no, waiting, func(p *corev1.Pod) { p.Status.Phase = corev1.PodFailed }), ago(time.Second, 0), plan.ProcessStopped},
+		"was ready, the node is lost": {pod(no, yes, running), ago(time.Minute, 0), plan.ProcessUnknown},
+		"stops":                       {pod(yes, yes, running, deleted), ago(0, 2*time.Minute), plan.ProcessRunning},
+		"nobody confirms the stop":    {pod(no, no, running, deleted), ago(0, 4*time.Minute), plan.ProcessUnknown},
 		"evicted from a node that is lost": {pod(no, no, waiting, deleted, func(p *corev1.Pod) {
 			p.Status.Conditions = append(p.Status.Conditions, corev1.PodCondition{Type: corev1.DisruptionTarget, Status: yes, Reason: "DeletionByTaintManager"})
 		}), ago(6*time.Minute, time.Second), plan.ProcessUnknown},
@@ -199,6 +199,48 @@ func TestClock(t *testing.T) {
 	c.compare(before)
 	if c.Now().Sub(before).Abs() > time.Minute {
 		t.Errorf("the clock jumps to %s", c.Now())
+	}
+}
+
+// The word of a kubelet counts from its first change, not from the first look.
+func TestWordOfTheKubelet(t *testing.T) {
+	m, now, pod := newMemory("a"), time.Now(), &corev1.Pod{ObjectMeta: metav1.ObjectMeta{UID: "p"}}
+	say := func(restarts int32) {
+		pod.Status.ContainerStatuses = []corev1.ContainerStatus{{Name: objects.ServerContainer, RestartCount: restarts,
+			State: corev1.ContainerState{Waiting: &corev1.ContainerStateWaiting{Reason: "CrashLoopBackOff"}}}}
+	}
+	say(1)
+	if s := m.watch(pod, false, now); !s.wrote.IsZero() {
+		t.Error("the first look is no change")
+	}
+	if s := m.watch(pod, false, now.Add(time.Minute)); !s.wrote.IsZero() {
+		t.Error("the same word is no change")
+	}
+	say(2)
+	if s := m.watch(pod, false, now.Add(2*time.Minute)); !s.wrote.Equal(now.Add(2 * time.Minute)) {
+		t.Errorf("a restart is a change: %s", s.wrote)
+	}
+}
+
+// After a correction of the clock the operator remembers no time from before.
+func TestCorrectedClockForgets(t *testing.T) {
+	m, now, pod := newMemory("a"), time.Now(), &corev1.Pod{ObjectMeta: metav1.ObjectMeta{UID: "p"}}
+	m.watch(pod, false, now)
+	m.progress(pod, server.Reading{}, now)
+	m.sharedAt, m.users = now, true
+	if m.restart(0); len(m.signs) != 1 || len(m.moves) != 1 {
+		t.Error("nothing was corrected")
+	}
+	if m.restart(1); len(m.signs) != 0 || len(m.moves) != 0 || !m.sharedAt.IsZero() || !m.users {
+		t.Errorf("%+v", m)
+	}
+	c := ClockOf(func() time.Time { return now })
+	c.wall = func() time.Time { return now.Add(-time.Hour) }
+	if c.compare(now); c.corrected.Load() != 0 {
+		t.Error("a right clock was corrected")
+	}
+	if c.compare(now.Add(-time.Hour)); c.corrected.Load() != 1 {
+		t.Error("the correction does not count")
 	}
 }
 

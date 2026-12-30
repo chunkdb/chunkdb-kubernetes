@@ -46,6 +46,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
+	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 	"sigs.k8s.io/yaml"
 
 	"github.com/chunkdb/chunkdb-kubernetes/api/v1beta1"
@@ -122,6 +123,7 @@ type rig struct {
 	after       func(verb string, o client.Object) // runs after a write of the operator
 	denied      bool                               // the servers know another password, until the operator connects anew
 	connects    int
+	copied      string        // a StatefulSet that people made
 	certificate func() []byte // what the servers show in place of the Secret
 }
 
@@ -129,7 +131,9 @@ type rig struct {
 type word struct {
 	ready bool
 	state corev1.ContainerState
-	lost  time.Time
+	// restarts grows while the container ends again and again.
+	restarts int32
+	lost     time.Time
 }
 
 type events struct {
@@ -559,6 +563,9 @@ func (r *rig) load() {
 			Labels: plan.Labels{GroupID: owner.GroupID, Identity: owner.Identity, NextMember: owner.NextMember, RetiredAt: owner.RetiredAt}}
 	}
 	for _, s := range sets.Items {
+		if s.Name == r.copied {
+			continue
+		}
 		o.Sets[s.Name] = setOf(&s)
 	}
 	for _, p := range pods.Items {
@@ -641,9 +648,11 @@ func (r *rig) show(pod *corev1.Pod, p plan.SimulatedPod) {
 	}
 	if p.Process != plan.ProcessUnknown {
 		said.ready, said.lost = p.Ready, time.Time{}
-		said.state = corev1.ContainerState{Waiting: &corev1.ContainerStateWaiting{Reason: "CrashLoopBackOff"}}
 		if p.Process == plan.ProcessRunning {
 			said.state = corev1.ContainerState{Running: &corev1.ContainerStateRunning{}}
+		} else {
+			said.state = corev1.ContainerState{Waiting: &corev1.ContainerStateWaiting{Reason: "CrashLoopBackOff"}}
+			said.restarts++
 		}
 	} else if said.lost.IsZero() {
 		said.lost = r.sim.Now()
@@ -671,7 +680,8 @@ func (r *rig) show(pod *corev1.Pod, p plan.SimulatedPod) {
 		pod.Status.Conditions = append(pod.Status.Conditions, corev1.PodCondition{Type: corev1.DisruptionTarget, Status: corev1.ConditionTrue, Reason: "DeletionByTaintManager"})
 	}
 	pod.Status.Phase = corev1.PodRunning
-	pod.Status.ContainerStatuses = []corev1.ContainerStatus{{Name: objects.ServerContainer, State: said.state, Started: &p.Started, Ready: said.ready}}
+	pod.Status.ContainerStatuses = []corev1.ContainerStatus{{Name: objects.ServerContainer, State: said.state, RestartCount: said.restarts,
+		Started: &p.Started, Ready: said.ready}}
 	r.must(r.api.Status().Update(ctx, pod))
 	if evict && pod.DeletionTimestamp == nil {
 		r.must(r.api.Delete(ctx, pod))
@@ -1660,6 +1670,60 @@ func TestControllerDoesNotFight(t *testing.T) {
 	})
 }
 
+// disown takes the owner from every object, as the garbage collector does with --cascade=orphan.
+func (r *rig) disown() {
+	for _, list := range r.lists() {
+		r.must(r.api.List(context.Background(), list))
+		items, err := meta.ExtractList(list)
+		r.must(err)
+		for _, item := range items {
+			o := item.(client.Object)
+			o.SetOwnerReferences(nil)
+			r.must(r.api.Update(context.Background(), o))
+		}
+	}
+}
+
+// People can keep the objects although the spec deletes the volumes. No server stops, whoever is first: the operator or
+// the garbage collector.
+func TestControllerKeepsOrphansAndTheirVolumes(t *testing.T) {
+	t.Parallel()
+	for _, first := range []string{"operator", "collector"} {
+		spec := minimal(3)
+		spec.Volumes.OnDelete = v1beta1.DeleteVolumes
+		r := newRig(t, 1, spec)
+		r.until("a healthy group", 60, r.healthy)
+		id := r.group().Status.GroupID
+		if first == "collector" {
+			r.disown()
+		} else {
+			r.change(func(g *v1beta1.ChunkdbGroup) { g.Finalizers = append(g.Finalizers, metav1.FinalizerOrphanDependents) })
+		}
+		r.writes = nil
+		r.must(r.api.Delete(context.Background(), r.group()))
+		for range 5 {
+			r.turns()
+		}
+		for _, write := range r.writes {
+			if strings.HasPrefix(write, "delete ") || strings.HasPrefix(write, "update statefulsets") {
+				t.Errorf("%s first: %s", first, write)
+			}
+		}
+		if group := r.group(); group != nil {
+			if controllerutil.ContainsFinalizer(group, controller.Finalizer) {
+				t.Fatalf("%s first: the operator holds the resource: %+v", first, r.condition(v1beta1.ConditionProgressing))
+			}
+			r.disown()
+			r.release(group)
+		}
+		r.create()
+		r.until("the same group", 60, r.healthy)
+		if got := r.group().Status.GroupID; got != id {
+			t.Errorf("%s first: group %s, want %s", first, got, id)
+		}
+	}
+}
+
 // kubectl delete --cascade=orphan leaves the objects without an owner. A new resource adopts them, and no server stops.
 func TestControllerAdoptsOrphans(t *testing.T) {
 	t.Parallel()
@@ -1676,16 +1740,14 @@ func TestControllerAdoptsOrphans(t *testing.T) {
 	}
 	before := pods()
 	r.release(r.group())
-	for _, list := range r.lists() {
-		r.must(r.api.List(context.Background(), list))
-		items, err := meta.ExtractList(list)
-		r.must(err)
-		for _, item := range items {
-			o := item.(client.Object)
-			o.SetOwnerReferences(nil)
-			r.must(r.api.Update(context.Background(), o))
-		}
-	}
+	r.disown()
+	// People copied a StatefulSet and kept its labels. The copy is theirs.
+	mine := &appsv1.StatefulSet{}
+	r.must(r.api.Get(context.Background(), types.NamespacedName{Namespace: "maps", Name: "world-0"}, mine))
+	mine = &appsv1.StatefulSet{ObjectMeta: metav1.ObjectMeta{Name: "world-test", Namespace: "maps", Labels: maps.Clone(mine.Labels)}, Spec: mine.Spec}
+	mine.Labels[objects.MemberLabel], mine.Spec.Replicas = "world-test", new(int32)
+	r.copied = "world-test"
+	r.must(r.api.Create(context.Background(), mine))
 	r.create()
 	r.restart()
 	r.until("the same group", 60, r.healthy)
@@ -1697,8 +1759,8 @@ func TestControllerAdoptsOrphans(t *testing.T) {
 		items, err := meta.ExtractList(list)
 		r.must(err)
 		for _, item := range items {
-			if o := item.(client.Object); !metav1.IsControlledBy(o, r.group()) {
-				t.Errorf("nobody adopted %T %s", o, o.GetName())
+			if o := item.(client.Object); metav1.IsControlledBy(o, r.group()) == (o.GetName() == "world-test") {
+				t.Errorf("%T %s has the owners %v", o, o.GetName(), o.GetOwnerReferences())
 			}
 		}
 	}
@@ -1734,17 +1796,43 @@ func TestControllerJoinsANewCA(t *testing.T) {
 	r := newRig(t, 1, minimal(3))
 	r.until("a healthy group", 60, r.healthy)
 	old, renewed := r.bundle(), secretOf(t, "world-tls")
+	r.turns() // The operator remembers the old certificate now.
 	present := &corev1.Secret{}
 	r.must(r.api.Get(context.Background(), client.ObjectKeyFromObject(renewed), present))
 	present.Data = renewed.Data
 	r.must(r.api.Update(context.Background(), present))
-	r.until("both CAs", 5, func() bool {
-		return strings.Contains(r.bundle(), strings.TrimSpace(old)) && strings.Contains(r.bundle(), strings.TrimSpace(string(renewed.Data[objects.CAKey])))
-	})
+	// The servers take the certificate about ten seconds after it is in their pods.
+	for range 4 {
+		r.sim.Pass(2 * time.Second)
+		r.turns()
+	}
+	if !strings.Contains(r.bundle(), strings.TrimSpace(old)) || !strings.Contains(r.bundle(), strings.TrimSpace(string(renewed.Data[objects.CAKey]))) {
+		t.Error("after eight seconds the bundle does not have both CAs")
+	}
 	for range 5 {
 		r.turns()
 		r.round()
 	}
+	if c := r.condition(v1beta1.ConditionCertificateValid); !strings.Contains(c.Message, "an earlier CA") {
+		t.Errorf("nobody tells about the old CA: %s", c.Message)
+	}
+	defer func() {
+		// People take the old CA out, as the guide says, and it does not come back.
+		r.turns()
+		config := &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: "world-ca", Namespace: "maps"}}
+		r.must(r.api.Delete(context.Background(), config))
+		r.sim.Pass(2 * time.Second)
+		r.turns()
+		r.sim.Pass(2 * time.Second)
+		r.turns()
+		for range 3 {
+			r.turns()
+			r.round()
+		}
+		if r.bundle() != string(renewed.Data[objects.CAKey]) || !r.healthy() {
+			t.Error("the old CA is back, or the group is not healthy")
+		}
+	}()
 	if !r.healthy() || r.condition(v1beta1.ConditionCertificateValid).Status != metav1.ConditionTrue || !strings.Contains(r.bundle(), strings.TrimSpace(old)) {
 		t.Errorf("%+v", r.group().Status.Conditions)
 	}
@@ -2006,4 +2094,21 @@ func TestControllerRepairsABadImage(t *testing.T) {
 	if !r.used["delete pods"] {
 		t.Error("no pod was deleted, so nothing tests this right")
 	}
+}
+
+// The volumes of a deleted group can meet a resource with another endpoint, whose name the certificate does not have.
+func TestControllerAsksForACertificateWithTheEndpoint(t *testing.T) {
+	t.Parallel()
+	r := newRig(t, 1, minimal(3))
+	r.until("a healthy group", 60, r.healthy)
+	r.must(r.api.Delete(context.Background(), r.group()))
+	r.until("the resource is gone", 20, func() bool { return r.group() == nil })
+	r.spec.EndpointTemplate = "{member}.example.com"
+	r.create()
+	r.until("a question", 20, func() bool { return r.is(v1beta1.ConditionNeedsDecision, metav1.ConditionTrue) })
+	if c := r.condition(v1beta1.ConditionNeedsDecision); !strings.Contains(c.Message, "delete the Secret world-tls") {
+		t.Error(c.Message)
+	}
+	r.renew()
+	r.until("no question", 20, func() bool { return r.is(v1beta1.ConditionNeedsDecision, metav1.ConditionFalse) })
 }

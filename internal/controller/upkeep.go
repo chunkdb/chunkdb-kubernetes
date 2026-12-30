@@ -11,8 +11,10 @@ import (
 	"k8s.io/apimachinery/pkg/api/equality"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	"github.com/chunkdb/chunkdb-kubernetes/internal/objects"
@@ -39,7 +41,7 @@ func (w *work) upkeep(ctx context.Context, l *look) error {
 	if !l.seen.Shared {
 		return nil // The first step of a group makes these in its order.
 	}
-	if err := w.ensure(ctx, l.group, objects.CABundle(l.group, string(l.shared.bundle))); err != nil {
+	if err := w.keepBundle(ctx, l); err != nil {
 		return err
 	}
 	for _, service := range objects.Services(l.group) {
@@ -65,6 +67,23 @@ func (w *work) upkeep(ctx context.Context, l *look) error {
 		return err
 	}
 	return w.memory.attempt("monitor", l.seen.Now, func() error { return w.monitor(ctx, l) })
+}
+
+// keepBundle keeps the ConfigMap with the CA. What the operator remembers of its content can be older than a change that
+// people made, so any difference only makes the next look decide again.
+func (w *work) keepBundle(ctx context.Context, l *look) error {
+	config := &corev1.ConfigMap{}
+	err := w.Direct.Get(ctx, types.NamespacedName{Namespace: w.key.Namespace, Name: objects.CAConfigMap(l.group.Name)}, config)
+	switch {
+	case client.IgnoreNotFound(err) != nil:
+		return failure("read", config, err)
+	case err != nil || config.Data[objects.CAKey] != string(l.shared.bundle):
+		w.memory.shared = nil
+		return nil
+	case metav1.IsControlledBy(config, l.group):
+		return nil
+	}
+	return w.ensure(ctx, l.group, objects.CABundle(l.group, string(l.shared.bundle)))
 }
 
 func (w *work) monitor(ctx context.Context, l *look) error {

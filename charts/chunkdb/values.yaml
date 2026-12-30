@@ -22,7 +22,7 @@ auth:
 tls:
   # Encrypts all connections. Needs secretName or certManager.issuerRef.name.
   enabled: false
-  # A Secret with tls.crt and tls.key, and with ca.crt if metrics.enabled is true.
+  # A Secret with tls.crt and tls.key, and with ca.crt if metrics.enabled or backup.enabled is true.
   secretName: ""
   certManager:
     issuerRef:
@@ -88,6 +88,56 @@ metrics:
     interval: 15s
     labels: {}
 
+backup:
+  # Makes backups on a schedule. Needs existingClaim or s3.endpoint.
+  enabled: false
+  # In the format of cron, in UTC.
+  schedule: "0 3 * * *"
+  # A user with the right BACKUP, which you create in the server.
+  user: backup
+  # A Secret with the password of that user.
+  existingSecret: ""
+  passwordKey: password
+  # Stores backups in a volume claim that you made. Use it for nothing else.
+  existingClaim: ""
+  # Stores backups in a bucket with the S3 interface.
+  s3:
+    # A URL such as https://s3.eu-central-1.amazonaws.com.
+    endpoint: ""
+    # Accepts an http:// URL, which sends the backups without encryption.
+    allowHTTP: false
+    bucket: ""
+    # A folder in the bucket.
+    prefix: ""
+    # Needed only if the service does not tell it.
+    region: ""
+    # A Secret with the keys accessKeyID and secretAccessKey, and if needed sessionToken, and ca.crt with a CA of your own.
+    existingSecret: ""
+  # A backup stays if one of both rules keeps it.
+  retention:
+    # The number of the newest backups to keep.
+    keep: 7
+    # Keeps also all backups that are younger than this number of days.
+    days: 0
+  # The time limit of one try, 6 hours by default. The job with its repeats has 10 minutes more.
+  timeoutSeconds: 21600
+  staging:
+    # The space for a backup while it is made. It needs more than twice the size of a backup.
+    size: 20Gi
+    # Takes the space from a new volume of this storage class, and not from the disk of the node. The volume goes with the pod of the job.
+    # "-" is the default storage class of the cluster.
+    storageClassName: ""
+  # The image with chunkdb-backup. The job runs it in the image of the server, whose chunkdb_restore checks each backup.
+  image:
+    repository: ghcr.io/chunkdb/chunkdb-operator
+    # Default: the version of the chart.
+    tag: ""
+    # A digest such as sha256:... wins over the tag.
+    digest: ""
+    pullPolicy: IfNotPresent
+  resources:
+    requests: {cpu: 100m, memory: 256Mi}
+
 # A memory limit has to leave room for the caches. See the flag cache-max-bytes.
 resources:
   requests: {cpu: 250m, memory: 512Mi}
@@ -117,6 +167,7 @@ securityContext:
 podLabels: {}
 podAnnotations: {}
 priorityClassName: ""
+# Backup jobs use the same nodeSelector and tolerations.
 nodeSelector: {}
 tolerations: []
 affinity: {}

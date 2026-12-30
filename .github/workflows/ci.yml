@@ -8,6 +8,11 @@ on:
 permissions:
   contents: read
 
+# With bash named here, a command that fails inside a pipe fails the step.
+defaults:
+  run:
+    shell: bash
+
 # A new push to a pull request replaces the run still going for it.
 concurrency:
   group: ${{ github.event_name == 'pull_request' && format('{0}-{1}', github.workflow, github.event.pull_request.number) || github.run_id }}
@@ -82,6 +87,9 @@ jobs:
               echo '---'
               helm template tiles charts/chunkdb --kube-version "$version" --values test/charts/testdata/chunkdb-full.yaml
               echo '---'
+              helm template maps charts/chunkdb --kube-version "$version" \
+                --set backup.enabled=true --set backup.existingSecret=saver --set backup.existingClaim=backups
+              echo '---'
               helm template operator charts/chunkdb-operator --kube-version "$version"
               cat internal/objects/testdata/*.golden.yaml
             } | "$RUNNER_TEMP/kubeconform" -strict -summary -kubernetes-version "$version" \
@@ -102,8 +110,8 @@ jobs:
           # The branch of the same name if there is one, else main.
           for repository in chunkdb chunk-cli; do
             ref=main
-            if git ls-remote --heads "https://github.com/chunkdb/$repository.git" "refs/heads/$BRANCH" \
-                | cut -f 2 | grep -qxF "refs/heads/$BRANCH"; then
+            found=$(git ls-remote --heads "https://github.com/chunkdb/$repository.git" "refs/heads/$BRANCH" | cut -f 2)
+            if grep -qxF "refs/heads/$BRANCH" <<< "$found"; then
               ref=$BRANCH
             fi
             echo "$repository=$ref" >> "$GITHUB_OUTPUT"
@@ -129,14 +137,17 @@ jobs:
       # Until 2.0.0 is published there is no image to pull.
       - name: Build the server image
         run: docker build --tag chunkdb:e2e .sources/chunkdb
+      - name: Build the image for backups
+        run: docker build --tag chunkdb-operator:e2e .
       - name: Create the cluster
         run: |
           GOBIN="$RUNNER_TEMP" go install sigs.k8s.io/kind@v0.33.0
           "$RUNNER_TEMP/kind" create cluster --wait 3m \
             --image kindest/node:v1.37.0@sha256:a1ed56cfb0e7b93589bdf97c8cd566405a265939e3620fc4f5de89adff580ae5
-          "$RUNNER_TEMP/kind" load docker-image chunkdb:e2e
-      - name: Install, write, install again and read
+          "$RUNNER_TEMP/kind" load docker-image chunkdb:e2e chunkdb-operator:e2e
+      - name: Install, write, install again, back up and read
         env:
           CHUNKDB_IMAGE: chunkdb:e2e
+          BACKUP_IMAGE: chunkdb-operator:e2e
           CHUNK_CLI: ${{ runner.temp }}/chunk-cli
         run: test/e2e/chart.sh

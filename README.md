@@ -7,7 +7,7 @@ This repository is in development and has no release yet. The first one comes wi
 | Path | Content |
 |---|---|
 | `charts/chunkdb` | Helm chart for one standalone server, or for a [replication group](docs/GROUP.md) of three or more servers. Each server has its own volume. |
-| `charts/chunkdb-operator` | Helm chart for the operator and its resource `ChunkdbGroup`, which describes a replication group. The operator itself is not ready yet, so this chart does not run a group. |
+| `charts/chunkdb-operator` | Helm chart for the operator and its resource `ChunkdbGroup`, which describes a replication group. It is in development and creates groups. See [what it can do](docs/OPERATOR.md). |
 
 You need Kubernetes 1.35 or later, Helm 3.14 or later, and a storage class. The chart uses the image of server version 2.0.0. Until that version is published, build the image from the server repository, push it to a registry of yours, and set `image.repository` and `image.tag`. Backup jobs also need the image that the `Dockerfile` here builds, in `backup.image`.
 
@@ -93,7 +93,7 @@ helm upgrade world charts/chunkdb --reset-then-reuse-values --set persistence.si
 
 ## Development
 
-Run `go generate ./...` after a change in `api/`, and `go test ./internal/objects ./test/charts -update` after a wanted change of the objects. `test/e2e/chart.sh` and `test/e2e/group.sh` test the chart in a kind cluster.
+Run `go generate ./...` after a change in `api/`, and `go test ./internal/objects ./test/charts -update` after a wanted change of the objects. `test/e2e` has the tests for a kind cluster. `go test ./internal/plan -run TestController -thorough` stops the operator at every one of its requests.
 
 ## License
 

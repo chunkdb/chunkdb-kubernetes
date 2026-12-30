@@ -19,16 +19,13 @@ rules:
   - list
   - watch
   - update
-  - patch
 - apiGroups:
   - chunkdb.eventvoid.dev
   resources:
   - chunkdbgroups/status
   - chunkdbgroups/finalizers
   verbs:
-  - get
   - update
-  - patch
 - apiGroups:
   - apps
   resources:
@@ -39,23 +36,43 @@ rules:
   - watch
   - create
   - update
-  - patch
   - delete
 - apiGroups:
   - ""
   resources:
-  - services
   - persistentvolumeclaims
-  - secrets
-  - configmaps
   verbs:
   - get
   - list
   - watch
   - create
   - update
-  - patch
   - delete
+- apiGroups:
+  - ""
+  resources:
+  - services
+  verbs:
+  - get
+  - list
+  - watch
+  - create
+  - update
+- apiGroups:
+  - ""
+  resources:
+  - secrets
+  verbs:
+  - get
+  - create
+- apiGroups:
+  - ""
+  resources:
+  - configmaps
+  verbs:
+  - get
+  - create
+  - update
 - apiGroups:
   - ""
   resources:
@@ -65,20 +82,6 @@ rules:
   - list
   - watch
   - patch
-  - delete
-- apiGroups:
-  - batch
-  resources:
-  - jobs
-  - cronjobs
-  verbs:
-  - get
-  - list
-  - watch
-  - create
-  - update
-  - patch
-  - delete
 - apiGroups:
   - policy
   resources:
@@ -89,7 +92,6 @@ rules:
   - watch
   - create
   - update
-  - patch
   - delete
 - apiGroups:
   - networking.k8s.io
@@ -101,11 +103,9 @@ rules:
   - watch
   - create
   - update
-  - patch
   - delete
 - apiGroups:
   - events.k8s.io
-  - ""
   resources:
   - events
   verbs:
@@ -117,11 +117,8 @@ rules:
   - certificates
   verbs:
   - get
-  - list
-  - watch
   - create
   - update
-  - patch
   - delete
 - apiGroups:
   - monitoring.coreos.com
@@ -129,11 +126,8 @@ rules:
   - podmonitors
   verbs:
   - get
-  - list
-  - watch
   - create
   - update
-  - patch
   - delete
 ---
 apiVersion: rbac.authorization.k8s.io/v1
@@ -181,9 +175,12 @@ spec:
       containers:
       - args:
         - --leader-elect
+        - --pod-labels=app.kubernetes.io/name=chunkdb-operator,app.kubernetes.io/instance=world
         - --cluster-domain=cluster.local
         - --health-probe-bind-address=:8081
         - --metrics-bind-address=:8080
+        command:
+        - /chunkdb-operator
         env:
         - name: POD_NAMESPACE
           valueFrom:
@@ -254,11 +251,8 @@ rules:
   - leases
   verbs:
   - get
-  - list
-  - watch
   - create
   - update
-  - patch
 - apiGroups:
   - events.k8s.io
   - ""

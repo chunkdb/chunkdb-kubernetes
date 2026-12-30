@@ -9,29 +9,16 @@ import (
 	"github.com/chunkdb/chunkdb-kubernetes/api/v1beta1"
 )
 
-// Quorum is what the budget needs to know about the present group.
-type Quorum struct {
-	// Voters in the committed list of the group.
-	Voters int32
-	// FailuresTolerated as the leader reports it, or 0 while no leader does.
-	FailuresTolerated int32
-	// Operating is true while an operation runs.
-	Operating bool
-}
-
-// DisruptionBudget limits how many voters a drain may stop. It is nil for one voter, because a budget would block every drain.
-func DisruptionBudget(group *v1beta1.ChunkdbGroup, quorum Quorum) *policyv1.PodDisruptionBudget {
-	if quorum.Voters <= 1 {
+// DisruptionBudget keeps this many voters during a drain. It is nil for zero, because one voter gets no budget: it would
+// block every drain.
+func DisruptionBudget(group *v1beta1.ChunkdbGroup, available int) *policyv1.PodDisruptionBudget {
+	if available <= 0 {
 		return nil
-	}
-	available := quorum.Voters - 1
-	if quorum.FailuresTolerated <= 0 || quorum.Operating {
-		available = quorum.Voters
 	}
 	object := &policyv1.PodDisruptionBudget{
 		ObjectMeta: owned(group, group.Name),
 		Spec: policyv1.PodDisruptionBudgetSpec{
-			MinAvailable: ptr.To(intstr.FromInt32(available)),
+			MinAvailable: ptr.To(intstr.FromInt32(int32(available))),
 			Selector:     &metav1.LabelSelector{MatchLabels: with(GroupSelector(group), VoterLabel, labelTrue)},
 		},
 	}

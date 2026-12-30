@@ -467,6 +467,8 @@ metadata:
     chunkdb.eventvoid.dev/endpoint: chunks://world-7-0.world-members.maps.svc:4242/
     chunkdb.eventvoid.dev/group-id: 3a78d434c7124ad8a8baa1b094e8b041
     chunkdb.eventvoid.dev/identity: abababababababababababababababab
+    chunkdb.eventvoid.dev/next-member: "8"
+    chunkdb.eventvoid.dev/restored-from: old/1
   labels:
     app.kubernetes.io/instance: world
     app.kubernetes.io/managed-by: chunkdb-operator
@@ -512,7 +514,7 @@ spec:
   template:
     metadata:
       annotations:
-        chunkdb.eventvoid.dev/template-hash: c7dd73c1ba5d5053
+        chunkdb.eventvoid.dev/template-hash: 0d02515b9fa10df7
       labels:
         app.kubernetes.io/instance: world
         app.kubernetes.io/managed-by: chunkdb-operator

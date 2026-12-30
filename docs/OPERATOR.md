@@ -1,0 +1,95 @@
+# Run a group with the operator
+
+The operator creates replication groups from a resource, `ChunkdbGroup`, and keeps their Services, certificates and passwords. It is in development. This version creates a group, keeps its status, and takes the volumes of a deleted group over. It cannot yet change the number of members, restart or upgrade a member, replace one, enlarge a volume, restore a backup, run backups, or renew the certificates that it made. It reports such a change in the status and leaves the group alone. For a group with all these steps, use the [chart chunkdb](GROUP.md).
+
+## Install
+
+```sh
+helm install chunkdb-operator charts/chunkdb-operator --namespace chunkdb-operator --create-namespace
+```
+
+Two replicas run and one of them works. With `watchNamespaces` the operator has rights only in the namespaces that you name. [values.yaml](../charts/chunkdb-operator/values.yaml) explains every setting.
+
+Whoever may create or change a `ChunkdbGroup` can read every Secret of its namespace, because `podTemplate.volumes` can mount any of them into an image that the same person chooses. So give this right only to people who may read the Secrets.
+
+## Create a group
+
+```yaml
+apiVersion: chunkdb.eventvoid.dev/v1beta1
+kind: ChunkdbGroup
+metadata: {name: world, namespace: maps}
+spec:
+  members: 3
+  image: ghcr.io/chunkdb/chunkdb:2.0.0
+  storage: {size: 20Gi}
+```
+
+```sh
+kubectl apply -f group.yaml
+kubectl -n maps wait chunkdbgroup/world --for=condition=Healthy --timeout=10m
+```
+
+Each member needs a node of its own. For a test on fewer nodes, set `placement.hosts: Prefer`. `kubectl explain chunkdbgroup.spec` lists all fields.
+
+## Connect
+
+| Service | Leads to |
+|---|---|
+| `world-leader` | the member that takes writes |
+| `world-readers` | the members that keep up with it |
+| `world` | all members that are ready |
+
+The user is `admin`. Its password is in the Secret `world-admin`, and the certificate of the CA is in the ConfigMap `world-ca`:
+
+```sh
+export CHUNKDB_PASSWORD=$(kubectl -n maps get secret world-admin -o go-template='{{.data.password | base64decode}}')
+kubectl -n maps get configmap world-ca -o go-template='{{index .data "ca.crt"}}' > ca.crt
+kubectl -n maps port-forward service/world-leader 4242 &
+chunk-cli --uri chunks://admin@localhost:4242/ --tls-ca ca.crt "SHOW REPLICATION GROUP"
+```
+
+Only pods of the same namespace can connect, unless you set `networkPolicy.clients`. After a failover the Service of the leader follows within a few seconds.
+
+## Certificates and passwords
+
+Without `tls`, the operator makes a CA for the group and a certificate for 90 days. It does not renew the certificate yet. The condition `CertificateValid` becomes false 30 days before the end. Then delete the Secret with the certificate, and the operator makes a new one with the same CA. The servers take it by themselves within some minutes, without a restart:
+
+```sh
+kubectl -n maps delete secret world-tls
+```
+
+Set `tls.issuerRef` to use cert-manager, which renews the certificate, or `tls.secretName` for a Secret of your own with `tls.crt`, `tls.key` and `ca.crt`. To move a running group to another Secret, put the present CA into its `ca.crt` too. Otherwise the operator changes nothing and asks.
+
+**A new CA.** If a renewed certificate comes from another CA, the operator adds it to `world-ca` within seconds and keeps the old one. Kubernetes brings the certificate and the ConfigMap into the pods at different times, so for up to two minutes some new connections can fail. To avoid that, add the new CA to `ca.crt` in the ConfigMap `world-ca` two minutes before you change the issuer. Clients need the new `ca.crt` too.
+
+The old CA stays trusted until you take it out. Do it when `CertificateValid` is `True`, and at once if its key has leaked:
+
+```sh
+kubectl -n maps delete configmap world-ca
+```
+
+The operator makes the ConfigMap again with the present CA alone, and the members use it within two minutes.
+
+The Secrets and the volumes stay when you delete the resource. Do not delete `world-operator`, `world-peer` or `world-ca-key` of a group that exists. The operator never makes new ones for it, because the members know the old ones.
+
+## Look at the status
+
+```sh
+kubectl -n maps describe chunkdbgroup world
+```
+
+| Condition | Meaning |
+|---|---|
+| `Available` | A leader takes writes. |
+| `Healthy` | All members have a vote and keep up. |
+| `Progressing` | The operator works or waits. The message says for what. `False` with a problem means that it cannot go on. |
+| `NeedsDecision` | Only a person can go on. The message says what to do. |
+| `CertificateValid` | The certificate of the servers is valid for more than 30 days, has all names, and every member shows it. |
+
+The operator writes the conditions. While it does not run, they keep their last value, so `Available` can say `True` for a group that has stopped. The group itself does not need the operator to go on or to elect a leader. Only the Services `world-leader` and `world-readers` stay as they were.
+
+## Delete a group
+
+`kubectl delete chunkdbgroup world` stops the members and keeps the volumes. A new resource with the same name continues with the same group and data. To delete the volumes too, set `volumes.onDelete: Delete` first.
+
+The deletion waits for the operator. If it does not run, the resource stays with a time in `metadata.deletionTimestamp` until it runs again. Uninstall the operator only after the groups are deleted. `kubectl delete --cascade=orphan` leaves the servers running and keeps the volumes, also with `volumes.onDelete: Delete`, and a new resource with the same name adopts them.

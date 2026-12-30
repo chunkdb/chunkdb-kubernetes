@@ -9,6 +9,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
@@ -102,7 +103,7 @@ func TestGolden(t *testing.T) {
 				CABundle(group, "bundle\n"),
 				Certificate(group, operator),
 				NetworkPolicy(group, operator),
-				DisruptionBudget(group, Quorum{Voters: group.Spec.Members, FailuresTolerated: group.Spec.Members / 2}),
+				DisruptionBudget(group, int(group.Spec.Members)-1),
 				PodMonitor(group),
 			)
 			founder := members(group)[0]
@@ -110,7 +111,7 @@ func TestGolden(t *testing.T) {
 			// A replacement after the group has its ID.
 			late := Member{Name: MemberName(group.Name, 7), Image: "example/older", GroupID: groupID, Peers: founder.Peers}
 			objects = append(objects,
-				Claim(group, late.Name, ClaimOwner{GroupID: groupID, Identity: strings.Repeat("ab", 16)}), StatefulSet(group, late))
+				Claim(group, late.Name, ClaimOwner{GroupID: groupID, Identity: strings.Repeat("ab", 16), NextMember: 8, RestoredFrom: "old/1"}), StatefulSet(group, late))
 			golden(t, name, objects)
 			if !reflect.DeepEqual(group, before) {
 				t.Error("a function changed the group")
@@ -200,28 +201,77 @@ func TestUserLabelsDoNotOverride(t *testing.T) {
 
 func TestDisruptionBudget(t *testing.T) {
 	group := load(t, "minimal")
-	for _, test := range []struct {
-		quorum Quorum
-		want   int32 // 0 for no budget
-	}{
-		{Quorum{Voters: 0}, 0},
-		{Quorum{Voters: 1}, 0},
-		{Quorum{Voters: 2}, 2},
-		{Quorum{Voters: 3, FailuresTolerated: 1}, 2},
-		{Quorum{Voters: 3, FailuresTolerated: 0}, 3},
-		{Quorum{Voters: 3, FailuresTolerated: 1, Operating: true}, 3},
-		{Quorum{Voters: 5, FailuresTolerated: 2}, 4},
-		{Quorum{Voters: 5, FailuresTolerated: 1}, 4},
-	} {
-		budget := DisruptionBudget(group, test.quorum)
-		if budget == nil {
-			if test.want != 0 {
-				t.Errorf("%+v: no budget", test.quorum)
-			}
-			continue
+	if DisruptionBudget(group, 0) != nil {
+		t.Error("one voter has a budget, which blocks every drain")
+	}
+	if got := DisruptionBudget(group, 2).Spec.MinAvailable.IntVal; got != 2 {
+		t.Errorf("minAvailable %d, want 2", got)
+	}
+}
+
+// All members have one revision, or an upgrade would never end.
+func TestRevision(t *testing.T) {
+	group := load(t, "full")
+	all := members(group)
+	for _, member := range all {
+		if got := templateHash(StatefulSet(group, member)); got != Revision(group, group.Spec.Image) {
+			t.Errorf("%s has the revision %s", member.Name, got)
 		}
-		if got := budget.Spec.MinAvailable.IntVal; got != test.want {
-			t.Errorf("%+v: minAvailable %d, want %d", test.quorum, got, test.want)
+	}
+}
+
+func TestStartFlags(t *testing.T) {
+	group := load(t, "full")
+	first := members(group)[0]
+	set := StatefulSet(group, first)
+	for name, member := range map[string]Member{
+		"create":  first,
+		"member":  {Name: first.Name, Image: first.Image, Voter: true, GroupID: groupID, Peers: first.Peers[:2]},
+		"learner": {Name: first.Name, Image: first.Image, GroupID: groupID, Peers: first.Peers},
+		"stopped": {Name: first.Name, Image: first.Image, Voter: true, GroupID: groupID, Peers: first.Peers, Stopped: true},
+	} {
+		want := StatefulSet(group, member)
+		if got := Rebind(set, member); !reflect.DeepEqual(got, want) {
+			t.Errorf("%s: a set with other start flags differs from a new one:\n%v\n%v", name, got.Spec.Template, want.Spec.Template)
+		}
+		read := StartOf(want.Spec.Template.Spec)
+		read.Name, read.Stopped = member.Name, member.Stopped
+		if !reflect.DeepEqual(read, member) {
+			t.Errorf("%s: read %+v, want %+v", name, read, member)
+		}
+	}
+	if !reflect.DeepEqual(set, StatefulSet(group, first)) {
+		t.Error("Rebind changed its argument")
+	}
+}
+
+// A member with the settings of another one gets everything but the name from it, also if the spec has changed.
+func TestLike(t *testing.T) {
+	group := load(t, "full")
+	all := members(group)
+	old := StatefulSet(group, all[1])
+	want := StatefulSet(group, all[4])
+	group.Spec.Flags["workers"] = "99"
+	if got := Like(group, old, all[4]); !reflect.DeepEqual(got, want) {
+		t.Errorf("got\n%v\nwant\n%v", got.Spec.Template, want.Spec.Template)
+	}
+}
+
+func TestClaimOwner(t *testing.T) {
+	group := load(t, "minimal")
+	owner := ClaimOwner{GroupID: groupID, Identity: "ab", NextMember: 4, RestoredFrom: "old/1", RetiredAt: time.Date(2027, 1, 2, 3, 4, 5, 0, time.UTC)}
+	claim := Claim(group, "world-3", owner)
+	if got, err := OwnerOf(claim); err != nil || got != owner {
+		t.Errorf("read %+v (%v), want %+v", got, err, owner)
+	}
+	ClaimOwner{}.Annotate(claim)
+	if got, err := OwnerOf(claim); err != nil || got != (ClaimOwner{}) || claim.Annotations[EndpointAnnotation] == "" {
+		t.Errorf("read %+v (%v) from %v", got, err, claim.Annotations)
+	}
+	for _, key := range []string{NextMemberAnnotation, RetiredAtAnnotation} {
+		claim.Annotations = map[string]string{key: "soon"}
+		if _, err := OwnerOf(claim); err == nil {
+			t.Errorf("%s: no error", key)
 		}
 	}
 }
@@ -257,10 +307,17 @@ func TestEndpoint(t *testing.T) {
 		"":                             "chunks://world-3-0.world-members.maps.svc:4242/",
 		"{member}.example.com":         "chunks://world-3.example.com:4242/",
 		"{member}.eu.example.com:5000": "chunks://world-3.eu.example.com:5000/",
+		"db-{member}.example.com":      "chunks://db-world-3.example.com:4242/",
 	} {
 		group.Spec.EndpointTemplate = template
 		if got := Endpoint(group, MemberName("world", 3)); got != want {
 			t.Errorf("%q: %s, want %s", template, got, want)
+		}
+		if got := MemberOf(group, want); got != MemberName("world", 3) {
+			t.Errorf("%q: %s is the endpoint of %s", template, want, got)
+		}
+		if got := MemberOf(group, "chunks://other.example.com:1/"); got != "chunks://other.example.com:1/" {
+			t.Errorf("%q: a foreign endpoint is the one of %s", template, got)
 		}
 	}
 	if names := CertificateNames(group, "cluster.local"); len(names) < 8 {

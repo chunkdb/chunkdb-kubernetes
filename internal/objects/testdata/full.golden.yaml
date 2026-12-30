@@ -198,6 +198,7 @@ spec:
   - '*.world-members.maps.svc.cluster.local'
   - '*.world.example.com'
   - db.example.com
+  - localhost
   duration: 2160h
   issuerRef:
     group: cert-manager.io
@@ -618,6 +619,8 @@ metadata:
     chunkdb.eventvoid.dev/endpoint: chunks://world-7.world.example.com:5000/
     chunkdb.eventvoid.dev/group-id: 3a78d434c7124ad8a8baa1b094e8b041
     chunkdb.eventvoid.dev/identity: abababababababababababababababab
+    chunkdb.eventvoid.dev/next-member: "8"
+    chunkdb.eventvoid.dev/restored-from: old/1
   labels:
     app.kubernetes.io/instance: world
     app.kubernetes.io/managed-by: chunkdb-operator
@@ -664,7 +667,7 @@ spec:
   template:
     metadata:
       annotations:
-        chunkdb.eventvoid.dev/template-hash: 1c2b26ba03646887
+        chunkdb.eventvoid.dev/template-hash: 31b97bfd666f737b
         example.com/note: hello
       labels:
         app.kubernetes.io/instance: world

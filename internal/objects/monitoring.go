@@ -5,9 +5,16 @@ import (
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 
 	"github.com/chunkdb/chunkdb-kubernetes/api/v1beta1"
 )
+
+// CertificateKind is the kind of cert-manager.
+var CertificateKind = schema.GroupVersionKind{Group: "cert-manager.io", Version: "v1", Kind: "Certificate"}
+
+// PodMonitorKind is the kind of the Prometheus operator.
+var PodMonitorKind = schema.GroupVersionKind{Group: "monitoring.coreos.com", Version: "v1", Kind: "PodMonitor"}
 
 // PodMonitor lets the Prometheus operator find the exporters. It is nil if the group wants none.
 func PodMonitor(group *v1beta1.ChunkdbGroup) *unstructured.Unstructured {
@@ -18,7 +25,7 @@ func PodMonitor(group *v1beta1.ChunkdbGroup) *unstructured.Unstructured {
 	for key, value := range GroupSelector(group) {
 		selector[key] = value
 	}
-	object := custom("monitoring.coreos.com/v1", "PodMonitor", map[string]any{
+	object := custom(PodMonitorKind.GroupVersion().String(), PodMonitorKind.Kind, map[string]any{
 		"selector": map[string]any{"matchLabels": selector},
 		"podMetricsEndpoints": []any{map[string]any{
 			"port":     metricsPortName,

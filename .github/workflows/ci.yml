@@ -53,6 +53,25 @@ jobs:
           CHUNKDB_REQUIRE_HELM: '1'
         run: go test -race -count=1 ./...
 
+  # The Go job plays a few hundred histories. This one plays many, and stops the operator at every one of its requests.
+  model:
+    name: ${{ matrix.name }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {name: Histories of the planner, args: -run TestModel -histories 20000}
+          - {name: Operator stopped at every request, args: -run TestController -thorough}
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+      - name: Test
+        run: go test -count=1 -timeout 55m ./internal/plan ${{ matrix.args }}
+
   charts:
     name: Charts (Helm ${{ matrix.helm }})
     runs-on: ubuntu-latest
@@ -109,6 +128,7 @@ jobs:
         include:
           - {name: Standalone chart, test: chart}
           - {name: Group of the chart, test: group, config: --config test/e2e/kind-group.yaml}
+          - {name: Operator, test: operator, config: --config test/e2e/kind-group.yaml}
     steps:
       - uses: actions/checkout@v5
       - name: Choose the branches of the server and the client
@@ -150,7 +170,7 @@ jobs:
         run: |
           printf 'FROM chunkdb:e2e\nCOPY chunk-cli /usr/local/bin/\n' > "$RUNNER_TEMP/client.Dockerfile"
           docker build --tag chunkdb-client:e2e --file "$RUNNER_TEMP/client.Dockerfile" "$RUNNER_TEMP"
-      - name: Build the image for backups
+      - name: Build the image of the operator and the backups
         run: docker build --tag chunkdb-operator:e2e .
       - name: Create the cluster
         run: |
@@ -162,5 +182,6 @@ jobs:
         env:
           CHUNKDB_IMAGE: chunkdb:e2e
           BACKUP_IMAGE: chunkdb-operator:e2e
+          OPERATOR_IMAGE: chunkdb-operator:e2e
           CHUNK_CLI: ${{ runner.temp }}/chunk-cli
         run: test/e2e/${{ matrix.test }}.sh

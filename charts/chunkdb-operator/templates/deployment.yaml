@@ -44,8 +44,11 @@ spec:
           image: {{ printf "%s:%s" .Values.image.repository (.Values.image.tag | default .Chart.AppVersion) | quote }}
           {{- end }}
           imagePullPolicy: {{ .Values.image.pullPolicy }}
+          command: [/chunkdb-operator]
           args:
             - --leader-elect
+            # The network policies of the groups let the pods with these labels in.
+            - --pod-labels=app.kubernetes.io/name={{ default .Chart.Name .Values.nameOverride | trunc 63 | trimSuffix "-" }},app.kubernetes.io/instance={{ .Release.Name }}
             - --cluster-domain={{ .Values.clusterDomain }}
             {{- with .Values.watchNamespaces }}
             - --watch-namespaces={{ join "," . }}

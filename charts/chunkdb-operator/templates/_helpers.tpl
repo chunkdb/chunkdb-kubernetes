@@ -31,44 +31,52 @@ app.kubernetes.io/managed-by: {{ .Release.Service }}
 {{- end -}}
 {{- end -}}
 
-{{/* The rights in each namespace with groups. No exec into pods, no nodes and no wildcards. */}}
+{{/* The rights in each namespace with groups. No exec into pods, no nodes and no wildcards. A test keeps them equal to
+the requests of the operator. It reads Secrets by name and never lists them. */}}
 {{- define "operator.rules" -}}
 - apiGroups: [chunkdb.eventvoid.dev]
   resources: [chunkdbgroups]
-  verbs: [get, list, watch, update, patch]
+  verbs: [get, list, watch, update]
+# The right to change finalizers is what some clusters ask of the owner of an object.
 - apiGroups: [chunkdb.eventvoid.dev]
   resources: [chunkdbgroups/status, chunkdbgroups/finalizers]
-  verbs: [get, update, patch]
+  verbs: [update]
 - apiGroups: [apps]
   resources: [statefulsets]
-  verbs: [get, list, watch, create, update, patch, delete]
+  verbs: [get, list, watch, create, update, delete]
 - apiGroups: [""]
-  resources: [services, persistentvolumeclaims, secrets, configmaps]
-  verbs: [get, list, watch, create, update, patch, delete]
-# The operator labels pods and deletes them to restart a member. StatefulSets create them.
+  resources: [persistentvolumeclaims]
+  verbs: [get, list, watch, create, update, delete]
+- apiGroups: [""]
+  resources: [services]
+  verbs: [get, list, watch, create, update]
+- apiGroups: [""]
+  resources: [secrets]
+  verbs: [get, create]
+- apiGroups: [""]
+  resources: [configmaps]
+  verbs: [get, create, update]
+# The operator labels pods. StatefulSets create them.
 - apiGroups: [""]
   resources: [pods]
-  verbs: [get, list, watch, patch, delete]
-- apiGroups: [batch]
-  resources: [jobs, cronjobs]
-  verbs: [get, list, watch, create, update, patch, delete]
+  verbs: [get, list, watch, patch]
 - apiGroups: [policy]
   resources: [poddisruptionbudgets]
-  verbs: [get, list, watch, create, update, patch, delete]
+  verbs: [get, list, watch, create, update, delete]
 - apiGroups: [networking.k8s.io]
   resources: [networkpolicies]
-  verbs: [get, list, watch, create, update, patch, delete]
-- apiGroups: [events.k8s.io, ""]
+  verbs: [get, list, watch, create, update, delete]
+- apiGroups: [events.k8s.io]
   resources: [events]
   verbs: [create, patch]
 {{- if .Values.certManager.enabled }}
 - apiGroups: [cert-manager.io]
   resources: [certificates]
-  verbs: [get, list, watch, create, update, patch, delete]
+  verbs: [get, create, update, delete]
 {{- end }}
 {{- if .Values.podMonitors.enabled }}
 - apiGroups: [monitoring.coreos.com]
   resources: [podmonitors]
-  verbs: [get, list, watch, create, update, patch, delete]
+  verbs: [get, create, update, delete]
 {{- end }}
 {{- end -}}

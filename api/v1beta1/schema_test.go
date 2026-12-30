@@ -185,6 +185,8 @@ paused: true
 		"volume with two sources":  {spec: minimal + "podTemplate: {volumes: [{name: a, emptyDir: {}, secret: {secretName: b}}]}", want: "exactly one"},
 		"monitor without exporter": {spec: minimal + "monitoring: {podMonitor: true}", want: "podMonitor needs exporter"},
 		"two destinations":         {spec: minimal + "backup: {schedule: \"@daily\", destination: {claimName: a, s3: {endpoint: \"https://a\", bucket: abc, credentialsSecretName: b}}}", want: "exactly one"},
+		"no TLS":                   {spec: minimal + "backup: {schedule: \"@daily\", destination: {s3: {endpoint: \"http://a\", bucket: abc, credentialsSecretName: b}}}", want: "endpoint has no TLS"},
+		"no TLS wanted":            {spec: minimal + "backup: {schedule: \"@daily\", destination: {s3: {endpoint: \"http://a\", allowHTTP: true, bucket: abc, credentialsSecretName: b}}}"},
 		"no destination":           {spec: minimal + "backup: {schedule: \"@daily\", destination: {}}", want: "exactly one"},
 		"restore added":            {spec: minimal + "restoreFrom: {source: {claimName: a}, name: b}", old: minimal, want: "restoreFrom cannot change"},
 		"negative soak":            {spec: minimal + "update: {soak: -5m}", want: "spec.update.soak"},

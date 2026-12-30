@@ -2,7 +2,8 @@
 //
 // Every call opens its own connection to one exact address and closes it at the end. A pod that starts again under
 // the same name is a new server, and no connection to the old one can speak for it. A change names what the caller
-// has read, and nothing is sent if another server, another leader or another term answers.
+// has read, and nothing is sent if another server, another leader or another term answers. If the connection breaks,
+// no other one takes its place.
 //
 // All connections use TLS with the certificates of the group and check the name in the certificate. A login is bound
 // to its connection. No error holds a password.
@@ -32,13 +33,34 @@ const (
 	clientName = "chunkdb-operator"
 )
 
-// Password is a secret text. Printing it in any way gives a placeholder.
-type Password string
+// Password is a secret text. Printing it, or a value that contains it, never shows the text. It is a function,
+// because the package fmt does not ask an unexported field how to print itself. The zero value is no password.
+type Password struct{ text func() string }
 
 const hidden = "[hidden]"
 
+// NewPassword wraps a password.
+func NewPassword(text string) Password {
+	if text == "" {
+		return Password{}
+	}
+	return Password{func() string { return text }}
+}
+
+func (p Password) empty() bool { return p.text == nil }
+
+func (p Password) reveal() string {
+	if p.empty() {
+		return ""
+	}
+	return p.text()
+}
+
 // Format hides the password from the package fmt.
 func (Password) Format(f fmt.State, _ rune) { _, _ = io.WriteString(f, hidden) }
+
+// String is a placeholder too.
+func (Password) String() string { return hidden }
 
 // MarshalText hides the password from loggers and encoders.
 func (Password) MarshalText() ([]byte, error) { return []byte(hidden), nil }
@@ -65,7 +87,7 @@ type Client struct {
 func New(config Config) (*Client, error) {
 	roots := x509.NewCertPool()
 	switch {
-	case config.User == "" || config.Password == "":
+	case config.User == "" || config.Password.empty():
 		return nil, errors.New("the login of the operator needs a user and a password")
 	case !roots.AppendCertsFromPEM(config.CA):
 		return nil, errors.New("the CA of the group holds no certificate")
@@ -74,9 +96,6 @@ func New(config Config) (*Client, error) {
 		return context.WithTimeout(ctx, limit)
 	}}, nil
 }
-
-// Format hides the login from the package fmt, which does not ask the fields of a Client.
-func (c *Client) Format(f fmt.State, _ rune) { _, _ = io.WriteString(f, "servers as "+c.config.User) }
 
 // Target is one server at its own address.
 type Target struct {
@@ -115,11 +134,17 @@ type Failure string
 const (
 	// NoAnswer means that nobody listens, that the connection broke or that the time was over.
 	NoAnswer Failure = "NoAnswer"
-	// Denied means that the server refused the login or that the user has too few rights.
+	// Denied means that the user or the password is wrong, or that the user has too few rights.
 	Denied Failure = "Denied"
+	// Banned means that the server takes no login from this address for a while, after too many wrong ones. It says
+	// nothing about the password.
+	Banned Failure = "Banned"
+	// NoGroupUsers means that the server does not know the users of the group yet, because it looks for the group or
+	// copies its first directory. The password can be right.
+	NoGroupUsers Failure = "NoGroupUsers"
 	// BadCertificate means that the certificate does not belong to the member or to the CA.
 	BadCertificate Failure = "BadCertificate"
-	// Busy means that the server works but has no room for this connection now.
+	// Busy means that the server works but could not take this login now. The next one can work.
 	Busy Failure = "Busy"
 	// Standalone means that the server runs without a group and does not look for one.
 	Standalone Failure = "Standalone"
@@ -148,7 +173,8 @@ func failed(member string, err error) *Error {
 	failure := failureOf(err)
 	text := map[Failure]string{
 		NoAnswer: "no answer", Denied: "the server refused the login or the right", BadCertificate: "the certificate is not accepted",
-		Busy: "the server has no room now", NotUnderstood: "the answer is not understood",
+		Banned: "the server takes no login from the operator for a while", NoGroupUsers: "the server knows no users of the group yet",
+		Busy: "the server could not take the login now", NotUnderstood: "the answer is not understood",
 	}[failure]
 	return &Error{Member: member, Failure: failure, Text: text + ": " + err.Error(), cause: err}
 }
@@ -161,10 +187,27 @@ func failureOf(err error) Failure {
 		network     *net.OpError
 	)
 	known := errors.As(err, &typed)
+	reason := ""
+	if known {
+		// The last login that a connection may try has its own reason in another field.
+		if reason = typed.Metadata.Reason; reason == "auth_failure_limit" {
+			reason = typed.Metadata.LoginReason
+		}
+	}
 	switch {
 	case errors.As(err, &certificate):
 		return BadCertificate
-	case errors.Is(err, chunkdb.ErrAuth), errors.Is(err, chunkdb.ErrPermissionDenied), known && typed.Metadata.Reason == "auth_ban":
+	case reason == "auth_ban":
+		return Banned
+	case reason == chunkdb.ReasonNoGroupUsers:
+		return NoGroupUsers
+	case reason == "stale_login":
+		// The password was right, but the user changed during the login.
+		return Busy
+	case reason == "channel_binding":
+		// Something between the operator and the server ends TLS.
+		return NotUnderstood
+	case errors.Is(err, chunkdb.ErrAuth), errors.Is(err, chunkdb.ErrPermissionDenied):
 		return Denied
 	case known && (typed.ServerCode == chunkdb.CodeBusy || typed.ServerCode == chunkdb.CodeRateLimited):
 		return Busy
@@ -183,14 +226,14 @@ func failureOf(err error) Failure {
 	return NotUnderstood
 }
 
-// open logs in to one server. The context alone limits the time.
+// open logs in to one server. The context alone limits the time. The client never opens a second connection.
 func (c *Client) open(ctx context.Context, t Target, user string, password Password) (*chunkdb.Client, *Error) {
 	host, port, name, err := t.dial()
 	if err != nil {
 		return nil, &Error{Member: t.Member, Failure: Misconfigured, Text: err.Error(), cause: err}
 	}
 	db, err := chunkdb.Connect(ctx, chunkdb.Options{
-		Host: host, Port: port, User: user, Password: string(password),
+		Host: host, Port: port, User: user, Password: password.reveal(), SingleConnection: true,
 		TLS: true, TLSServerName: name, CA: c.config.CA, ChannelBinding: chunkdb.ChannelBindingRequire,
 		ConnectTimeout: -1, CommandTimeout: -1,
 		SessionOptions: map[string]any{"client_name": clientName},

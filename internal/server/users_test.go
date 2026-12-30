@@ -9,7 +9,7 @@ import (
 	"github.com/chunkdb/chunkdb-kubernetes/internal/plan"
 )
 
-var passwords = Passwords{Admin: "hunter2-admin", Probe: "hunter2-probe", Monitor: "hunter2-monitor", Backup: "hunter2-backup"}
+var passwords = Passwords{Admin: NewPassword("hunter2-admin"), Probe: NewPassword("hunter2-probe"), Monitor: NewPassword("hunter2-monitor"), Backup: NewPassword("hunter2-backup")}
 
 // shown is an entry of SHOW USERS.
 func shown(name string, manages bool, grant string, rights ...string) string {
@@ -54,9 +54,11 @@ func TestCreateUsers(t *testing.T) {
 		"stopped before the first right": {[]string{shown("admin", true, ""), shownOperator}, false, []string{createAdmin, grantAdmin, createProbe, createMonitor, grantMonitor, createBackup, grantBackup}},
 		"stopped before a right":         {[]string{shownAdmin, shown("chunkdb_monitor", false, ""), shownOperator, shownProbe}, false, []string{createMonitor, grantMonitor, createBackup, grantBackup}},
 		"stopped before the last user":   {[]string{shownAdmin, shownMonitor, shownOperator, shownProbe}, false, []string{createBackup, grantBackup}},
-		"complete":                       {[]string{shownAdmin, shownBackup, shownMonitor, shownOperator, shownProbe}, true, nil},
-		"people changed their user":      {[]string{shown("admin", false, "READ"), shownBackup, shownMonitor, shownOperator, shownProbe}, true, nil},
-		"people dropped their user":      {[]string{shownBackup, shownMonitor, shownOperator, shownProbe}, true, nil},
+		"only the user of the probe is gone, and people dropped theirs": {[]string{shownBackup, shownMonitor, shownOperator}, false, []string{createProbe}},
+		"only the backup is there, and people limited theirs":           {[]string{shown("admin", false, "READ"), shownBackup, shownOperator}, false, []string{createProbe, createMonitor, grantMonitor}},
+		"complete":                  {[]string{shownAdmin, shownBackup, shownMonitor, shownOperator, shownProbe}, true, nil},
+		"people changed their user": {[]string{shown("admin", false, "READ"), shownBackup, shownMonitor, shownOperator, shownProbe}, true, nil},
+		"people dropped their user": {[]string{shownBackup, shownMonitor, shownOperator, shownProbe}, true, nil},
 	} {
 		t.Run(name, func(t *testing.T) {
 			f := start(t, ca, leader())
@@ -80,6 +82,46 @@ func TestCreateUsers(t *testing.T) {
 				t.Fatalf("got  %q\nwant %q", ran, test.want)
 			}
 		})
+	}
+}
+
+func TestResetUsersAfterARestore(t *testing.T) {
+	ca := newAuthority(t)
+	c := client(t, ca)
+	const setAdmin, manageAdmin = "ALTER USER admin VERIFIER $1", "ALTER USER admin MANAGES USERS"
+	set := func(user string) string { return "ALTER USER " + user + " VERIFIER $1" }
+	for name, test := range map[string]struct {
+		users []string
+		want  []string
+	}{
+		"complete backup": {[]string{shownAdmin, shownBackup, shownMonitor, shownOperator, shownProbe},
+			[]string{setAdmin, manageAdmin, set("chunkdb_probe"), set("chunkdb_monitor"), set("chunkdb_backup")}},
+		"limited and dropped users": {[]string{shown("admin", false, "READ"), shown("chunkdb_monitor", false, ""), shownOperator},
+			[]string{setAdmin, manageAdmin, createAdmin, grantAdmin, createProbe, set("chunkdb_monitor"), createMonitor, grantMonitor, createBackup, grantBackup}},
+		"backup from elsewhere": {[]string{shownOperator},
+			[]string{createAdmin, grantAdmin, createProbe, createMonitor, grantMonitor, createBackup, grantBackup}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := start(t, ca, leader())
+			r := c.Read(t.Context(), f.target(0))
+			f.set(func() {
+				f.statements, f.answer = nil, func(_ net.Conn, statement string) string {
+					if statement == "SHOW USERS" {
+						return list(test.users...)
+					}
+					return replyOK
+				}
+			})
+			if got := c.ResetUsers(t.Context(), r, passwords); got.Outcome != Done {
+				t.Fatalf("%+v", got)
+			}
+			if ran := f.ran(); !slices.Equal(ran[1:], test.want) {
+				t.Fatalf("got  %q\nwant %q", ran[1:], test.want)
+			}
+		})
+	}
+	if got := c.ResetUsers(t.Context(), Reading{}, passwords); got.Reason != ReasonNotSent {
+		t.Errorf("%+v", got)
 	}
 }
 
@@ -118,7 +160,7 @@ func TestCreateUsersStopsAtTheFirstProblem(t *testing.T) {
 		t.Errorf("%+v", got)
 	}
 	leads := Reading{Target: Target{Member: node(0)}, Server: &plan.Server{Leads: true, Term: 1}}
-	if got := c.CreateUsers(t.Context(), leads, Passwords{Admin: "a", Probe: "b", Monitor: "c"}); got.Reason != ReasonNotSent {
+	if got := c.CreateUsers(t.Context(), leads, Passwords{Admin: NewPassword("a"), Probe: NewPassword("b"), Monitor: NewPassword("c")}); got.Reason != ReasonNotSent {
 		t.Errorf("%+v", got)
 	}
 }
@@ -129,7 +171,7 @@ func TestChangeAPassword(t *testing.T) {
 	f := start(t, ca, leader())
 	f.set(func() { f.users["chunkdb_backup"] = verifier(t, passwords.Backup) })
 	r := c.Read(t.Context(), f.target(0))
-	const fresh Password = "hunter2-fresh"
+	fresh := NewPassword("hunter2-fresh")
 	works := func(user string, password Password, want bool) {
 		t.Helper()
 		if err := c.CheckLogin(t.Context(), f.target(0), user, password); want != (err == nil) || !want && !hasFailure(err, Denied) {
@@ -145,7 +187,7 @@ func TestChangeAPassword(t *testing.T) {
 	}
 	works("chunkdb_backup", passwords.Backup, false)
 	// The operator changed its own password, so it needs a new Client.
-	if got := c.SetPassword(t.Context(), r, "chunkdb_backup", "x"); got.Outcome != Refused || got.Reason != ReasonNotSent {
+	if got := c.SetPassword(t.Context(), r, "chunkdb_backup", NewPassword("x")); got.Outcome != Refused || got.Reason != ReasonNotSent {
 		t.Fatalf("%+v", got)
 	}
 

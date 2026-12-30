@@ -43,10 +43,10 @@ type Pending struct {
 }
 
 // Changing is true if the leader is about to change the members. No member may stop then. A replacement whose new
-// member still copies does not count, but a state that is not known does.
+// member still copies does not count, but everything that is not known does.
 func (r Reading) Changing() bool {
 	return r.Server != nil && len(r.Server.Incoming) > 0 ||
-		slices.ContainsFunc(r.Changes, func(c Pending) bool { return c.State != "waiting" })
+		slices.ContainsFunc(r.Changes, func(c Pending) bool { return c.Kind != "replace" || c.State != "waiting" })
 }
 
 // Read asks one member. It never asks another one instead.
@@ -120,6 +120,11 @@ func (r *Reading) take(g chunkdb.ReplicationGroup, version string) {
 	s.EntryVersion, s.LogVersion = value(g.EntryVersion), value(g.LogEntryVersion)
 	switch g.Role {
 	case "leader":
+		if g.Committed == nil {
+			// Without it nobody can say how far the others are behind.
+			refuse(NotUnderstood, "the leader does not report its commit_index")
+			return
+		}
 		s.Leads, s.Leader = true, g.MemberID
 		s.Tolerated = int(min(value(g.FailuresTolerated), uint64(len(g.Voters))))
 		s.Progress = progress(g)
@@ -151,10 +156,7 @@ func peers(voters []chunkdb.ReplicationVoter) []plan.Peer {
 
 // progress counts like the server does for failures_tolerated: from the last committed entry.
 func progress(g chunkdb.ReplicationGroup) []plan.Progress {
-	var committed uint64
-	if g.Committed != nil {
-		committed = g.Committed.Index
-	}
+	committed := g.Committed.Index
 	var out []plan.Progress
 	for _, m := range g.Progress {
 		out = append(out, plan.Progress{

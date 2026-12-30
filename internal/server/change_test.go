@@ -69,6 +69,7 @@ func TestEveryRefusal(t *testing.T) {
 	f := start(t, ca, grown())
 	s := step(plan.StepRemoveMember, node(2), "")
 	ch := prepare(t, c, f, s)
+	// ReasonNotLeader also ends a transfer that made another voter the leader, so the caller has to look.
 	stale := []Reason{ReasonNotLeader, ReasonStaleTerm, ReasonConfigurationChanged}
 	for _, reason := range append([]Reason{ReasonNoQuorum, ReasonMembershipPending, ReasonWouldLoseQuorum, ReasonLearnerBehind, ReasonMemberAlive,
 		ReasonNoReplacement, ReasonAmbiguousReplacement, ReasonTransferFailed, ReasonUnknownMember, ReasonInvalidMembership, ReasonLeaderRemoval,
@@ -180,25 +181,57 @@ func TestChangeNeedsTheSameSession(t *testing.T) {
 	}
 }
 
-// The connection breaks after the login, and another server is there for the next one.
-func TestChangeOnAConnectionThatNobodyChecked(t *testing.T) {
+// The connection breaks after the login, and another server is there for the next one. No statement may reach it.
+func TestNothingRunsOnAServerThatNobodyChecked(t *testing.T) {
 	ca := newAuthority(t)
 	c := client(t, ca)
-	f := start(t, ca, grown())
-	ch := prepare(t, c, f, changes[0].step)
-	broken := false
-	f.set(func() {
-		f.greeted = func(conn net.Conn) {
-			if !broken {
-				broken = true
-				_ = conn.Close()
-				f.group = grown().with("identity", bulk(identity(5)), "term", number(9))
+	stranger := grown().with("identity", bulk(identity(5)), "group_id", bulk(strings.Repeat("7", 32)), "term", number(9))
+	for name, test := range map[string]struct {
+		// after is the statement after whose reply the connection breaks.
+		after string
+		run   func(Reading) Result
+	}{
+		"change": {"AUTH $1", func(r Reading) Result {
+			ch, err := r.Change(changes[0].step)
+			if err != nil {
+				t.Fatal(err)
 			}
-		}
-	})
-	// The client can notice the end before or after it sends the statement. The change is never reported as done.
-	if got := c.Apply(t.Context(), ch); got.Outcome == Done {
-		t.Fatalf("%+v", got)
+			return c.Apply(t.Context(), ch)
+		}},
+		"password":              {"AUTH $1", func(r Reading) Result { return c.SetPassword(t.Context(), r, "admin", passwords.Admin) }},
+		"certificate":           {"AUTH $1", func(r Reading) Result { return c.ReloadTLS(t.Context(), r) }},
+		"first user":            {"SHOW USERS", func(r Reading) Result { return c.CreateUsers(t.Context(), r, passwords) }},
+		"rights of a user":      {createAdmin, func(r Reading) Result { return c.CreateUsers(t.Context(), r, passwords) }},
+		"users after a restore": {"SHOW USERS", func(r Reading) Result { return c.ResetUsers(t.Context(), r, passwords) }},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := start(t, ca, grown())
+			r := c.Read(t.Context(), f.target(0))
+			if r.Err != nil {
+				t.Fatal(r.Err)
+			}
+			f.set(func() {
+				f.statements, f.answer = nil, func(_ net.Conn, statement string) string {
+					if statement == "SHOW USERS" {
+						return list(shownOperator)
+					}
+					return replyOK
+				}
+				f.replied = func(conn net.Conn, statement string) {
+					if statement == test.after {
+						_ = conn.Close()
+						f.group, f.replied, f.statements = stranger, nil, nil
+					}
+				}
+			})
+			got := test.run(r)
+			if got.Outcome == Done || got.Outcome == Refused && got.Reason != ReasonNotSent {
+				t.Errorf("%+v", got)
+			}
+			if ran := f.ran(); len(ran) != 0 || f.logins() != 2 {
+				t.Errorf("%q ran on another server after %d logins", ran, f.logins())
+			}
+		})
 	}
 }
 

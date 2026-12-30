@@ -30,6 +30,11 @@ func accounts(p Passwords) []account {
 	}
 }
 
+// in is true if the user exists.
+func (a account) in(users []chunkdb.User) bool {
+	return slices.ContainsFunc(users, func(u chunkdb.User) bool { return u.Name == a.name })
+}
+
 // complete is true if the user exists with its rights.
 func (a account) complete(users []chunkdb.User) bool {
 	return slices.ContainsFunc(users, func(u chunkdb.User) bool {
@@ -42,6 +47,9 @@ func (a account) complete(users []chunkdb.User) bool {
 // HasUsers is true if the users for the probe, the exporter and the backups exist with their rights. CreateUsers makes
 // the user for people before them. After that this user belongs to the people, who may change or drop it. Ask the
 // leader, because another member can be behind.
+//
+// It says nothing about the passwords. A restored group has the users of its backup with their old passwords, so a
+// restore needs ResetUsers.
 func (c *Client) HasUsers(ctx context.Context, t Target) (bool, error) {
 	ctx, cancel := c.limited(ctx, t.Member, readLimit)
 	defer cancel()
@@ -64,16 +72,8 @@ func (c *Client) CreateUsers(ctx context.Context, leader Reading, passwords Pass
 	if err != nil {
 		return refused(ReasonNotSent, "%s", err)
 	}
-	wanted := accounts(passwords)
-	if slices.ContainsFunc(wanted, func(a account) bool { return a.password == "" }) {
-		return refused(ReasonNotSent, "a user has no password")
-	}
-	return c.run(ctx, on, func(ctx context.Context, db *chunkdb.Client) error {
-		users, err := db.Users(ctx)
-		if err != nil {
-			return err
-		}
-		if slices.ContainsFunc(users, func(u chunkdb.User) bool { return u.Name == wanted[1].name }) {
+	return c.users(ctx, on, passwords, func(ctx context.Context, db *chunkdb.Client, wanted []account, users []chunkdb.User) error {
+		if slices.ContainsFunc(wanted[1:], func(a account) bool { return a.in(users) }) {
 			// The user for people was complete before the next one began.
 			wanted = wanted[1:]
 		}
@@ -81,18 +81,67 @@ func (c *Client) CreateUsers(ctx context.Context, leader Reading, passwords Pass
 			if a.complete(users) {
 				continue
 			}
-			if err := db.CreateUser(ctx, a.name, string(a.password), chunkdb.CreateUserOptions{ManagesUsers: a.manages}, chunkdb.IfNotExists); err != nil {
-				return err
-			}
-			if len(a.rights) == 0 {
-				continue
-			}
-			if err := db.GrantRights(ctx, chunkdb.AllTables, a.name, a.rights...); err != nil {
+			if err := a.make(ctx, db); err != nil {
 				return err
 			}
 		}
 		return nil
 	})
+}
+
+// ResetUsers gives all four users the passwords and the rights of a new group, whatever a restore brought along. It
+// can run again. It also undoes what people did to their user, so use it only for a group that nobody works with yet.
+func (c *Client) ResetUsers(ctx context.Context, leader Reading, passwords Passwords) Result {
+	on, err := leader.leader()
+	if err != nil {
+		return refused(ReasonNotSent, "%s", err)
+	}
+	return c.users(ctx, on, passwords, func(ctx context.Context, db *chunkdb.Client, wanted []account, users []chunkdb.User) error {
+		for _, a := range wanted {
+			if a.in(users) {
+				if err := db.SetPassword(ctx, a.name, a.password.reveal()); err != nil {
+					return err
+				}
+				if a.manages {
+					if err := db.SetManagesUsers(ctx, a.name, true); err != nil {
+						return err
+					}
+				}
+			}
+			if a.complete(users) {
+				continue
+			}
+			if err := a.make(ctx, db); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+}
+
+// users reads the users on the leader and lets change work with them on the same connection.
+func (c *Client) users(ctx context.Context, on session, passwords Passwords,
+	change func(context.Context, *chunkdb.Client, []account, []chunkdb.User) error) Result {
+	wanted := accounts(passwords)
+	if slices.ContainsFunc(wanted, func(a account) bool { return a.password.empty() }) {
+		return refused(ReasonNotSent, "a user has no password")
+	}
+	return c.run(ctx, on, func(ctx context.Context, db *chunkdb.Client) error {
+		users, err := db.Users(ctx)
+		if err != nil {
+			return err
+		}
+		return change(ctx, db, wanted, users)
+	})
+}
+
+// make creates the user if it does not exist, and gives it its rights.
+func (a account) make(ctx context.Context, db *chunkdb.Client) error {
+	err := db.CreateUser(ctx, a.name, a.password.reveal(), chunkdb.CreateUserOptions{ManagesUsers: a.manages}, chunkdb.IfNotExists)
+	if err != nil || len(a.rights) == 0 {
+		return err
+	}
+	return db.GrantRights(ctx, chunkdb.AllTables, a.name, a.rights...)
 }
 
 // SetPassword gives a user a new password, which can be the operator itself. The old one stops at once. After an
@@ -103,12 +152,13 @@ func (c *Client) SetPassword(ctx context.Context, leader Reading, user string, p
 		return refused(ReasonNotSent, "%s", err)
 	}
 	return c.run(ctx, on, func(ctx context.Context, db *chunkdb.Client) error {
-		return db.SetPassword(ctx, user, string(password))
+		return db.SetPassword(ctx, user, password.reveal())
 	})
 }
 
-// CheckLogin logs in once as a user. The error is an Error with the failure Denied if the password is wrong. Do not
-// repeat it in a loop: some wrong passwords in a row make the server refuse the address of the operator for a while.
+// CheckLogin logs in once as a user. Only an Error with the failure Denied means that the password is wrong. Any other
+// one says nothing about it. Do not repeat it in a loop: some wrong passwords in a row make the server refuse every
+// login of the operator for a while, which gives the failure Banned.
 func (c *Client) CheckLogin(ctx context.Context, t Target, user string, password Password) error {
 	ctx, cancel := c.limited(ctx, t.Member, readLimit)
 	defer cancel()

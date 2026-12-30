@@ -18,7 +18,9 @@ type Outcome string
 const (
 	// Done means that the server confirmed the statement.
 	Done Outcome = "Done"
-	// Refused means that this statement changed nothing. The reason says why.
+	// Refused means that the statement did not do what it asks for and will not do it later. A change of the members or
+	// of a user changed nothing. A refused transfer can still have moved the leadership: ReasonNotLeader also comes if
+	// another voter than the named one was elected. So read the group again after every refusal.
 	Refused Outcome = "Refused"
 	// Unknown means that the statement can have worked, or can still work. Read the group again before the next one.
 	Unknown Outcome = "Unknown"
@@ -28,7 +30,7 @@ const (
 type Reason string
 
 const (
-	// The caller has an old view of the group. It has to read again.
+	// The caller has an old view of the group, or the leadership moved meanwhile. It has to read again.
 	ReasonNotLeader            Reason = chunkdb.ReasonNotLeader
 	ReasonStaleTerm            Reason = chunkdb.ReasonStaleTerm
 	ReasonConfigurationChanged Reason = chunkdb.ReasonConfigurationChanged
@@ -123,7 +125,8 @@ func (s session) check(info *chunkdb.ServerInfo) (Result, bool) {
 	return Result{}, true
 }
 
-// run opens a connection, checks the server and runs one or more statements. The first one that is not done ends it.
+// run opens a connection, checks the server and runs one or more statements on this connection only. The first one
+// that is not done ends it.
 func (c *Client) run(ctx context.Context, s session, statements func(context.Context, *chunkdb.Client) error) Result {
 	ctx, cancel := c.limited(ctx, s.target.Member, changeLimit)
 	defer cancel()
@@ -132,18 +135,10 @@ func (c *Client) run(ctx context.Context, s session, statements func(context.Con
 		return refused(ReasonNotSent, "%s", failure)
 	}
 	defer func() { _ = db.Close() }()
-	before := db.ServerInfo()
-	if result, ok := s.check(before); !ok {
+	if result, ok := s.check(db.ServerInfo()); !ok {
 		return result
 	}
-	result := resultOf(statements(ctx, db))
-	// The client opens a new connection by itself if the first one broke before a statement. A statement that was
-	// refused there changed nothing. One that was not refused ran on a server that nobody has checked before.
-	after := db.ServerInfo()
-	if _, ok := s.check(after); result.Outcome == Done && (!ok || after.ConnectionID != before.ConnectionID) {
-		return Result{Outcome: Unknown, Text: "the connection to " + s.target.Member + " changed before the statement"}
-	}
-	return result
+	return resultOf(statements(ctx, db))
 }
 
 // resultOf sorts the error of a statement. Everything that is not clearly a refusal is unknown.
@@ -155,7 +150,8 @@ func resultOf(err error) Result {
 	case !errors.As(err, &typed):
 		return Result{Outcome: Unknown, Text: err.Error()}
 	case typed.ServerCode == "":
-		// The client marks a request that was sent and lost. A reply that it cannot read says nothing either.
+		// The client marks a request that was sent and lost. A reply that it cannot read says nothing either. All other
+		// errors come before the request, also the one of a connection that ended before it.
 		if typed.RetryClass == chunkdb.RetryUnknownOutcome || typed.Kind == chunkdb.KindProtocol && typed.Phase != chunkdb.PhaseRequest {
 			return Result{Outcome: Unknown, Text: err.Error()}
 		}

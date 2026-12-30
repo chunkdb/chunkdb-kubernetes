@@ -203,16 +203,18 @@ func sign(t *testing.T, template, parent *x509.Certificate, by *ecdsa.PrivateKey
 }
 
 const (
-	operatorUser                  = "chunkdb_operator"
-	operatorPassword     Password = "hunter2-operator"
-	memberNames                   = "*.world-members.games.svc"
-	refusedLogin                  = "-ERR AUTH_FAILED reason=auth_failed invalid user or password\r\n"
-	showGroup                     = "SHOW REPLICATION GROUP"
-	salt                          = "fake-salt-16byte"
-	iterations                    = 4096
-	replyOK                       = "+OK\r\n"
-	outcomeUnknownPrefix          = "-ERR OUTCOME_UNKNOWN stage="
+	operatorUser         = "chunkdb_operator"
+	operatorText         = "hunter2-operator"
+	memberNames          = "*.world-members.games.svc"
+	refusedLogin         = "-ERR AUTH_FAILED reason=auth_failed invalid user or password\r\n"
+	showGroup            = "SHOW REPLICATION GROUP"
+	salt                 = "fake-salt-16byte"
+	iterations           = 4096
+	replyOK              = "+OK\r\n"
+	outcomeUnknownPrefix = "-ERR OUTCOME_UNKNOWN stage="
 )
+
+var operatorPassword = NewPassword(operatorText)
 
 // fake is a server that speaks the protocol over TLS. A field can change while it runs, under the lock.
 type fake struct {
@@ -227,19 +229,21 @@ type fake struct {
 	id          uint64            // of the last connection
 	conns       []net.Conn
 	statements  []string
+	// ended gets a value for each connection that is over.
+	ended chan struct{}
 	// login replaces the reply of AUTH if it is not empty.
 	login string
 	// forged makes the greeting prove the wrong thing.
 	forged bool
-	// greeted runs under the lock after a greeting was sent.
-	greeted func(conn net.Conn)
+	// replied runs under the lock after the reply to a statement was sent.
+	replied func(conn net.Conn, statement string)
 	// answer replaces the reply of a statement if it is not nil. An empty reply closes the connection.
 	answer func(conn net.Conn, statement string) string
 }
 
 func verifier(t *testing.T, password Password) string {
 	t.Helper()
-	v, err := chunkdb.ComputeVerifierWithSalt(string(password), []byte(salt), iterations)
+	v, err := chunkdb.ComputeVerifierWithSalt(password.reveal(), []byte(salt), iterations)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -248,7 +252,7 @@ func verifier(t *testing.T, password Password) string {
 
 func start(t *testing.T, ca *authority, group fields) *fake {
 	t.Helper()
-	f := &fake{t: t, certificate: ca.issue(memberNames), group: group, version: "2.0.0",
+	f := &fake{t: t, certificate: ca.issue(memberNames), group: group, version: "2.0.0", ended: make(chan struct{}, 100),
 		users: map[string]string{operatorUser: verifier(t, operatorPassword)}}
 	f.address = listen(t, func(conn net.Conn) {
 		f.mu.Lock()
@@ -305,10 +309,16 @@ func (f *fake) ran() []string {
 	return slices.DeleteFunc(slices.Clone(f.statements), func(s string) bool { return s == showGroup })
 }
 
+func (f *fake) logins() uint64 {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.id
+}
+
 var parameter = regexp.MustCompile(`\$[0-9]+`)
 
 func (f *fake) serve(conn *tls.Conn) {
-	defer func() { _ = conn.Close() }()
+	defer func() { _ = conn.Close(); f.ended <- struct{}{} }()
 	reader := bufio.NewReader(conn)
 	var user, bare, first, binding string
 	for {
@@ -344,8 +354,8 @@ func (f *fake) serve(conn *tls.Conn) {
 			return
 		}
 		f.mu.Lock()
-		if f.greeted != nil && statement == "AUTH $1" {
-			f.greeted(conn)
+		if f.replied != nil {
+			f.replied(conn, statement)
 		}
 		f.mu.Unlock()
 	}

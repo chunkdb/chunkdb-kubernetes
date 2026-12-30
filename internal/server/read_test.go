@@ -2,17 +2,21 @@ package server
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"net"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/chunkdb/chunkdb-kubernetes/internal/plan"
 )
+
+var noon = time.Date(2027, 1, 1, 12, 0, 0, 0, time.UTC)
 
 func peer(n int) plan.Peer { return plan.Peer{Name: node(n), Identity: identity(n)} }
 
@@ -94,8 +98,11 @@ func TestEveryStateOfAServer(t *testing.T) {
 		"another server waiting": {member: 1, reply: waiting(2, "waiting", "no_group", ""), failure: WrongMember},
 		"without the versions": {member: 1, role: "follower", reply: follower(1).without("entry_version", "known_features", "log_entry_version", "log_features", "peer_secret_digests"),
 			want: change(member(1), func(s *plan.Server) { s.EntryVersion, s.LogVersion = 0, 0 })},
-		"unknown state":    {member: 1, reply: waiting(1, "resting", "", ""), failure: NotUnderstood},
-		"unknown role":     {member: 1, reply: follower(1).with("role", bulk("observer")), failure: NotUnderstood},
+		"unknown state":           {member: 1, reply: waiting(1, "resting", "", ""), failure: NotUnderstood},
+		"unknown role":            {member: 1, reply: follower(1).with("role", bulk("observer")), failure: NotUnderstood},
+		"leader without a commit": {reply: leader().without("commit_term", "commit_index"), failure: NotUnderstood},
+		"leader that waits with something else than a replacement": {role: "leader", changing: true,
+			reply: leader().with("pending_changes", list(pending("add", "waiting", 2, null))), want: change(leads(), func(*plan.Server) {})},
 		"half a reply map": {member: 1, reply: follower(1).without("voters"), failure: NotUnderstood},
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -152,9 +159,14 @@ func TestWhyAMemberGivesNoAnswer(t *testing.T) {
 		prepare func(*fake)
 		want    Failure
 	}{
-		"wrong password":                  {func(f *fake) { f.users[operatorUser] = verifier(t, "another one") }, Denied},
+		"wrong password":                  {func(f *fake) { f.users[operatorUser] = verifier(t, NewPassword("another one")) }, Denied},
 		"no such user":                    {func(f *fake) { clear(f.users) }, Denied},
-		"banned address":                  {login("-ERR RATE_LIMITED reason=auth_ban retry_after_ms=1000 too many failed logins\r\n"), Denied},
+		"banned address":                  {login("-ERR RATE_LIMITED reason=auth_ban retry_after_ms=1000 too many failed logins\r\n"), Banned},
+		"last wrong login":                {login("-ERR AUTH_FAILED reason=auth_failure_limit login_reason=auth_failed invalid user or password\r\n"), Denied},
+		"no users yet":                    {login("-ERR AUTH_FAILED reason=no_group_users this server has no users of the group yet; use another member\r\n"), NoGroupUsers},
+		"no users yet, last try":          {login("-ERR AUTH_FAILED reason=auth_failure_limit login_reason=no_group_users no users yet\r\n"), NoGroupUsers},
+		"user changed meanwhile":          {login("-ERR AUTH_FAILED reason=stale_login log in again\r\n"), Busy},
+		"TLS ends in between":             {login("-ERR AUTH_FAILED reason=channel_binding the binding does not match\r\n"), NotUnderstood},
 		"no right to look":                {reply("-ERR PERMISSION_DENIED reason=permission_denied right=MONITOR%20or%20ADMIN table=* denied\r\n"), Denied},
 		"too many connections":            {login("-ERR RATE_LIMITED reason=max_connections retry_after_ms=1000 the user has too many\r\n"), Busy},
 		"no room for a login":             {login("-ERR BUSY reason=handshake_limit too many logins\r\n"), Busy},
@@ -174,7 +186,7 @@ func TestWhyAMemberGivesNoAnswer(t *testing.T) {
 			if r.Err == nil || r.Err.Failure != test.want || r.Server != nil {
 				t.Fatalf("got %v, want %s", r.Err, test.want)
 			}
-			if text := r.Err.Error(); !strings.HasPrefix(text, "world-1: ") || strings.Contains(text, string(operatorPassword)) {
+			if text := r.Err.Error(); !strings.HasPrefix(text, "world-1: ") || strings.Contains(text, operatorText) {
 				t.Fatal(text)
 			}
 		})
@@ -294,22 +306,99 @@ func TestRestartedPodIsReadAnew(t *testing.T) {
 
 func TestNothingPrintsThePassword(t *testing.T) {
 	ca := newAuthority(t)
-	c := client(t, ca)
-	config := Config{User: operatorUser, Password: operatorPassword}
-	text, err := operatorPassword.MarshalText()
+	config := Config{User: operatorUser, Password: operatorPassword, CA: ca.pem}
+	// The package fmt does not ask an unexported field how to print itself.
+	inside := struct {
+		password Password
+		config   Config
+		all      []Password
+	}{operatorPassword, config, []Password{operatorPassword}}
+	values := []any{operatorPassword, &operatorPassword, config, inside, &inside, client(t, ca), *client(t, ca), Passwords{Admin: operatorPassword},
+		accounts(Passwords{Admin: operatorPassword})}
+	var printed []string
+	for _, v := range values {
+		printed = append(printed, fmt.Sprintf("%v %+v %#v %s %q %x", v, v, v, v, v, v))
+	}
+	text, err := json.Marshal(map[string]any{"password": operatorPassword, "config": config})
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, printed := range []string{fmt.Sprintf("%v %+v %#v %s %q %x", config, config, config, config.Password, config.Password, config.Password),
-		fmt.Sprintf("%v %+v %#v %s", c, c, c, c), fmt.Sprintf("%+v", Passwords{Admin: operatorPassword}), string(text)} {
-		if strings.Contains(printed, string(operatorPassword)) || strings.Contains(printed, fmt.Sprintf("%x", string(operatorPassword))) {
-			t.Error(printed)
+	for _, text := range append(printed, string(text)) {
+		if strings.Contains(text, operatorText) || strings.Contains(text, fmt.Sprintf("%x", operatorText)) {
+			t.Error(text)
 		}
 	}
-	for _, bad := range []Config{{Password: operatorPassword, CA: ca.pem}, {User: operatorUser, CA: ca.pem}, {User: operatorUser, Password: operatorPassword, CA: []byte("none")}} {
-		if _, err := New(bad); err == nil || strings.Contains(err.Error(), string(operatorPassword)) {
+	if got := operatorPassword.String(); got != hidden {
+		t.Error(got)
+	}
+	for _, bad := range []Config{{Password: operatorPassword, CA: ca.pem}, {User: operatorUser, CA: ca.pem},
+		{User: operatorUser, Password: NewPassword(""), CA: ca.pem}, {User: operatorUser, Password: operatorPassword, CA: []byte("none")}} {
+		if _, err := New(bad); err == nil || strings.Contains(err.Error(), operatorText) {
 			t.Error(err)
 		}
+	}
+}
+
+// Every call has a time limit and closes its connection.
+func TestEveryCallHasALimitAndCloses(t *testing.T) {
+	ca := newAuthority(t)
+	c, err := New(Config{User: operatorUser, Password: operatorPassword, CA: ca.pem})
+	if err != nil {
+		t.Fatal(err)
+	}
+	limited := c.limited
+	var limits []time.Duration
+	c.limited = func(ctx context.Context, member string, limit time.Duration) (context.Context, context.CancelFunc) {
+		limits = append(limits, limit)
+		ctx, cancel := limited(ctx, member, limit)
+		if end, ok := ctx.Deadline(); !ok || time.Until(end) > limit {
+			t.Errorf("the context of %s does not end after %s", member, limit)
+		}
+		return context.WithoutCancel(ctx), cancel // A slow machine must not fail this test.
+	}
+	f := start(t, ca, grown())
+	r := c.Read(t.Context(), f.target(0))
+	if r.Err != nil {
+		t.Fatal(r.Err)
+	}
+	ch, err := r.Change(changes[0].step)
+	if err != nil {
+		t.Fatal(err)
+	}
+	closed := func(name string) {
+		t.Helper()
+		// Only a connection that stays open makes this wait long.
+		select {
+		case <-f.ended:
+		case <-time.After(time.Minute):
+			t.Fatalf("%s left its connection open", name)
+		}
+	}
+	closed("Read")
+	for name, test := range map[string]struct {
+		limit time.Duration
+		call  func()
+	}{
+		"Read":        {readLimit, func() { c.Read(t.Context(), f.target(0)) }},
+		"HasUsers":    {readLimit, func() { _, _ = c.HasUsers(t.Context(), f.target(0)) }},
+		"CheckLogin":  {readLimit, func() { _ = c.CheckLogin(t.Context(), f.target(0), operatorUser, operatorPassword) }},
+		"Certificate": {readLimit, func() { _, _ = c.Certificate(t.Context(), f.target(0)) }},
+		"Apply":       {changeLimit, func() { c.Apply(t.Context(), ch) }},
+		"CreateUsers": {changeLimit, func() { c.CreateUsers(t.Context(), r, passwords) }},
+		"ResetUsers":  {changeLimit, func() { c.ResetUsers(t.Context(), r, passwords) }},
+		"SetPassword": {changeLimit, func() { c.SetPassword(t.Context(), r, "admin", passwords.Admin) }},
+		"ReloadTLS":   {changeLimit, func() { c.ReloadTLS(t.Context(), r) }},
+	} {
+		limits = nil
+		test.call()
+		if !slices.Equal(limits, []time.Duration{test.limit}) {
+			t.Errorf("%s has the limits %v", name, limits)
+		}
+		closed(name)
+	}
+	// A handover takes up to 9 seconds with the limits of the server, and a change of the members waits for a majority.
+	if changeLimit < 15*time.Second || readLimit >= changeLimit {
+		t.Errorf("the limits are %s and %s", readLimit, changeLimit)
 	}
 }
 
@@ -317,30 +406,10 @@ func TestNothingPrintsThePassword(t *testing.T) {
 func TestPlannerUnderstandsTheReadings(t *testing.T) {
 	ca := newAuthority(t)
 	c := client(t, ca)
-	noon := time.Date(2027, 1, 1, 12, 0, 0, 0, time.UTC)
-	template := plan.Template{Image: "v2", Revision: "r1", Start: plan.Start{GroupID: groupID, Peers: []string{node(0), node(1), node(2)}}}
-	seen := plan.Observed{Now: noon, Lease: true, Direct: true, Shared: true, Users: true, Services: true, Budget: 2, Members: map[string]plan.Member{},
-		Record: plan.Record{GroupID: groupID, Configuration: 1841, LogVersion: 1, Release: plan.Release{Major: 2}, NextMember: 3, Members: map[string]plan.MemberRecord{}}}
-	var targets []Target
-	servers := []*fake{start(t, ca, leader()), start(t, ca, follower(1)), start(t, ca, follower(2))}
-	for n, f := range servers {
-		targets = append(targets, f.target(n))
-		seen.Record.Members[node(n)] = plan.MemberRecord{ClaimUID: "claim", Identity: identity(n), Listed: true, Voter: true}
-		seen.Members[node(n)] = plan.Member{
-			Claim: &plan.Claim{UID: "claim", Size: 10, Labels: plan.Labels{GroupID: groupID, Identity: identity(n), NextMember: 3}},
-			Set:   &plan.Set{Template: template},
-			Pod: &plan.Pod{UID: "pod", Template: template, Process: plan.ProcessRunning, Started: true, Ready: true,
-				ReadySince: noon.Add(-time.Hour), ProgressAt: noon.Add(-time.Hour)},
-		}
-	}
+	servers, targets, seen := scene(t, ca)
 	next := func(members int) (plan.Decision, map[string]Reading) {
 		readings := c.ReadAll(t.Context(), targets)
-		for name, r := range readings {
-			m := seen.Members[name]
-			m.Server = r.Server
-			seen.Members[name] = m
-		}
-		return plan.Next(plan.Desired{Group: "world", Members: members, Image: "v2", Release: plan.Release{Major: 2}, Revision: "r1", StorageSize: 10}, seen), readings
+		return decide(members, &seen, readings), readings
 	}
 	if d, _ := next(3); d.Reason != plan.ReasonSettled {
 		t.Fatalf("%+v", d)
@@ -363,7 +432,7 @@ func TestPlannerUnderstandsTheReadings(t *testing.T) {
 			seen.Budget = d.Step.MinAvailable
 		case plan.StepStopSet:
 			m := seen.Members[d.Step.Member]
-			m.Set, m.Pod = &plan.Set{Template: template, Stopped: true}, nil
+			m.Set, m.Pod = &plan.Set{Template: m.Set.Template, Stopped: true}, nil
 			seen.Members[d.Step.Member] = m
 		}
 	}
@@ -376,5 +445,73 @@ func TestPlannerUnderstandsTheReadings(t *testing.T) {
 	}
 	if ran := servers[0].ran(); len(ran) != 1 || ran[0] != "ALTER REPLICATION GROUP REMOVE MEMBER 'world-2' AT CONFIGURATION 1841" {
 		t.Fatal(ran)
+	}
+}
+
+// scene is a settled group of three with its objects.
+func scene(t *testing.T, ca *authority) ([]*fake, []Target, plan.Observed) {
+	template := plan.Template{Image: "v2", Revision: "r1", Start: plan.Start{GroupID: groupID, Peers: []string{node(0), node(1), node(2)}}}
+	seen := plan.Observed{Now: noon, Lease: true, Direct: true, Shared: true, Users: true, Services: true, Budget: 2, Members: map[string]plan.Member{},
+		Record: plan.Record{GroupID: groupID, Configuration: 1841, LogVersion: 1, Release: plan.Release{Major: 2}, NextMember: 3, Members: map[string]plan.MemberRecord{}}}
+	var targets []Target
+	servers := []*fake{start(t, ca, leader()), start(t, ca, follower(1)), start(t, ca, follower(2))}
+	for n, f := range servers {
+		targets = append(targets, f.target(n))
+		seen.Record.Members[node(n)] = plan.MemberRecord{ClaimUID: "claim", Identity: identity(n), Listed: true, Voter: true}
+		seen.Members[node(n)] = plan.Member{
+			Claim: &plan.Claim{UID: "claim", Size: 10, Labels: plan.Labels{GroupID: groupID, Identity: identity(n), NextMember: 3}},
+			Set:   &plan.Set{Template: template},
+			Pod: &plan.Pod{UID: "pod", Template: template, Process: plan.ProcessRunning, Started: true, Ready: true,
+				ReadySince: noon.Add(-time.Hour), ProgressAt: noon.Add(-time.Hour)},
+		}
+	}
+	return servers, targets, seen
+}
+
+// decide asks the planner what to do after these readings.
+func decide(members int, seen *plan.Observed, readings map[string]Reading) plan.Decision {
+	for name, r := range readings {
+		m := seen.Members[name]
+		m.Server = r.Server
+		seen.Members[name] = m
+	}
+	return plan.Next(plan.Desired{Group: "world", Members: members, Image: "v2", Release: plan.Release{Major: 2}, Revision: "r1", StorageSize: 10}, *seen)
+}
+
+// The planner stops nothing while the leader changes the members, so it has to see every change on its way.
+func TestPlannerSeesTheChangesOnTheirWay(t *testing.T) {
+	ca := newAuthority(t)
+	c := client(t, ca)
+	servers, targets, seen := scene(t, ca)
+	successor := []string{"successor_id", bulk(node(3)), "successor_identity", bulk(identity(3))}
+	for name, test := range map[string]struct {
+		leader fields
+		want   plan.Reason
+	}{
+		"nothing on its way":          {leader(), plan.ReasonSettled},
+		"a removal":                   {leader().with("pending_changes", list(pending("remove", "proposed", 2, number(1841)))), plan.ReasonJointChange},
+		"a server that joins":         {leader().with("pending_changes", list(pending("join", "proposed", 3, number(1841)))), plan.ReasonJointChange},
+		"a replacement begins":        {leader().with("pending_changes", list(pending("replace", "proposed", 2, number(1841), successor...))), plan.ReasonJointChange},
+		"another kind waits":          {leader().with("pending_changes", list(pending("add", "waiting", 2, null))), plan.ReasonJointChange},
+		"a leader that does not tell": {leader().without("pending_changes"), plan.ReasonJointChange},
+	} {
+		servers[0].set(func() { servers[0].group = test.leader })
+		// During a change the planner first keeps every voter during a drain.
+		if seen.Budget = 2; test.want == plan.ReasonJointChange {
+			seen.Budget = 3
+		}
+		readings := c.ReadAll(t.Context(), targets)
+		if d := decide(3, &seen, readings); d.Reason != test.want {
+			t.Errorf("%s: the planner says %s (%s), want %s", name, d.Reason, d.Message, test.want)
+		}
+		if r := readings[node(0)]; r.Changing() != (test.want == plan.ReasonJointChange) {
+			t.Errorf("%s: Changing is %v", name, r.Changing())
+		}
+	}
+	waits := leader().with("learners", list(learner(3, false)), "pending_changes", list(pending("replace", "waiting", 2, null, successor...)))
+	servers[0].set(func() { servers[0].group = waits })
+	seen.Budget = 2
+	if d := decide(3, &seen, c.ReadAll(t.Context(), targets)); d.Reason == plan.ReasonJointChange {
+		t.Errorf("a replacement that still copies blocks the planner: %s", d.Message)
 	}
 }

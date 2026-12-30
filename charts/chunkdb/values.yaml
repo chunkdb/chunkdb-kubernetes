@@ -15,14 +15,15 @@ auth:
   # The first administrator. Both settings apply only while the volume has no users.
   adminUser: admin
   # A Secret with the password. Without it the first install makes a Secret with a random password.
-  # Set it if a tool renders the chart without access to the cluster.
+  # Set it if a tool renders the chart without access to the cluster. Such a tool would replace the password at each run,
+  # although the users in the volume keep the first one.
   existingSecret: ""
   passwordKey: password
 
 tls:
   # Encrypts all connections. Needs secretName or certManager.issuerRef.name.
   enabled: false
-  # A Secret with tls.crt and tls.key, and with ca.crt if metrics.enabled is true.
+  # A Secret with tls.crt and tls.key, and with ca.crt if metrics.enabled or backup.enabled is true.
   secretName: ""
   certManager:
     issuerRef:
@@ -36,9 +37,35 @@ tls:
   # The domain of the cluster, for the names in the certificate of cert-manager.
   clusterDomain: cluster.local
 
+# Runs a replication group in place of one server. Needs tls.enabled. Read docs/GROUP.md first, also before each upgrade.
+group:
+  enabled: false
+  # The number of servers: 3, 5 or 7. It can grow later but not shrink. Never scale the StatefulSet.
+  members: 3
+  # The ID of the group, which SHOW REPLICATION GROUP prints as group_id. Set it once the group runs. Then no server can create another group,
+  # also if all volumes are lost.
+  id: ""
+  # To correct a wrong ID, set id to the right one and this to the wrong one.
+  replacesID: ""
+  # The secret that admits a server to the group. Without existingSecret the first install makes a Secret with a random one.
+  # Set it, and auth.existingSecret, if a tool renders the chart without access to the cluster. The chart refuses a group otherwise.
+  peerSecret:
+    existingSecret: ""
+    key: secret
+  # Whether two members can share a node, and whether zones must have an equal number of members: Require or Prefer.
+  hosts: Require
+  zones: Prefer
+  # A user without rights, which you create in the group. With its Secret, a member is ready only while it serves reads.
+  # Without it a member is ready while it answers.
+  probe:
+    user: probe
+    existingSecret: ""
+    passwordKey: password
+
 # Server flags by name, without the dashes. true gives a flag that takes no value, null or false leaves a flag out.
 # https://github.com/chunkdb/chunkdb/blob/main/docs/SERVER_FLAGS.md
 flags:
+  # Each write to a group keeps a worker until a majority has it.
   workers: 4
 
 # The address on which the server listens. Use "[::]" in a cluster with IPv6 only.
@@ -55,6 +82,7 @@ persistence:
   # A claim that you made. The server refuses a volume whose last writer had another host name than <name>-0.
   existingClaim: ""
 
+# In a group, clients outside the cluster cannot follow the leader, because the members name each other by addresses inside it.
 service:
   type: ClusterIP
   port: 4242
@@ -88,6 +116,56 @@ metrics:
     interval: 15s
     labels: {}
 
+backup:
+  # Makes backups on a schedule. Needs existingClaim or s3.endpoint.
+  enabled: false
+  # In the format of cron, in UTC.
+  schedule: "0 3 * * *"
+  # A user with the right BACKUP, which you create in the server. In a group it also needs MONITOR, to find the best member.
+  user: backup
+  # A Secret with the password of that user.
+  existingSecret: ""
+  passwordKey: password
+  # Stores backups in a volume claim that you made. Use it for nothing else.
+  existingClaim: ""
+  # Stores backups in a bucket with the S3 interface.
+  s3:
+    # A URL such as https://s3.eu-central-1.amazonaws.com.
+    endpoint: ""
+    # Accepts an http:// URL, which sends the backups without encryption.
+    allowHTTP: false
+    bucket: ""
+    # A folder in the bucket.
+    prefix: ""
+    # Needed only if the service does not tell it.
+    region: ""
+    # A Secret with the keys accessKeyID and secretAccessKey, and if needed sessionToken, and ca.crt with a CA of your own.
+    existingSecret: ""
+  # A backup stays if one of both rules keeps it.
+  retention:
+    # The number of the newest backups to keep.
+    keep: 7
+    # Keeps also all backups that are younger than this number of days.
+    days: 0
+  # The time limit of one try, 6 hours by default. The job with its repeats has 10 minutes more.
+  timeoutSeconds: 21600
+  staging:
+    # The space for a backup while it is made. It needs more than twice the size of a backup.
+    size: 20Gi
+    # Takes the space from a new volume of this storage class, and not from the disk of the node. The volume goes with the pod of the job.
+    # "-" is the default storage class of the cluster.
+    storageClassName: ""
+  # The image with chunkdb-backup. The job runs it in the image of the server, whose chunkdb_restore checks each backup.
+  image:
+    repository: ghcr.io/chunkdb/chunkdb-operator
+    # Default: the version of the chart.
+    tag: ""
+    # A digest such as sha256:... wins over the tag.
+    digest: ""
+    pullPolicy: IfNotPresent
+  resources:
+    requests: {cpu: 100m, memory: 256Mi}
+
 # A memory limit has to leave room for the caches. See the flag cache-max-bytes.
 resources:
   requests: {cpu: 250m, memory: 512Mi}
@@ -99,6 +177,7 @@ probes:
   readiness: {periodSeconds: 5, timeoutSeconds: 5, failureThreshold: 3}
 
 # The time for a clean stop. A server that is killed recovers from its log at the next start.
+# The leader of a group first hands over, for up to replication-handover-ms.
 terminationGracePeriodSeconds: 120
 
 # The image runs as 999:999.
@@ -117,8 +196,10 @@ securityContext:
 podLabels: {}
 podAnnotations: {}
 priorityClassName: ""
+# Backup jobs use the same nodeSelector and tolerations.
 nodeSelector: {}
 tolerations: []
+# In a group, podAntiAffinity here takes the place of group.hosts.
 affinity: {}
 
 # More environment variables, volumes and mounts of the server.

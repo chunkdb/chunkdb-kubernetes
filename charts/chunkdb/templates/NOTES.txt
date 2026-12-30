@@ -1,5 +1,8 @@
 {{- $fullname := include "chunkdb.fullname" . -}}
 {{- $scheme := ternary "chunks" "chunk" .Values.tls.enabled -}}
+{{- if (.Values.group).enabled -}}
+{{ include "chunkdb.groupNotes" . }}
+{{- else -}}
 chunkdb {{ .Values.image.tag | default .Chart.AppVersion }} is installed as {{ $fullname }} in the namespace {{ .Release.Namespace }}.
 
 Wait until it is ready:
@@ -33,9 +36,7 @@ WARNING: the Service is open to the outside and connections are not encrypted. S
 
 Connections are not encrypted. Set tls.enabled to encrypt them.
 {{- end }}
-{{- else }}
-
-After a renewal of the certificate, run RELOAD TLS in the server. Until then it uses the old one.
+{{- end }}
 {{- end }}
 {{- if .Values.networkPolicy.enabled }}
 
@@ -47,4 +48,14 @@ The exporter needs this user, with the password in the Secret {{ .Values.metrics
 
   CREATE USER {{ .Values.metrics.user }} PASSWORD
   GRANT MONITOR ON * TO {{ .Values.metrics.user }}
+{{- end }}
+{{- if (.Values.backup).enabled }}
+
+The backup job needs this user, with the password in the Secret {{ .Values.backup.existingSecret }}:
+
+  CREATE USER {{ .Values.backup.user }} PASSWORD
+  GRANT BACKUP ON * TO {{ .Values.backup.user }}
+{{- if (.Values.group).enabled }}
+  GRANT MONITOR ON * TO {{ .Values.backup.user }}
+{{- end }}
 {{- end }}

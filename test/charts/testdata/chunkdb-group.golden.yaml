@@ -1,0 +1,396 @@
+---
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  labels:
+    app.kubernetes.io/instance: world
+    app.kubernetes.io/managed-by: Helm
+    app.kubernetes.io/name: chunkdb
+    app.kubernetes.io/version: 2.0.0
+    helm.sh/chart: chunkdb-0.1.0
+  name: world-chunkdb
+spec:
+  dnsNames:
+  - world-chunkdb
+  - world-chunkdb.maps.svc
+  - world-chunkdb.maps.svc.cluster.local
+  - '*.world-chunkdb-members.maps.svc'
+  - '*.world-chunkdb-members.maps.svc.cluster.local'
+  - localhost
+  duration: 2160h
+  issuerRef:
+    group: cert-manager.io
+    kind: Issuer
+    name: ca
+  privateKey:
+    algorithm: ECDSA
+    rotationPolicy: Always
+    size: 256
+  renewBefore: 720h
+  secretName: world-chunkdb-tls
+  usages:
+  - digital signature
+  - server auth
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  labels:
+    app.kubernetes.io/instance: world
+    app.kubernetes.io/managed-by: Helm
+    app.kubernetes.io/name: chunkdb
+    app.kubernetes.io/version: 2.0.0
+    helm.sh/chart: chunkdb-0.1.0
+  name: world-chunkdb
+spec:
+  egress:
+  - ports:
+    - port: 53
+      protocol: UDP
+    - port: 53
+      protocol: TCP
+  - ports:
+    - port: chunkdb
+    to:
+    - podSelector:
+        matchLabels:
+          app.kubernetes.io/instance: world
+          app.kubernetes.io/name: chunkdb
+  ingress:
+  - from:
+    - podSelector:
+        matchLabels:
+          app.kubernetes.io/instance: world
+          app.kubernetes.io/name: chunkdb
+    ports:
+    - port: chunkdb
+  - from:
+    - podSelector: {}
+    ports:
+    - port: chunkdb
+  - from:
+    - podSelector: {}
+    ports:
+    - port: metrics
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/instance: world
+      app.kubernetes.io/name: chunkdb
+  policyTypes:
+  - Ingress
+  - Egress
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  labels:
+    app.kubernetes.io/instance: world
+    app.kubernetes.io/managed-by: Helm
+    app.kubernetes.io/name: chunkdb
+    app.kubernetes.io/version: 2.0.0
+    helm.sh/chart: chunkdb-0.1.0
+  name: world-chunkdb
+spec:
+  minAvailable: 2
+  selector:
+    matchLabels:
+      app.kubernetes.io/instance: world
+      app.kubernetes.io/name: chunkdb
+status:
+  currentHealthy: 0
+  desiredHealthy: 0
+  disruptionsAllowed: 0
+  expectedPods: 0
+---
+apiVersion: v1
+kind: Service
+metadata:
+  labels:
+    app.kubernetes.io/instance: world
+    app.kubernetes.io/managed-by: Helm
+    app.kubernetes.io/name: chunkdb
+    app.kubernetes.io/version: 2.0.0
+    helm.sh/chart: chunkdb-0.1.0
+  name: world-chunkdb
+spec:
+  ports:
+  - name: chunkdb
+    port: 4242
+    targetPort: chunkdb
+  selector:
+    app.kubernetes.io/instance: world
+    app.kubernetes.io/name: chunkdb
+  type: ClusterIP
+status:
+  loadBalancer: {}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  labels:
+    app.kubernetes.io/instance: world
+    app.kubernetes.io/managed-by: Helm
+    app.kubernetes.io/name: chunkdb
+    app.kubernetes.io/version: 2.0.0
+    helm.sh/chart: chunkdb-0.1.0
+  name: world-chunkdb-members
+spec:
+  clusterIP: None
+  ports:
+  - name: chunkdb
+    port: 4242
+    targetPort: chunkdb
+  publishNotReadyAddresses: true
+  selector:
+    app.kubernetes.io/instance: world
+    app.kubernetes.io/name: chunkdb
+status:
+  loadBalancer: {}
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  annotations:
+    chunkdb.eventvoid.dev/group-id: 3a78d434c7124ad8a8baa1b094e8b041
+    chunkdb.eventvoid.dev/members: "3"
+  labels:
+    app.kubernetes.io/instance: world
+    app.kubernetes.io/managed-by: Helm
+    app.kubernetes.io/name: chunkdb
+    app.kubernetes.io/version: 2.0.0
+    helm.sh/chart: chunkdb-0.1.0
+  name: world-chunkdb
+spec:
+  persistentVolumeClaimRetentionPolicy:
+    whenDeleted: Retain
+    whenScaled: Retain
+  podManagementPolicy: Parallel
+  replicas: 3
+  selector:
+    matchLabels:
+      app.kubernetes.io/instance: world
+      app.kubernetes.io/name: chunkdb
+  serviceName: world-chunkdb-members
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/instance: world
+        app.kubernetes.io/name: chunkdb
+    spec:
+      affinity:
+        podAntiAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+          - labelSelector:
+              matchLabels:
+                app.kubernetes.io/instance: world
+                app.kubernetes.io/name: chunkdb
+            topologyKey: kubernetes.io/hostname
+      automountServiceAccountToken: false
+      containers:
+      - args:
+        - --listen-uri
+        - chunks://0.0.0.0:4242/
+        - --data-dir
+        - /var/lib/chunkdb/data
+        - --admin-user
+        - admin
+        - --admin-password-file
+        - /run/chunkdb/admin/password
+        - --tls-cert
+        - /run/chunkdb/tls/tls.crt
+        - --tls-key
+        - /run/chunkdb/tls/tls.key
+        - --replication-member
+        - $(POD_NAME)
+        - --replication-endpoint
+        - chunks://$(POD_NAME).world-chunkdb-members.maps.svc:4242/
+        - --replication-peers
+        - chunks://world-chunkdb-0.world-chunkdb-members.maps.svc:4242/,chunks://world-chunkdb-1.world-chunkdb-members.maps.svc:4242/,chunks://world-chunkdb-2.world-chunkdb-members.maps.svc:4242/
+        - --replication-peer-secret-file
+        - /run/chunkdb/peer/secret
+        - --replication-peer-ca-file
+        - /run/chunkdb/tls/ca.crt
+        - --replication-group
+        - 3a78d434c7124ad8a8baa1b094e8b041
+        - --replication-handover-ms
+        - "10000"
+        - --workers
+        - "16"
+        command:
+        - /bin/sh
+        - -c
+        - |
+          if [ "${POD_NAME##*-}" -ge 3 ]; then
+            echo "The group has 3 members. Do not scale the StatefulSet. Set group.members in the chart." >&2
+            exit 1
+          fi
+          exec chunkdb-entrypoint "$@"
+        - chunkdb
+        env:
+        - name: POD_NAME
+          valueFrom:
+            fieldRef:
+              fieldPath: metadata.name
+        - name: CHUNKDB_HEALTH_URI
+          value: chunks://probe@$(POD_NAME).world-chunkdb-members.maps.svc:4242/
+        - name: CHUNKDB_HEALTH_PASSWORD_FILE
+          value: /run/chunkdb/probe/password
+        - name: CHUNKDB_HEALTH_CA_FILE
+          value: /run/chunkdb/tls/ca.crt
+        image: ghcr.io/chunkdb/chunkdb:2.0.0
+        imagePullPolicy: IfNotPresent
+        livenessProbe:
+          exec:
+            command:
+            - chunkdb-healthcheck
+          failureThreshold: 6
+          periodSeconds: 10
+          timeoutSeconds: 5
+        name: chunkdb
+        ports:
+        - containerPort: 4242
+          name: chunkdb
+        readinessProbe:
+          exec:
+            command:
+            - chunkdb-healthcheck
+            - read
+          failureThreshold: 3
+          periodSeconds: 5
+          timeoutSeconds: 5
+        resources:
+          requests:
+            cpu: 250m
+            memory: 512Mi
+        securityContext:
+          allowPrivilegeEscalation: false
+          capabilities:
+            drop:
+            - ALL
+          readOnlyRootFilesystem: true
+        startupProbe:
+          exec:
+            command:
+            - chunkdb-healthcheck
+            - started
+          failureThreshold: 8640
+          periodSeconds: 10
+          timeoutSeconds: 5
+        volumeMounts:
+        - mountPath: /var/lib/chunkdb
+          name: data
+        - mountPath: /run/chunkdb/admin
+          name: admin
+          readOnly: true
+        - mountPath: /tmp
+          name: tmp
+        - mountPath: /run/chunkdb/tls
+          name: tls
+          readOnly: true
+        - mountPath: /run/chunkdb/peer
+          name: peer
+          readOnly: true
+        - mountPath: /run/chunkdb/probe
+          name: probe
+          readOnly: true
+      - args:
+        - --uri
+        - chunks://monitor@$(POD_NAME).world-chunkdb-members.maps.svc:4242/
+        - --password-file
+        - /run/chunkdb/monitor/password
+        - --tls-ca-file
+        - /run/chunkdb/tls/ca.crt
+        - --listen
+        - 0.0.0.0:14242
+        - --allow-remote
+        command:
+        - chunkdb_exporter
+        env:
+        - name: POD_NAME
+          valueFrom:
+            fieldRef:
+              fieldPath: metadata.name
+        image: ghcr.io/chunkdb/chunkdb:2.0.0
+        imagePullPolicy: IfNotPresent
+        name: exporter
+        ports:
+        - containerPort: 14242
+          name: metrics
+        resources:
+          requests:
+            cpu: 10m
+            memory: 32Mi
+        securityContext:
+          allowPrivilegeEscalation: false
+          capabilities:
+            drop:
+            - ALL
+          readOnlyRootFilesystem: true
+        volumeMounts:
+        - mountPath: /run/chunkdb/monitor
+          name: monitor
+          readOnly: true
+        - mountPath: /run/chunkdb/tls
+          name: tls
+          readOnly: true
+      enableServiceLinks: false
+      securityContext:
+        fsGroup: 999
+        fsGroupChangePolicy: OnRootMismatch
+        runAsGroup: 999
+        runAsNonRoot: true
+        runAsUser: 999
+        seccompProfile:
+          type: RuntimeDefault
+      terminationGracePeriodSeconds: 120
+      topologySpreadConstraints:
+      - labelSelector:
+          matchLabels:
+            app.kubernetes.io/instance: world
+            app.kubernetes.io/name: chunkdb
+        maxSkew: 1
+        topologyKey: topology.kubernetes.io/zone
+        whenUnsatisfiable: ScheduleAnyway
+      volumes:
+      - emptyDir: {}
+        name: tmp
+      - name: admin
+        secret:
+          defaultMode: 288
+          secretName: people
+      - name: tls
+        secret:
+          defaultMode: 288
+          secretName: world-chunkdb-tls
+      - name: peer
+        secret:
+          defaultMode: 288
+          secretName: peers
+      - name: probe
+        secret:
+          defaultMode: 288
+          secretName: probe
+      - name: monitor
+        secret:
+          defaultMode: 288
+          secretName: monitor
+  updateStrategy:
+    type: OnDelete
+  volumeClaimTemplates:
+  - apiVersion: v1
+    kind: PersistentVolumeClaim
+    metadata:
+      labels:
+        app.kubernetes.io/instance: world
+        app.kubernetes.io/name: chunkdb
+      name: data
+    spec:
+      accessModes:
+      - ReadWriteOnce
+      resources:
+        requests:
+          storage: 10Gi
+    status: {}
+status:
+  availableReplicas: 0
+  replicas: 0

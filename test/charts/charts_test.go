@@ -4,6 +4,7 @@ package charts
 import (
 	"bytes"
 	"flag"
+	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -13,8 +14,10 @@ import (
 	"testing"
 
 	appsv1 "k8s.io/api/apps/v1"
+	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
 	networkingv1 "k8s.io/api/networking/v1"
+	policyv1 "k8s.io/api/policy/v1"
 	rbacv1 "k8s.io/api/rbac/v1"
 	apiextensionsv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -32,6 +35,8 @@ type object struct {
 var kinds = map[string]func() any{
 	"apps/v1 Deployment":                               func() any { return &appsv1.Deployment{} },
 	"apps/v1 StatefulSet":                              func() any { return &appsv1.StatefulSet{} },
+	"policy/v1 PodDisruptionBudget":                    func() any { return &policyv1.PodDisruptionBudget{} },
+	"batch/v1 CronJob":                                 func() any { return &batchv1.CronJob{} },
 	"v1 Secret":                                        func() any { return &corev1.Secret{} },
 	"v1 Service":                                       func() any { return &corev1.Service{} },
 	"v1 ServiceAccount":                                func() any { return &corev1.ServiceAccount{} },
@@ -175,6 +180,122 @@ func TestStandaloneIsRestricted(t *testing.T) {
 	}
 }
 
+const backupToClaim = "auth: {existingSecret: people}\nbackup: {enabled: true, existingSecret: saver, existingClaim: backups}\n"
+
+func TestBackupGolden(t *testing.T) {
+	golden(t, "chunkdb-backup", render(t, "chunkdb", backupToClaim))
+}
+
+func TestBackupIsRestricted(t *testing.T) {
+	objects := render(t, "chunkdb", backupToClaim+"tls: {enabled: true, secretName: certificate}")
+	template := one[*batchv1.CronJob](t, objects).Spec.JobTemplate.Spec.Template
+	pod := template.Spec
+	if pod.AutomountServiceAccountToken == nil || *pod.AutomountServiceAccountToken || pod.ServiceAccountName != "" {
+		t.Error("the pod gets rights for the API server")
+	}
+	if user := pod.SecurityContext; !*user.RunAsNonRoot || *user.RunAsUser != 999 || *user.RunAsGroup != 999 || *user.FSGroup != 999 {
+		t.Errorf("user of the pod: %+v", user)
+	}
+	for _, container := range slices.Concat(pod.InitContainers, pod.Containers) {
+		context := container.SecurityContext
+		if !*context.ReadOnlyRootFilesystem || *context.AllowPrivilegeEscalation || !slices.Equal(context.Capabilities.Drop, []corev1.Capability{"ALL"}) {
+			t.Errorf("%s: %+v", container.Name, context)
+		}
+		if len(container.Env)+len(container.EnvFrom) != 0 {
+			t.Errorf("%s has an environment: %+v", container.Name, container.Env)
+		}
+	}
+	for _, volume := range pod.Volumes {
+		if volume.Secret == nil {
+			continue
+		}
+		if *volume.Secret.DefaultMode != 0o440 {
+			t.Errorf("the mode of volume %s is %o", volume.Name, *volume.Secret.DefaultMode)
+		}
+		if volume.Secret.SecretName == "certificate" && (len(volume.Secret.Items) != 1 || volume.Secret.Items[0].Key != "ca.crt") {
+			t.Errorf("the job gets the key of the server: %+v", volume.Secret.Items)
+		}
+	}
+
+	// The Services and the policy choose the pods of the server by these labels.
+	server := one[*appsv1.StatefulSet](t, objects).Spec.Selector.MatchLabels
+	chosen := true
+	for name, value := range server {
+		chosen = chosen && template.Labels[name] == value
+	}
+	if chosen {
+		t.Errorf("the pod of the job counts as a server: %v", template.Labels)
+	}
+	allowed := false
+	for _, rule := range one[*networkingv1.NetworkPolicy](t, render(t, "chunkdb", backupToClaim+"networkPolicy: {clients: []}")).Spec.Ingress {
+		for _, peer := range rule.From {
+			allowed = allowed || peer.PodSelector != nil && maps.Equal(peer.PodSelector.MatchLabels, template.Labels)
+		}
+	}
+	if !allowed {
+		t.Error("the network policy does not let the job in")
+	}
+}
+
+// The name of a CronJob is shorter than that of other objects.
+func TestBackupName(t *testing.T) {
+	name := func(fullname string) string {
+		return one[*batchv1.CronJob](t, render(t, "chunkdb", backupToClaim+"fullnameOverride: "+fullname)).Name
+	}
+	long := strings.Repeat("a", 45)
+	if got := name(long); got != long+"-backup" {
+		t.Error(got)
+	}
+	first, second := name(long+"-east"), name(long+"-west")
+	if first == second || len(first) != 52 || !strings.HasSuffix(first, "-backup") {
+		t.Errorf("%s and %s", first, second)
+	}
+}
+
+// withoutBackup is the chart as it was before it had backups and groups. Its values are those of a release that --reuse-values upgrades.
+func withoutBackup(t *testing.T) string {
+	t.Helper()
+	chart := t.TempDir()
+	if err := os.CopyFS(chart, os.DirFS(filepath.Join("..", "..", "charts", "chunkdb"))); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(chart, "values.yaml")
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	old := regexp.MustCompile(`(?ms)^(?:backup|group):\n(?:^[ ].*?\n)+`).ReplaceAll(data, nil)
+	if len(old) == len(data) || bytes.Contains(old, []byte("retention:")) || bytes.Contains(old, []byte("peerSecret:")) {
+		t.Fatal("the values for backups are still there")
+	}
+	if err := os.WriteFile(path, old, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// helm finds the chart from the directory of all charts.
+	charts, err := filepath.Abs(filepath.Join("..", "..", "charts"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	relative, err := filepath.Rel(charts, chart)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return relative
+}
+
+func TestUpgradeWithTheValuesOfAnOlderChart(t *testing.T) {
+	old := withoutBackup(t)
+	golden(t, "chunkdb-defaults", render(t, old, "auth: {existingSecret: people}"))
+	if output, stderr, err := helm(t, old, "auth: {existingSecret: people}", "--show-only", "templates/statefulset.yaml", "--set", "backup.enabled=true"); err == nil ||
+		!strings.Contains(stderr, "--reset-then-reuse-values") {
+		t.Errorf("%v\n%s%s", err, output, stderr)
+	}
+	if _, stderr, err := helm(t, old, "auth: {existingSecret: people}\ngroup: {enabled: true}"); err == nil ||
+		!strings.Contains(stderr, "--reset-then-reuse-values") {
+		t.Errorf("%v\n%s", err, stderr)
+	}
+}
+
 func TestStandalonePassword(t *testing.T) {
 	first := one[*corev1.Secret](t, render(t, "chunkdb", "")).Data["password"]
 	second := one[*corev1.Secret](t, render(t, "chunkdb", "")).Data["password"]
@@ -227,6 +348,15 @@ func TestRefusedValues(t *testing.T) {
 		"exporter without a login":  {values: "metrics: {enabled: true}", want: "metrics.enabled needs"},
 		"exporter behind a proxy":   {values: "metrics: {enabled: true, existingSecret: a}\nflags: {proxy-protocol: v2}", want: "does not work with the flag proxy-protocol"},
 		"monitor without exporter":  {values: "metrics: {podMonitor: {enabled: true}}", want: "needs metrics.enabled"},
+		"backup without a login":    {values: "backup: {enabled: true, existingClaim: a}", want: "needs backup.existingSecret"},
+		"backup without a store":    {values: "backup: {enabled: true, existingSecret: a}", want: "one of backup.existingClaim"},
+		"backup with two stores":    {values: "backup: {enabled: true, existingSecret: a, existingClaim: b, s3: {endpoint: https://s3.example.com, bucket: maps, existingSecret: c}}", want: "one of backup.existingClaim"},
+		"bucket without a Secret":   {values: "backup: {enabled: true, existingSecret: a, s3: {endpoint: https://s3.example.com, bucket: maps}}", want: "needs backup.s3.bucket"},
+		"bucket with keys":          {values: "backup: {s3: {secretAccessKey: a}}", want: "secretAccessKey"},
+		"user in the endpoint":      {values: "backup: {s3: {endpoint: https://a:b@s3.example.com}}", want: "endpoint"},
+		"bucket without TLS":        {values: "backup: {enabled: true, existingSecret: a, s3: {endpoint: http://s3.example.com, bucket: maps, existingSecret: b}}", want: "backup.s3.allowHTTP"},
+		"keep no backup":            {values: "backup: {retention: {keep: 0}}", want: "keep"},
+		"backup behind a proxy":     {values: "backup: {enabled: true, existingSecret: a, existingClaim: b}\nflags: {proxy-protocol: v2}", want: "does not work with the flag proxy-protocol"},
 		"upgrade without a Secret":  {args: []string{"--is-upgrade"}, want: "Set auth.existingSecret"},
 		"old Kubernetes":            {args: []string{"--kube-version", "1.34.0"}, want: "1.35.0"},
 		"operator, unknown value":   {chart: "chunkdb-operator", values: "replicaCount: 3", want: "replicaCount"},

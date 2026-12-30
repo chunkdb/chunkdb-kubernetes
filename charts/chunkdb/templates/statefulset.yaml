@@ -1,4 +1,6 @@
 {{- $fullname := include "chunkdb.fullname" . }}
+{{- $group := .Values.group | default dict }}
+{{- include "chunkdb.validate" . }}
 {{- if and .Values.metrics.enabled (not .Values.metrics.existingSecret) }}
 {{- fail "metrics.enabled needs metrics.existingSecret, a Secret with the password of metrics.user" }}
 {{- end }}
@@ -11,8 +13,21 @@ metadata:
   name: {{ $fullname }}
   labels:
     {{- include "chunkdb.labels" . | nindent 4 }}
+  {{- if $group.enabled }}
+  annotations:
+    chunkdb.eventvoid.dev/members: {{ include "chunkdb.members" . | quote }}
+    {{- with $group.id }}
+    chunkdb.eventvoid.dev/group-id: {{ . | quote }}
+    {{- end }}
+  {{- end }}
 spec:
-  replicas: 1
+  replicas: {{ include "chunkdb.members" . }}
+  {{- if $group.enabled }}
+  # No member is ready before all of them run.
+  podManagementPolicy: Parallel
+  # Kubernetes would restart a member also while another one is away. So a changed pod waits until somebody evicts the old one.
+  updateStrategy: {type: OnDelete}
+  {{- end }}
   serviceName: {{ include "chunkdb.membersService" . }}
   selector:
     matchLabels:
@@ -42,24 +57,57 @@ spec:
         - name: chunkdb
           image: {{ include "chunkdb.image" . | quote }}
           imagePullPolicy: {{ .Values.image.pullPolicy }}
+          {{- if $group.enabled }}
+          # Only group.members adds servers. One that kubectl scale adds would get a vote that nobody planned.
+          command:
+            - /bin/sh
+            - -c
+            - |
+              if [ "${POD_NAME##*-}" -ge {{ include "chunkdb.members" . }} ]; then
+                echo "The group has {{ include "chunkdb.members" . }} members. Do not scale the StatefulSet. Set group.members in the chart." >&2
+                exit 1
+              fi
+              exec chunkdb-entrypoint "$@"
+            - chunkdb
+          {{- end }}
           args:
             {{- include "chunkdb.args" . | nindent 12 }}
-          {{- with .Values.extraEnv }}
+          {{- if or $group.enabled .Values.extraEnv }}
           env:
+            {{- if $group.enabled }}
+            - name: POD_NAME
+              valueFrom: {fieldRef: {fieldPath: metadata.name}}
+            {{- if $group.probe.existingSecret }}
+            - name: CHUNKDB_HEALTH_URI
+              value: {{ printf "chunks://%s@$(POD_NAME).%s:4242/" $group.probe.user (include "chunkdb.membersDomain" .) | quote }}
+            - name: CHUNKDB_HEALTH_PASSWORD_FILE
+              value: {{ printf "/run/chunkdb/probe/%s" $group.probe.passwordKey | quote }}
+            - name: CHUNKDB_HEALTH_CA_FILE
+              value: /run/chunkdb/tls/ca.crt
+            {{- end }}
+            {{- end }}
+            {{- with .Values.extraEnv }}
             {{- toYaml . | nindent 12 }}
+            {{- end }}
           {{- end }}
           ports:
             - name: chunkdb
               containerPort: 4242
+          {{- if $group.enabled }}
+          # A member has started when it has caught up with the leader. Only then the budget counts it.
+          startupProbe:
+            exec: {command: [chunkdb-healthcheck, started]}
+          {{- else }}
           # The check needs no login. A standalone server that answers also serves reads.
           startupProbe:
             exec: {command: [chunkdb-healthcheck]}
+          {{- end }}
             {{- toYaml .Values.probes.startup | nindent 12 }}
           livenessProbe:
             exec: {command: [chunkdb-healthcheck]}
             {{- toYaml .Values.probes.liveness | nindent 12 }}
           readinessProbe:
-            exec: {command: [chunkdb-healthcheck]}
+            exec: {command: [chunkdb-healthcheck{{ if and $group.enabled $group.probe.existingSecret }}, read{{ end }}]}
             {{- toYaml .Values.probes.readiness | nindent 12 }}
           securityContext:
             {{- toYaml .Values.securityContext | nindent 12 }}
@@ -81,6 +129,16 @@ spec:
               mountPath: /run/chunkdb/tls
               readOnly: true
             {{- end }}
+            {{- if $group.enabled }}
+            - name: peer
+              mountPath: /run/chunkdb/peer
+              readOnly: true
+            {{- if $group.probe.existingSecret }}
+            - name: probe
+              mountPath: /run/chunkdb/probe
+              readOnly: true
+            {{- end }}
+            {{- end }}
             {{- with .Values.extraVolumeMounts }}
             {{- toYaml . | nindent 12 }}
             {{- end }}
@@ -89,10 +147,15 @@ spec:
           image: {{ include "chunkdb.image" . | quote }}
           imagePullPolicy: {{ .Values.image.pullPolicy }}
           command: [chunkdb_exporter]
+          {{- if $group.enabled }}
+          env:
+            - name: POD_NAME
+              valueFrom: {fieldRef: {fieldPath: metadata.name}}
+          {{- end }}
           args:
             - --uri
             # The name in the certificate. Kubernetes sets the host name of the pod.
-            - {{ printf "%s://%s@%s-0.%s.%s.svc:4242/" (ternary "chunks" "chunk" .Values.tls.enabled) .Values.metrics.user $fullname (include "chunkdb.membersService" .) .Release.Namespace | quote }}
+            - {{ printf "%s://%s@%s/" (ternary "chunks" "chunk" .Values.tls.enabled) .Values.metrics.user (ternary (printf "$(POD_NAME).%s:4242" (include "chunkdb.membersDomain" .)) (include "chunkdb.podAddress" .) ($group.enabled | default false)) | quote }}
             - --password-file
             - {{ printf "/run/chunkdb/monitor/%s" .Values.metrics.passwordKey | quote }}
             {{- if .Values.tls.enabled }}
@@ -129,9 +192,18 @@ spec:
       tolerations:
         {{- toYaml . | nindent 8 }}
       {{- end }}
-      {{- with .Values.affinity }}
+      {{- with include "chunkdb.affinity" . }}
       affinity:
-        {{- toYaml . | nindent 8 }}
+        {{- . | nindent 8 }}
+      {{- end }}
+      {{- if $group.enabled }}
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: topology.kubernetes.io/zone
+          whenUnsatisfiable: {{ ternary "DoNotSchedule" "ScheduleAnyway" (eq $group.zones "Require") }}
+          labelSelector:
+            matchLabels:
+              {{- include "chunkdb.selectorLabels" . | nindent 14 }}
       {{- end }}
       volumes:
         - name: tmp
@@ -146,6 +218,18 @@ spec:
           secret:
             secretName: {{ include "chunkdb.tlsSecret" . }}
             defaultMode: 0440
+        {{- end }}
+        {{- if $group.enabled }}
+        - name: peer
+          secret:
+            secretName: {{ include "chunkdb.peerSecret" . }}
+            defaultMode: 0440
+        {{- if $group.probe.existingSecret }}
+        - name: probe
+          secret:
+            secretName: {{ $group.probe.existingSecret }}
+            defaultMode: 0440
+        {{- end }}
         {{- end }}
         {{- if .Values.metrics.enabled }}
         - name: monitor

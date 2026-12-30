@@ -40,6 +40,20 @@ const (
 	GroupIDAnnotation  = "chunkdb.eventvoid.dev/group-id"
 	IdentityAnnotation = "chunkdb.eventvoid.dev/identity"
 	EndpointAnnotation = "chunkdb.eventvoid.dev/endpoint"
+	// NextMemberAnnotation is the lowest number that no member had so far, so no name comes twice if the status is lost.
+	NextMemberAnnotation = "chunkdb.eventvoid.dev/next-member"
+	// RestoredFromAnnotation is the name of the backup that the group began with.
+	RestoredFromAnnotation = "chunkdb.eventvoid.dev/restored-from"
+	// RetiredAtAnnotation is the time when the operator saw that the member has left its group.
+	RetiredAtAnnotation = "chunkdb.eventvoid.dev/retired-at"
+
+	// ReadySinceAnnotation is on a pod that was ready once. It is the last time when the pod became ready, which its
+	// conditions forget when it is not ready any more.
+	ReadySinceAnnotation = "chunkdb.eventvoid.dev/ready-since"
+
+	// ReplaceAnnotation with the value true asks for a successor of a member. A person sets it on the pod, the StatefulSet
+	// or the claim of the member.
+	ReplaceAnnotation = "chunkdb.eventvoid.dev/replace"
 
 	labelTrue = "true"
 )

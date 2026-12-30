@@ -47,6 +47,16 @@ func LoginSecretName(group *v1beta1.ChunkdbGroup, login Login) string {
 // PeerSecretName is the name of the Secret that admits a server to the group.
 func PeerSecretName(group string) string { return group + "-peer" }
 
+// AuthoritySecretName is the name of the Secret with the key of the CA that the operator made for a group. Pods never mount it.
+func AuthoritySecretName(group string) string { return group + "-ca-key" }
+
+// AuthoritySecret holds the CA of the operator with its key.
+func AuthoritySecret(group *v1beta1.ChunkdbGroup, certificate, key []byte) *corev1.Secret {
+	return secret(group, AuthoritySecretName(group.Name), corev1.SecretTypeTLS, map[string][]byte{
+		corev1.TLSCertKey: certificate, corev1.TLSPrivateKeyKey: key,
+	})
+}
+
 // LoginSecret holds the password of a login that the operator made.
 func LoginSecret(group *v1beta1.ChunkdbGroup, login Login, password []byte) *corev1.Secret {
 	return secret(group, LoginSecretName(group, login), corev1.SecretTypeOpaque, map[string][]byte{

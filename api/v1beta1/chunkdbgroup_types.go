@@ -370,12 +370,17 @@ type BackupStore struct {
 }
 
 // S3Store is a bucket with the S3 interface.
+// +kubebuilder:validation:XValidation:rule="!self.endpoint.startsWith('http://') || (has(self.allowHTTP) && self.allowHTTP)",message="endpoint has no TLS; use https://, or set allowHTTP to send the backups without encryption"
 type S3Store struct {
 	// Endpoint is the URL of the service, for example https://s3.eu-central-1.amazonaws.com.
 	// +kubebuilder:validation:MaxLength=1024
 	// +kubebuilder:validation:Pattern=`^https?://`
 	// +required
 	Endpoint string `json:"endpoint"`
+
+	// AllowHTTP accepts an http:// URL, which sends the backups without encryption.
+	// +optional
+	AllowHTTP bool `json:"allowHTTP,omitempty"`
 
 	// +kubebuilder:validation:MinLength=3
 	// +kubebuilder:validation:MaxLength=63
@@ -505,6 +510,14 @@ type ChunkdbGroupStatus struct {
 	// +optional
 	NextMember int32 `json:"nextMember,omitempty"`
 
+	// LogVersion is the newest version of a log entry that the group uses. A server that does not know it cannot start.
+	// +optional
+	LogVersion int64 `json:"logVersion,omitempty"`
+
+	// Release is the newest server version that the voters ran.
+	// +optional
+	Release string `json:"release,omitempty"`
+
 	// +optional
 	Bootstrap *BootstrapStatus `json:"bootstrap,omitempty"`
 
@@ -536,6 +549,12 @@ type MemberStatus struct {
 	// Identity that the group gave the member.
 	// +optional
 	Identity string `json:"identity,omitempty"`
+	// Joined is true once the group had the member in its list.
+	// +optional
+	Joined bool `json:"joined,omitempty"`
+	// Voter is true while the member has a vote.
+	// +optional
+	Voter bool `json:"voter,omitempty"`
 	// +optional
 	Endpoint string `json:"endpoint,omitempty"`
 	// Role as the server reports it.
@@ -545,22 +564,28 @@ type MemberStatus struct {
 	Claim *ClaimReference `json:"claim,omitempty"`
 	// +optional
 	Image string `json:"image,omitempty"`
-	// Lag is the number of entries that the member is behind the leader.
+	// Lag is the number of entries that the member is behind the leader. It is absent while the member keeps up, and a rough number
+	// while it does not.
 	// +optional
 	Lag *int64 `json:"lag,omitempty"`
 }
 
 // BootstrapStatus records how the group is created.
 type BootstrapStatus struct {
+	// Phase is Create, Restore, or Adopt for volumes that existed before the resource.
 	Phase string `json:"phase"`
 	// Founder is the member that creates the group.
-	Founder string `json:"founder"`
+	// +optional
+	Founder string `json:"founder,omitempty"`
 	// FounderClaimUID is the only volume on which the group may be created.
 	// +optional
 	FounderClaimUID types.UID `json:"founderClaimUID,omitempty"`
 	// +listType=set
 	// +optional
 	Members []string `json:"members,omitempty"`
+	// Restored is true once the backup is on the volume of the founder.
+	// +optional
+	Restored bool `json:"restored,omitempty"`
 }
 
 // OperationStatus is the one operation that runs.
@@ -568,6 +593,13 @@ type OperationStatus struct {
 	Kind string `json:"kind"`
 	// +optional
 	Target string `json:"target,omitempty"`
+	// Successor takes the vote of the target in a replacement.
+	// +optional
+	Successor string `json:"successor,omitempty"`
+	// PodUID is a pod that has to go although its settings are right.
+	// +optional
+	PodUID types.UID `json:"podUID,omitempty"`
+	// Step is what the operator does now.
 	// +optional
 	Step  string      `json:"step,omitempty"`
 	Since metav1.Time `json:"since"`
@@ -586,6 +618,25 @@ type UpdateStatus struct {
 	Done []string `json:"done,omitempty"`
 	// +optional
 	RollbackPossible bool `json:"rollbackPossible,omitempty"`
+	// Reads is the newest version of a log entry that the old version can read.
+	// +optional
+	Reads int64 `json:"reads,omitempty"`
+	// Soak has the updated pods. The pause before the last member counts from here.
+	// +listType=map
+	// +listMapKey=member
+	// +optional
+	Soak []SoakStatus `json:"soak,omitempty"`
+}
+
+// SoakStatus notes when the operator first saw an updated pod ready.
+type SoakStatus struct {
+	Member string    `json:"member"`
+	PodUID types.UID `json:"podUID"`
+	// ReadySince is the time of the pod, by the clock of its node.
+	// +optional
+	ReadySince *metav1.Time `json:"readySince,omitempty"`
+	// SeenAt is the time of the operator.
+	SeenAt metav1.Time `json:"seenAt"`
 }
 
 // BackupStatus is the newest complete backup.

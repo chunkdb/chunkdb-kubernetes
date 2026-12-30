@@ -97,6 +97,10 @@ spec:
                       s3:
                         description: S3 is a bucket with the S3 interface.
                         properties:
+                          allowHTTP:
+                            description: AllowHTTP accepts an http:// URL, which sends
+                              the backups without encryption.
+                            type: boolean
                           bucket:
                             maxLength: 63
                             minLength: 3
@@ -125,6 +129,11 @@ spec:
                         - credentialsSecretName
                         - endpoint
                         type: object
+                        x-kubernetes-validations:
+                        - message: endpoint has no TLS; use https://, or set allowHTTP
+                            to send the backups without encryption
+                          rule: '!self.endpoint.startsWith(''http://'') || (has(self.allowHTTP)
+                            && self.allowHTTP)'
                     type: object
                     x-kubernetes-validations:
                     - message: set exactly one of s3 and claimName
@@ -1018,6 +1027,10 @@ spec:
                       s3:
                         description: S3 is a bucket with the S3 interface.
                         properties:
+                          allowHTTP:
+                            description: AllowHTTP accepts an http:// URL, which sends
+                              the backups without encryption.
+                            type: boolean
                           bucket:
                             maxLength: 63
                             minLength: 3
@@ -1046,6 +1059,11 @@ spec:
                         - credentialsSecretName
                         - endpoint
                         type: object
+                        x-kubernetes-validations:
+                        - message: endpoint has no TLS; use https://, or set allowHTTP
+                            to send the backups without encryption
+                          rule: '!self.endpoint.startsWith(''http://'') || (has(self.allowHTTP)
+                            && self.allowHTTP)'
                     type: object
                     x-kubernetes-validations:
                     - message: set exactly one of s3 and claimName
@@ -1200,9 +1218,14 @@ spec:
                     type: array
                     x-kubernetes-list-type: set
                   phase:
+                    description: Phase is Create, Restore, or Adopt for volumes that
+                      existed before the resource.
                     type: string
+                  restored:
+                    description: Restored is true once the backup is on the volume
+                      of the founder.
+                    type: boolean
                 required:
-                - founder
                 - phase
                 type: object
               conditions:
@@ -1297,6 +1320,11 @@ spec:
               leader:
                 description: Leader is the name of the member that leads.
                 type: string
+              logVersion:
+                description: LogVersion is the newest version of a log entry that
+                  the group uses. A server that does not know it cannot start.
+                format: int64
+                type: integer
               members:
                 items:
                   description: MemberStatus is the observed state of a member.
@@ -1321,9 +1349,14 @@ spec:
                       type: string
                     image:
                       type: string
+                    joined:
+                      description: Joined is true once the group had the member in
+                        its list.
+                      type: boolean
                     lag:
-                      description: Lag is the number of entries that the member is
-                        behind the leader.
+                      description: |-
+                        Lag is the number of entries that the member is behind the leader. It is absent while the member keeps up, and a rough number
+                        while it does not.
                       format: int64
                       type: integer
                     name:
@@ -1331,6 +1364,9 @@ spec:
                     role:
                       description: Role as the server reports it.
                       type: string
+                    voter:
+                      description: Voter is true while the member has a vote.
+                      type: boolean
                   required:
                   - name
                   type: object
@@ -1353,10 +1389,18 @@ spec:
                 properties:
                   kind:
                     type: string
+                  podUID:
+                    description: PodUID is a pod that has to go although its settings
+                      are right.
+                    type: string
                   since:
                     format: date-time
                     type: string
                   step:
+                    description: Step is what the operator does now.
+                    type: string
+                  successor:
+                    description: Successor takes the vote of the target in a replacement.
                     type: string
                   target:
                     type: string
@@ -1367,6 +1411,10 @@ spec:
                 - kind
                 - since
                 type: object
+              release:
+                description: Release is the newest server version that the voters
+                  ran.
+                type: string
               term:
                 description: Term of the leader.
                 format: int64
@@ -1382,8 +1430,46 @@ spec:
                     x-kubernetes-list-type: set
                   from:
                     type: string
+                  reads:
+                    description: Reads is the newest version of a log entry that the
+                      old version can read.
+                    format: int64
+                    type: integer
                   rollbackPossible:
                     type: boolean
+                  soak:
+                    description: Soak has the updated pods. The pause before the last
+                      member counts from here.
+                    items:
+                      description: SoakStatus notes when the operator first saw an
+                        updated pod ready.
+                      properties:
+                        member:
+                          type: string
+                        podUID:
+                          description: |-
+                            UID is a type that holds unique ID values, including UUIDs.  Because we
+                            don't ONLY use UUIDs, this is an alias to string.  Being a type captures
+                            intent and helps make sure that UIDs and names do not get conflated.
+                          type: string
+                        readySince:
+                          description: ReadySince is the time of the pod, by the clock
+                            of its node.
+                          format: date-time
+                          type: string
+                        seenAt:
+                          description: SeenAt is the time of the operator.
+                          format: date-time
+                          type: string
+                      required:
+                      - member
+                      - podUID
+                      - seenAt
+                      type: object
+                    type: array
+                    x-kubernetes-list-map-keys:
+                    - member
+                    x-kubernetes-list-type: map
                   to:
                     type: string
                 required:

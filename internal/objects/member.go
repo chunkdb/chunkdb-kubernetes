@@ -7,7 +7,9 @@ import (
 	"fmt"
 	"maps"
 	"slices"
+	"strconv"
 	"strings"
+	"time"
 
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
@@ -35,10 +37,58 @@ type Member struct {
 	Stopped bool
 }
 
-// ClaimOwner is what a claim records about its member. The fields are empty until the group gives them.
+// ClaimOwner is what a claim records about its member. It outlives the resource. The fields are empty until they are known.
 type ClaimOwner struct {
 	GroupID  string
 	Identity string
+	// NextMember is the lowest number that no member had so far.
+	NextMember int
+	// RestoredFrom is the backup that the group began with.
+	RestoredFrom string
+	// RetiredAt is the time when the member was seen to have left. It has whole seconds.
+	RetiredAt time.Time
+}
+
+// Annotate writes the owner to a claim. Empty fields go away.
+func (o ClaimOwner) Annotate(claim *corev1.PersistentVolumeClaim) {
+	next, retired := "", ""
+	if o.NextMember > 0 {
+		next = strconv.Itoa(o.NextMember)
+	}
+	if !o.RetiredAt.IsZero() {
+		retired = o.RetiredAt.UTC().Format(time.RFC3339)
+	}
+	for key, value := range map[string]string{
+		GroupIDAnnotation: o.GroupID, IdentityAnnotation: o.Identity, NextMemberAnnotation: next,
+		RestoredFromAnnotation: o.RestoredFrom, RetiredAtAnnotation: retired,
+	} {
+		if value == "" {
+			delete(claim.Annotations, key)
+			continue
+		}
+		if claim.Annotations == nil {
+			claim.Annotations = map[string]string{}
+		}
+		claim.Annotations[key] = value
+	}
+}
+
+// OwnerOf reads the owner from a claim. It fails if a person changed an annotation to something that means nothing.
+func OwnerOf(claim *corev1.PersistentVolumeClaim) (ClaimOwner, error) {
+	notes := claim.Annotations
+	o := ClaimOwner{GroupID: notes[GroupIDAnnotation], Identity: notes[IdentityAnnotation], RestoredFrom: notes[RestoredFromAnnotation]}
+	var err error
+	if text := notes[NextMemberAnnotation]; text != "" {
+		if o.NextMember, err = strconv.Atoi(text); err != nil || o.NextMember < 0 {
+			return o, fmt.Errorf("the annotation %s of the claim %s is no number", NextMemberAnnotation, claim.Name)
+		}
+	}
+	if text := notes[RetiredAtAnnotation]; text != "" {
+		if o.RetiredAt, err = time.Parse(time.RFC3339, text); err != nil || o.RetiredAt.IsZero() {
+			return o, fmt.Errorf("the annotation %s of the claim %s is no time", RetiredAtAnnotation, claim.Name)
+		}
+	}
+	return o, nil
 }
 
 const (
@@ -47,6 +97,18 @@ const (
 
 	// The image runs as this user and group.
 	imageID = 999
+
+	// ServerContainer is the name of the container with the server.
+	ServerContainer   = "chunkdb"
+	exporterContainer = "exporter"
+	healthURI         = "CHUNKDB_HEALTH_URI"
+
+	// The flags that a server ignores once it is a member.
+	createFlag  = "--replication-create"
+	groupFlag   = "--replication-group"
+	joinFlag    = "--replication-join-as"
+	peersFlag   = "--replication-peers"
+	joinLearner = "learner"
 )
 
 // Claim is the volume of a member. It has no owner, so it survives its group.
@@ -54,12 +116,6 @@ func Claim(group *v1beta1.ChunkdbGroup, member string, owner ClaimOwner) *corev1
 	meta := kept(group, ClaimName(member))
 	meta.Labels[MemberLabel] = member
 	meta.Annotations = map[string]string{EndpointAnnotation: Endpoint(group, member)}
-	if owner.GroupID != "" {
-		meta.Annotations[GroupIDAnnotation] = owner.GroupID
-	}
-	if owner.Identity != "" {
-		meta.Annotations[IdentityAnnotation] = owner.Identity
-	}
 	mode := group.Spec.Storage.AccessMode
 	if mode == "" {
 		mode = corev1.ReadWriteOnce
@@ -74,6 +130,7 @@ func Claim(group *v1beta1.ChunkdbGroup, member string, owner ClaimOwner) *corev1
 			},
 		},
 	}
+	owner.Annotate(object)
 	object.SetGroupVersionKind(corev1.SchemeGroupVersion.WithKind("PersistentVolumeClaim"))
 	return object
 }
@@ -85,17 +142,108 @@ func Claim(group *v1beta1.ChunkdbGroup, member string, owner ClaimOwner) *corev1
 // these never restarts a pod.
 func StatefulSet(group *v1beta1.ChunkdbGroup, member Member) *appsv1.StatefulSet {
 	template := podTemplate(group, member)
-	template.Annotations[TemplateHashAnnotation] = hash(podTemplate(group, Member{Name: member.Name, Image: member.Image}))
-	replicas := int32(1)
-	if member.Stopped {
-		replicas = 0
+	template.Annotations[TemplateHashAnnotation] = Revision(group, member.Image)
+	return statefulSet(group, member, template)
+}
+
+// Revision is the hash of the template for this image. All members with equal settings have the same one, so it is
+// taken for a member that does not exist.
+func Revision(group *v1beta1.ChunkdbGroup, image string) string {
+	return hash(podTemplate(group, Member{Name: MemberName(group.Name, 0), Image: image}))
+}
+
+// Like is the StatefulSet of a member with the settings of another one, which can be older than the spec.
+func Like(group *v1beta1.ChunkdbGroup, other *appsv1.StatefulSet, member Member) *appsv1.StatefulSet {
+	template := *other.Spec.Template.DeepCopy()
+	template.Labels[MemberLabel] = member.Name
+	for i := range template.Spec.Volumes {
+		if claim := template.Spec.Volumes[i].PersistentVolumeClaim; claim != nil && template.Spec.Volumes[i].Name == "chunkdb-data" {
+			claim.ClaimName = ClaimName(member.Name)
+		}
 	}
+	for i := range template.Spec.Containers {
+		c := &template.Spec.Containers[i]
+		switch c.Name {
+		case ServerContainer:
+			setValue(c.Args, "--replication-member", member.Name)
+			setValue(c.Args, "--replication-endpoint", Endpoint(group, member.Name))
+			for j := range c.Env {
+				if c.Env[j].Name == healthURI {
+					c.Env[j].Value = loginURI(group, member, ProbeLogin)
+				}
+			}
+		case exporterContainer:
+			setValue(c.Args, "--uri", loginURI(group, member, MonitorLogin))
+		}
+	}
+	return statefulSet(group, member, begin(template, member))
+}
+
+// Rebind is the StatefulSet with other start flags. Everything else stays, so no pod has to restart.
+func Rebind(set *appsv1.StatefulSet, member Member) *appsv1.StatefulSet {
+	set = set.DeepCopy()
+	set.Spec.Template = begin(set.Spec.Template, member)
+	set.Spec.Replicas = replicas(member)
+	return set
+}
+
+// begin sets the flags of a template that count only until the server is a member.
+func begin(template corev1.PodTemplateSpec, member Member) corev1.PodTemplateSpec {
+	delete(template.Labels, VoterLabel)
+	if member.Voter {
+		template.Labels[VoterLabel] = labelTrue
+	}
+	for i := range template.Spec.Containers {
+		if c := &template.Spec.Containers[i]; c.Name == ServerContainer {
+			c.Args = withStart(c.Args, member)
+		}
+	}
+	return template
+}
+
+// StartOf reads the flags of a pod template back that count only until the server is a member. Voter, Create, GroupID
+// and Peers of the result are set, and Image.
+func StartOf(template corev1.PodSpec) Member {
+	m := Member{Voter: true}
+	for _, c := range template.Containers {
+		if c.Name != ServerContainer {
+			continue
+		}
+		m.Image = c.Image
+		for i, arg := range c.Args {
+			value := ""
+			if i+1 < len(c.Args) {
+				value = c.Args[i+1]
+			}
+			switch arg {
+			case createFlag:
+				m.Create = true
+			case groupFlag:
+				m.GroupID = value
+			case joinFlag:
+				m.Voter = value != joinLearner
+			case peersFlag:
+				m.Peers = strings.Split(value, ",")
+			}
+		}
+	}
+	return m
+}
+
+func replicas(member Member) *int32 {
+	if member.Stopped {
+		return ptr.To(int32(0))
+	}
+	return ptr.To(int32(1))
+}
+
+func statefulSet(group *v1beta1.ChunkdbGroup, member Member, template corev1.PodTemplateSpec) *appsv1.StatefulSet {
 	meta := owned(group, member.Name)
 	meta.Labels[MemberLabel] = member.Name
 	object := &appsv1.StatefulSet{
 		ObjectMeta: meta,
 		Spec: appsv1.StatefulSetSpec{
-			Replicas:             &replicas,
+			Replicas:             replicas(member),
 			ServiceName:          MembersService(group.Name),
 			Selector:             &metav1.LabelSelector{MatchLabels: with(GroupSelector(group), MemberLabel, member.Name)},
 			UpdateStrategy:       appsv1.StatefulSetUpdateStrategy{Type: appsv1.OnDeleteStatefulSetStrategyType},
@@ -217,20 +365,7 @@ func server(group *v1beta1.ChunkdbGroup, member Member) corev1.Container {
 		"--replication-peer-secret-file", secretsMount + "peer/" + PeerSecretKey,
 		"--replication-peer-ca-file", secretsMount + "ca/" + CAKey,
 	}
-	if len(member.Peers) > 0 {
-		args = append(args, "--replication-peers", strings.Join(member.Peers, ","))
-	}
-	joinAs := "learner"
-	if member.Voter {
-		joinAs = "voter"
-	}
-	args = append(args, "--replication-join-as", joinAs)
-	switch {
-	case member.GroupID != "":
-		args = append(args, "--replication-group", member.GroupID)
-	case member.Create:
-		args = append(args, "--replication-create")
-	}
+	args = append(args, startArgs(member)...)
 	for _, name := range slices.Sorted(maps.Keys(group.Spec.Flags)) {
 		args = append(args, "--"+name)
 		if value := group.Spec.Flags[name]; value != "" {
@@ -239,12 +374,12 @@ func server(group *v1beta1.ChunkdbGroup, member Member) corev1.Container {
 	}
 
 	return corev1.Container{
-		Name:  "chunkdb",
+		Name:  ServerContainer,
 		Image: member.Image,
 		Args:  args,
 		// The readiness probe logs in under the name in the certificate.
 		Env: []corev1.EnvVar{
-			{Name: "CHUNKDB_HEALTH_URI", Value: loginURI(group, member, ProbeLogin)},
+			{Name: healthURI, Value: loginURI(group, member, ProbeLogin)},
 			{Name: "CHUNKDB_HEALTH_PASSWORD_FILE", Value: secretsMount + "probe/" + PasswordKey},
 			{Name: "CHUNKDB_HEALTH_CA_FILE", Value: secretsMount + "ca/" + CAKey},
 		},
@@ -265,9 +400,59 @@ func server(group *v1beta1.ChunkdbGroup, member Member) corev1.Container {
 	}
 }
 
+// startArgs are the flags that a server ignores once it is a member.
+func startArgs(member Member) []string {
+	var args []string
+	if len(member.Peers) > 0 {
+		args = append(args, peersFlag, strings.Join(member.Peers, ","))
+	}
+	if member.Voter {
+		args = append(args, joinFlag, "voter")
+	} else {
+		args = append(args, joinFlag, joinLearner)
+	}
+	switch {
+	case member.GroupID != "":
+		args = append(args, groupFlag, member.GroupID)
+	case member.Create:
+		args = append(args, createFlag)
+	}
+	return args
+}
+
+// withStart puts the start flags of a member in the place of those that are there.
+func withStart(args []string, member Member) []string {
+	var out []string
+	at := -1
+	for i := 0; i < len(args); i++ {
+		switch args[i] {
+		case createFlag, groupFlag, joinFlag, peersFlag:
+			if at < 0 {
+				at = len(out)
+			}
+			if args[i] != createFlag {
+				i++ // its value
+			}
+		default:
+			out = append(out, args[i])
+		}
+	}
+	if at < 0 {
+		at = len(out)
+	}
+	return slices.Insert(out, at, startArgs(member)...)
+}
+
+// setValue changes the value after a flag.
+func setValue(args []string, flag, value string) {
+	if i := slices.Index(args, flag); i >= 0 && i+1 < len(args) {
+		args[i+1] = value
+	}
+}
+
 func exporter(group *v1beta1.ChunkdbGroup, member Member) corev1.Container {
 	return corev1.Container{
-		Name:    "exporter",
+		Name:    exporterContainer,
 		Image:   member.Image,
 		Command: []string{"chunkdb_exporter"},
 		Args: []string{

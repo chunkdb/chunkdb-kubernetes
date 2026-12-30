@@ -109,6 +109,7 @@ jobs:
         include:
           - {name: Standalone chart, test: chart}
           - {name: Group of the chart, test: group, config: --config test/e2e/kind-group.yaml}
+          - {name: Operator, test: operator, config: --config test/e2e/kind-group.yaml}
     steps:
       - uses: actions/checkout@v5
       - name: Choose the branches of the server and the client
@@ -150,7 +151,7 @@ jobs:
         run: |
           printf 'FROM chunkdb:e2e\nCOPY chunk-cli /usr/local/bin/\n' > "$RUNNER_TEMP/client.Dockerfile"
           docker build --tag chunkdb-client:e2e --file "$RUNNER_TEMP/client.Dockerfile" "$RUNNER_TEMP"
-      - name: Build the image for backups
+      - name: Build the image of the operator and the backups
         run: docker build --tag chunkdb-operator:e2e .
       - name: Create the cluster
         run: |
@@ -162,5 +163,6 @@ jobs:
         env:
           CHUNKDB_IMAGE: chunkdb:e2e
           BACKUP_IMAGE: chunkdb-operator:e2e
+          OPERATOR_IMAGE: chunkdb-operator:e2e
           CHUNK_CLI: ${{ runner.temp }}/chunk-cli
         run: test/e2e/${{ matrix.test }}.sh

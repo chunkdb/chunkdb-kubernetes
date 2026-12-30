@@ -48,6 +48,9 @@ func (w *work) upkeep(ctx context.Context, l *look) error {
 	if err := w.keepClaims(ctx, l); err != nil {
 		return err
 	}
+	if err := w.keepSets(ctx, l); err != nil {
+		return err
+	}
 	for _, service := range objects.Services(l.group) {
 		if service.Name != objects.MembersService(l.group.Name) && !l.seen.Services {
 			continue // The planner says when the group opens for clients.
@@ -70,6 +73,22 @@ func (w *work) upkeep(ctx context.Context, l *look) error {
 	return w.memory.attempt("monitor", l.seen.Now, func() error { return w.monitor(ctx, l) })
 }
 
+// keepSets writes the template of this version of the operator to the sets that have an older one. No pod restarts for it.
+func (w *work) keepSets(ctx context.Context, l *look) error {
+	for _, name := range slices.Sorted(maps.Keys(l.sets)) {
+		set := l.sets[name]
+		if !metav1.IsControlledBy(set, l.group) || !set.DeletionTimestamp.IsZero() {
+			continue
+		}
+		if fresh := objects.Refresh(l.group, set); fresh != nil {
+			if err := w.Client.Update(ctx, fresh); err != nil {
+				return failure("change", set, err)
+			}
+		}
+	}
+	return nil
+}
+
 // sizeAgain is the pause before the operator asks once more for a size that it did not get.
 const sizeAgain = 10 * time.Minute
 
@@ -82,7 +101,7 @@ func (w *work) keepClaims(ctx context.Context, l *look) error {
 			if claim.Annotations == nil {
 				claim.Annotations = map[string]string{}
 			}
-			claim.Annotations[objects.RenewedAnnotation] = cause + " " + string(pod.UID)
+			claim.Annotations[objects.RenewedAnnotation] = cause
 			if err := w.Client.Update(ctx, claim); err != nil {
 				return failure("change", claim, err)
 			}

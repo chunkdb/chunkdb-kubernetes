@@ -587,12 +587,12 @@ func (p *planner) bring(name string, learner bool) (d Decision, ready bool) {
 	switch {
 	case m.Pod == nil:
 		d = wait(ReasonStarting, "%s has no pod yet", name)
-	case m.Pod.NoNode != "":
-		d = wait(ReasonNoNode, "no node takes the pod of %s: %s", name, m.Pod.NoNode)
 	case m.Pod.Deleting:
 		d = wait(ReasonStopping, "the old pod of %s stops", name)
 	case m.Pod.Template.Revision != m.Set.Template.Revision || !p.reaches(name, m.Pod.Template.Start):
 		return act(Step{Kind: StepDeletePod, Member: name, UID: m.Pod.UID}, "start %s with its new settings", name), false
+	case m.Pod.NoNode != "":
+		d = wait(ReasonNoNode, "no node takes the pod of %s: %s", name, m.Pod.NoNode)
 	case p.learner(name):
 		d = wait(ReasonJoining, "%s copies the data", name)
 		if m.Pod.Copy != "" {

@@ -306,6 +306,7 @@ func TestLike(t *testing.T) {
 	all := members(group)
 	old := StatefulSet(group, all[1])
 	want := StatefulSet(group, all[4])
+	want.Annotations[TemplateAnnotation] = old.Annotations[TemplateAnnotation]
 	group.Spec.Flags["workers"] = "99"
 	if got := Like(group, old, all[4]); !reflect.DeepEqual(got, want) {
 		t.Errorf("got\n%v\nwant\n%v", got.Spec.Template, want.Spec.Template)
@@ -396,5 +397,27 @@ func TestLongestNames(t *testing.T) {
 	group := &v1beta1.ChunkdbGroup{ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: strings.Repeat("n", 63)}}
 	if endpoint := Endpoint(group, member); len(endpoint) > 255 {
 		t.Errorf("the endpoint has %d characters", len(endpoint))
+	}
+}
+
+// A new version of the operator can make another template without a new revision. The sets get it, and keep the start
+// flags of their members.
+func TestRefresh(t *testing.T) {
+	group := load(t, "full")
+	member := members(group)[1]
+	member.Create, member.GroupID, member.Voter = false, groupID, false
+	set := StatefulSet(group, member)
+	if Refresh(group, set) != nil {
+		t.Error("a set of this version is written again")
+	}
+	old := set.DeepCopy()
+	old.Annotations[TemplateAnnotation] = "older"
+	old.Spec.Template.Spec.TerminationGracePeriodSeconds = nil
+	if got := Refresh(group, old); got == nil || !reflect.DeepEqual(got, set) {
+		t.Errorf("got\n%v\nwant\n%v", got, set)
+	}
+	group.Spec.Image = "another"
+	if Refresh(group, old) != nil {
+		t.Error("a set with other settings changes before its turn")
 	}
 }

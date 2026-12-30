@@ -278,6 +278,8 @@ status: {}
 apiVersion: apps/v1
 kind: StatefulSet
 metadata:
+  annotations:
+    chunkdb.eventvoid.dev/template: a0f6fede421341b8
   labels:
     app.kubernetes.io/instance: world
     app.kubernetes.io/managed-by: chunkdb-operator
@@ -489,6 +491,8 @@ status: {}
 apiVersion: apps/v1
 kind: StatefulSet
 metadata:
+  annotations:
+    chunkdb.eventvoid.dev/template: c7dd73c1ba5d5053
   labels:
     app.kubernetes.io/instance: world
     app.kubernetes.io/managed-by: chunkdb-operator

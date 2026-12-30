@@ -2,6 +2,7 @@ package controller
 
 import (
 	"context"
+	"errors"
 	"strings"
 
 	corev1 "k8s.io/api/core/v1"
@@ -114,7 +115,8 @@ func resizeClaim(ctx context.Context, w *work, l *look, s plan.Step) error {
 func (w *work) resize(ctx context.Context, l *look, claim *corev1.PersistentVolumeClaim) error {
 	claim.Spec.Resources.Requests[corev1.ResourceStorage] = l.group.Spec.Storage.Size
 	err := w.Client.Update(ctx, claim)
-	if apierrors.IsForbidden(err) || apierrors.IsInvalid(err) {
+	if err != nil && !errors.Is(failure("resize", claim, err), errStale) && apierrors.ReasonForError(err) != "" {
+		// Any refusal, also one of a webhook that is broken. No other work waits for it.
 		text := err.Error()
 		w.memory.sizes[claim.UID] = refusedSize{size: l.want.StorageSize, at: l.seen.Now, why: short(text),
 			// This is the answer of Kubernetes for a storage class without allowVolumeExpansion.
@@ -172,6 +174,12 @@ func applySet(ctx context.Context, w *work, l *look, s plan.Step) error {
 	}
 	changed := present.DeepCopy()
 	changed.Labels, changed.Spec.Template, changed.Spec.Replicas = wanted.Labels, wanted.Spec.Template, wanted.Spec.Replicas
+	if made := wanted.Annotations[objects.TemplateAnnotation]; made != "" {
+		if changed.Annotations == nil {
+			changed.Annotations = map[string]string{}
+		}
+		changed.Annotations[objects.TemplateAnnotation] = made
+	}
 	return failure("change", changed, w.Client.Update(ctx, changed))
 }
 

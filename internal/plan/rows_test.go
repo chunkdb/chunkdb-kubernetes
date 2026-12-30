@@ -1571,3 +1571,38 @@ func TestStuckSuccessor(t *testing.T) {
 		}
 	}
 }
+
+// People correct the settings of a successor that no node took. Its waiting pod has the old ones, so it has to go.
+func TestCorrectedSuccessorWithoutANode(t *testing.T) {
+	for _, test := range []struct {
+		set  string
+		want StepKind
+	}{{"r2", StepApplySet}, {"r1", StepDeletePod}} {
+		s := whole(3)
+		s.joined("world-3", 3)
+		s.seen.Record.Members["world-3"] = MemberRecord{ClaimUID: "claim-world-3"}
+		s.elect(node(0), 3, s.peers("world-0", "world-1", "world-2"))
+		s.away("world-1")
+		s.member("world-1", func(m *Member) { m.Replace = true })
+		s.member("world-3", func(m *Member) {
+			m.Server, m.Set.Template.Revision, m.Pod.Template.Revision = nil, test.set, "r2"
+			m.Pod.Process, m.Pod.Started, m.Pod.Ready, m.Pod.ReadySince = ProcessStopped, false, false, time.Time{}
+			m.Pod.NoNode = "insufficient cpu"
+		})
+		s.seen.Record.Operation = &Operation{Kind: OperationReplace, Target: "world-1", Successor: "world-3", Since: noon.Add(-48 * time.Hour)}
+		s.count()
+		d := Next(s.want, s.seen)
+		for range 5 {
+			switch {
+			case d.Step.Kind == StepSetBudget:
+				s.seen.Budget = d.Step.MinAvailable
+			case d.Step.Kind == StepWriteRecord:
+				s.seen.Record = *d.Step.Record
+			}
+			d = Next(s.want, s.seen)
+		}
+		if d.Step.Kind != test.want || d.Step.Member != "world-3" {
+			t.Errorf("the set has %s: %s %s (%s)", test.set, d.Step.Kind, d.Step.Member, d.Message)
+		}
+	}
+}

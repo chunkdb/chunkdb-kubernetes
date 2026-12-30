@@ -41,7 +41,7 @@ type look struct {
 	pods     map[string]*corev1.Pod
 	readings map[string]server.Reading
 	shared   *shared
-	// causes has the members that have to start again and whose claim does not say so yet.
+	// causes has the members that have to start again, with the note that their claim does not have yet.
 	causes map[string]string
 	// unowned is true if an object of the group has lost its owner.
 	unowned bool
@@ -231,9 +231,10 @@ func (w *work) translate(ctx context.Context, l *look) error {
 			if err != nil {
 				return err
 			}
-			m.Pod = podOf(l.group, pod, node, w.memory.watch(pod, answered && reading.Err == nil, l.seen.Now), l.seen.Now)
+			seen := w.memory.watch(pod, answered && reading.Err == nil, l.seen.Now)
+			m.Pod = podOf(l.group, pod, node, seen, l.seen.Now)
 			copied := l.copyOf(name)
-			m.Pod.ProgressAt = w.memory.progress(pod, reading, copied, l.seen.Now)
+			m.Pod.ProgressAt = w.memory.progress(pod, reading, copied, seen.silent, l.seen.Now)
 			m.Pod.Copy = copyText(copied)
 			// A cordon can also mean that people only want no new pods there. The operator sees no eviction that the budget
 			// refused, so it helps only a member that does not move any more.
@@ -464,43 +465,56 @@ const (
 	stuckFor = 30 * time.Minute
 )
 
-// cause is why a pod has to start again although its settings are right, or empty.
-func (w *work) cause(pod *corev1.Pod, claim *corev1.PersistentVolumeClaim, l *look) string {
+// causes are why a pod has to start again although its settings are right.
+func (w *work) causes(pod *corev1.Pod, claim *corev1.PersistentVolumeClaim, l *look) []string {
 	late := func(since time.Time) bool { return !since.IsZero() && l.seen.Now.Sub(since) >= restartLate }
+	var out []string
 	if late(w.memory.shown[pod.UID].since) && l.shared.leaf != nil {
-		return "certificate-" + l.shared.leaf.SerialNumber.Text(16)
+		out = append(out, "certificate-"+l.shared.leaf.SerialNumber.Text(16))
 	}
 	// Some storage grows a file system only when a pod mounts it.
-	waits := claim != nil && slices.ContainsFunc(claim.Status.Conditions, func(c corev1.PersistentVolumeClaimCondition) bool {
+	waits := slices.ContainsFunc(claim.Status.Conditions, func(c corev1.PersistentVolumeClaimCondition) bool {
 		return c.Type == corev1.PersistentVolumeClaimFileSystemResizePending && c.Status == corev1.ConditionTrue
 	})
-	if !waits {
+	switch {
+	case !waits:
 		delete(w.memory.waits, pod.UID)
-		return ""
-	}
-	if w.memory.waits[pod.UID].IsZero() {
+	case w.memory.waits[pod.UID].IsZero():
 		w.memory.waits[pod.UID] = l.seen.Now
+	case late(w.memory.waits[pod.UID]):
+		out = append(out, "size-"+claim.Spec.Resources.Requests.Storage().String())
 	}
-	if !late(w.memory.waits[pod.UID]) {
-		return ""
-	}
-	return "size-" + claim.Spec.Resources.Requests.Storage().String()
+	return out
 }
 
 // renews is true if a pod has to start again for a cause that is noted on its claim together with this pod. Each cause
 // restarts a member once, also if the operator starts again meanwhile. If that does not help, another restart would not
-// either, and the status names the cause.
+// either, and the status names the cause. A spent cause does not hide one of another kind.
 func (w *work) renews(member string, pod *corev1.Pod, claim *corev1.PersistentVolumeClaim, l *look) bool {
-	cause := w.cause(pod, claim, l)
-	if cause == "" || claim == nil {
+	if claim == nil {
 		return false
 	}
-	noted, uid, _ := strings.Cut(claim.Annotations[objects.RenewedAnnotation], " ")
-	if noted != cause {
-		l.causes[member] = cause // The upkeep notes it first.
-		return false
+	kindOf := func(note string) string { kind, _, _ := strings.Cut(note, "-"); return kind }
+	notes := strings.Fields(claim.Annotations[objects.RenewedAnnotation]) // such as size-2Gi=<UID of the pod>
+	renew, changed := false, false
+	for _, cause := range w.causes(pod, claim, l) {
+		mine := cause + "=" + string(pod.UID)
+		at := slices.IndexFunc(notes, func(note string) bool { return kindOf(note) == kindOf(cause) })
+		switch {
+		case at >= 0 && notes[at] == mine:
+			renew = true
+		case at >= 0 && strings.HasPrefix(notes[at], cause+"="):
+			// It took the pod before this one.
+		case at >= 0:
+			notes[at], changed = mine, true
+		default:
+			notes, changed = append(notes, mine), true
+		}
 	}
-	return uid == string(pod.UID)
+	if changed {
+		l.causes[member] = strings.Join(notes, " ") // The upkeep notes it first.
+	}
+	return renew
 }
 
 // copyOf is the copy that a member takes, in its own words or in those of the leader.

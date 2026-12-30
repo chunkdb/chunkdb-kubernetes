@@ -113,6 +113,7 @@ type rig struct {
 	refused     string // a request that the API server refuses, such as "create services"
 	refusals    int
 	refusal     string // its text
+	broken      bool   // the refusal is an error of a webhook
 	between     func() // runs once, after the servers have answered and before the objects are read
 	// view is how the operator got its present look: asked, then read from the API server or from the cache.
 	view        string
@@ -324,6 +325,9 @@ func (r *rig) operatorClient(api client.WithWatch) client.WithWatch {
 			}
 			if r.refused == verb+" "+resourceOf(o) {
 				r.refusals++
+				if r.broken {
+					return apierrors.NewInternalError(errors.New("failed calling webhook: connection refused"))
+				}
 				return apierrors.NewForbidden(schema.GroupResource{Resource: resourceOf(o)}, name, errors.New(cmp.Or(r.refusal, "exceeded quota")))
 			}
 			if verb == "get" || verb == "list" {
@@ -2557,4 +2561,101 @@ func TestControllerResizesDuringARestart(t *testing.T) {
 		}
 		return r.group().Status.Operation != nil
 	})
+}
+
+// A webhook that is broken refuses every larger claim. Nothing else waits for it: not the upgrade, and not the repair.
+func TestControllerWorksBesideABrokenWebhook(t *testing.T) {
+	t.Parallel()
+	r := newRig(t, 1, minimal(3))
+	r.until("a healthy group", 60, r.healthy)
+	r.refused, r.broken = "update persistentvolumeclaims", true
+	r.change(func(g *v1beta1.ChunkdbGroup) {
+		g.Spec.Storage.Size = resource.MustParse("2Gi")
+		g.Spec.Image = "v2"
+	})
+	r.until("the new image", 80, func() bool {
+		images, _ := r.images()
+		return count(images, "v2") == 3 && r.group().Status.Operation == nil
+	})
+	if c := r.condition(v1beta1.ConditionHealthy); !strings.Contains(c.Message, "failed calling webhook") {
+		t.Errorf("%+v", c)
+	}
+	r.refused = ""
+	r.until("larger volumes", 40, func() bool {
+		size := r.claim("world-0").Spec.Resources.Requests[corev1.ResourceStorage]
+		return size.String() == "2Gi" && r.healthy()
+	})
+}
+
+// A cordon beside a member that has just fallen silent is no drain yet, also if the group had nothing to do before.
+func TestControllerWaitsBeforeItHelpsADrain(t *testing.T) {
+	t.Parallel()
+	r := newRig(t, 1, minimal(3))
+	r.nodes, r.cordoned = true, map[string]bool{}
+	r.restart()
+	r.until("a healthy group", 60, r.healthy)
+	r.turns()
+	r.sim.Pass(2 * time.Hour)
+	r.turns()
+	pod := &corev1.Pod{}
+	r.must(r.api.Get(context.Background(), types.NamespacedName{Namespace: "maps", Name: "world-2-0"}, pod))
+	r.cordoned[pod.Spec.NodeName] = true
+	start := r.sim.Now()
+	r.sim.Hang("world-2")
+	r.until("a new pod", 60, func() bool { _, now := r.images(); return now["world-2"] != "" && now["world-2"] != string(pod.UID) })
+	if took := r.sim.Now().Sub(start); took < 30*time.Minute {
+		t.Errorf("a new pod after %s", took)
+	}
+}
+
+// A certificate that a server never takes does not hide a volume that waits for a restart.
+func TestControllerNotesEachCause(t *testing.T) {
+	t.Parallel()
+	r := newRig(t, 1, minimal(3))
+	r.until("a healthy group", 60, r.healthy)
+	r.turns()
+	old := r.data("world-tls")[corev1.TLSCertKey]
+	r.certificate = func(string) []byte { return old }
+	r.renew()
+	seen := map[string]bool{}
+	run := func(want int, why string) {
+		for range 60 {
+			r.turns()
+			r.round()
+			_, now := r.images()
+			seen[now["world-1"]] = true
+		}
+		delete(seen, "")
+		if len(seen) != want {
+			t.Errorf("%s: %d pods, want %d (%s)", why, len(seen), want, r.claim("world-1").Annotations[objects.RenewedAnnotation])
+		}
+	}
+	run(2, "the certificate")
+	claim := r.claim("world-1")
+	claim.Status.Conditions = []corev1.PersistentVolumeClaimCondition{{Type: corev1.PersistentVolumeClaimFileSystemResizePending, Status: corev1.ConditionTrue}}
+	r.must(r.api.Status().Update(context.Background(), claim))
+	run(3, "and the volume")
+	r.restart()
+	run(3, "and a new operator")
+}
+
+// Another version of the operator can make another template. The sets get it without a restart.
+func TestControllerRefreshesTemplates(t *testing.T) {
+	t.Parallel()
+	r := newRig(t, 1, minimal(3))
+	r.until("a healthy group", 60, r.healthy)
+	_, before := r.images()
+	r.annotate("world-1", objects.TemplateAnnotation, "of an older version")
+	r.until("the new template", 5, func() bool {
+		set := &appsv1.StatefulSet{}
+		r.must(r.api.Get(context.Background(), types.NamespacedName{Namespace: "maps", Name: "world-1"}, set))
+		return set.Annotations[objects.TemplateAnnotation] != "of an older version"
+	})
+	for range 5 {
+		r.turns()
+		r.round()
+	}
+	if _, now := r.images(); !maps.Equal(before, now) || !r.healthy() {
+		t.Error("a pod restarted for a template")
+	}
 }

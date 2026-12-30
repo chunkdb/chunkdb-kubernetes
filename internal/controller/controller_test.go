@@ -232,7 +232,7 @@ func TestWordOfTheKubelet(t *testing.T) {
 func TestCorrectedClockForgets(t *testing.T) {
 	m, now, pod := newMemory("a"), time.Now(), &corev1.Pod{ObjectMeta: metav1.ObjectMeta{UID: "p"}}
 	m.watch(pod, false, now)
-	m.progress(pod, server.Reading{}, nil, now)
+	m.progress(pod, server.Reading{}, nil, time.Time{}, now)
 	m.sharedAt, m.users = now, true
 	if m.restart(0); len(m.signs) != 1 || len(m.moves) != 1 {
 		t.Error("nothing was corrected")
@@ -349,7 +349,7 @@ func TestProgressOfACopy(t *testing.T) {
 		{chunkdb.ReplicationCopy{State: "something new", Idle: time.Minute}, time.Minute, "it has begun"},
 	} {
 		// An operator that has just started knows it too.
-		if got := newMemory("a").progress(pod, server.Reading{}, &test.copy, now); !got.Equal(now.Add(-test.ago)) {
+		if got := newMemory("a").progress(pod, server.Reading{Server: &plan.Server{}}, &test.copy, time.Time{}, now); !got.Equal(now.Add(-test.ago)) {
 			t.Errorf("%+v: moved at %s", test.copy, got)
 		}
 		if got := copyText(&test.copy); !strings.Contains(got, test.text) {
@@ -358,5 +358,25 @@ func TestProgressOfACopy(t *testing.T) {
 	}
 	if copyText(nil) != "" {
 		t.Error("no copy has a text")
+	}
+}
+
+// A member that had nothing to do for hours stands still only since it fell silent. The word of the leader that a member
+// installs its copy counts only while the member answers.
+func TestStandstillBeginsWithTheSilence(t *testing.T) {
+	m, begin, pod := newMemory("a"), time.Date(2027, 1, 1, 0, 0, 0, 0, time.UTC), &corev1.Pod{ObjectMeta: metav1.ObjectMeta{UID: "p"}}
+	silent := server.Reading{Err: &server.Error{Member: "a"}}
+	m.progress(pod, server.Reading{}, nil, time.Time{}, begin)
+	later := begin.Add(3 * time.Hour)
+	if got := m.progress(pod, silent, nil, later.Add(-time.Minute), later); !got.Equal(later.Add(-time.Minute)) {
+		t.Errorf("an idle member stands still since %s", got)
+	}
+	installing := &chunkdb.ReplicationCopy{State: "installing", Idle: time.Hour}
+	if got := m.progress(pod, silent, installing, begin, later); !got.Equal(later.Add(-time.Hour)) {
+		t.Errorf("a member that is gone moved at %s", got)
+	}
+	m.progress(pod, server.Reading{Server: &plan.Server{}}, installing, time.Time{}, later)
+	if got := m.progress(pod, silent, nil, begin, later.Add(time.Minute)); got.Before(later) {
+		t.Errorf("the end of the copy is forgotten: %s", got)
 	}
 }

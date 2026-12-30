@@ -111,7 +111,7 @@ kubectl -n maps get chunkdbgroup world -o jsonpath='{.status.update}'
 
 ## Enlarge the volumes
 
-Raise `storage.size`. No pod restarts, unless the storage grows a file system only at the next mount. Then the operator restarts these members one after another. If the storage class or a quota does not allow a larger volume, the condition `Healthy` names the volumes and the reason, and everything else goes on. The operator asks again every ten minutes, but not for a storage class that cannot grow volumes. To move to other storage, change `storage.className`: the operator replaces the members one after another.
+Raise `storage.size`. No pod restarts, unless the storage grows a file system only at the next mount. Then the operator restarts these members one after another. If the storage class, a quota or a webhook does not allow a larger volume, the condition `Healthy` names the volumes and the reason, and everything else goes on. The operator asks again every ten minutes, but not for a storage class that cannot grow volumes. To move to other storage, change `storage.className`: the operator replaces the members one after another.
 
 ## Drain a node
 
@@ -135,4 +135,4 @@ The deletion waits for the operator. If it does not run, the resource stays with
 
 ## Update the operator
 
-`helm upgrade` replaces the operator, and the groups go on meanwhile. An update restarts the members of all groups, one after another, only if its release notes say so. Other changes of the pods wait for the next restart of a member.
+`helm upgrade` replaces the operator, and the groups go on meanwhile. An update restarts the members of all groups, one after another, only if its release notes say so. Other changes of the pods reach a member when its pod starts the next time, for whatever reason.

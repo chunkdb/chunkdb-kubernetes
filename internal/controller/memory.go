@@ -150,12 +150,24 @@ func newMemory(uid types.UID) *memory {
 
 // progress is the last time when the operator saw a pod or its server move. A server that copies the directory of the
 // leader tells by itself since when nothing came, also over failed tries and for an operator that has just started.
-func (m *memory) progress(pod *corev1.Pod, r server.Reading, copied *chunkdb.ReplicationCopy, now time.Time) time.Time {
+//
+// The time is never before the server fell silent. A server that had nothing to do stands still since then, not longer.
+func (m *memory) progress(pod *corev1.Pod, r server.Reading, copied *chunkdb.ReplicationCopy, silent, now time.Time) time.Time {
+	at := m.moved(pod, r, copied, now)
+	if silent.After(at) {
+		return silent
+	}
+	return at
+}
+
+func (m *memory) moved(pod *corev1.Pod, r server.Reading, copied *chunkdb.ReplicationCopy, now time.Time) time.Time {
 	if copied != nil {
-		if (copied.State == "preparing" || copied.State == "installing") && copied.Idle < quietCopy {
-			return now // The leader or the member works, and nobody can see how far it is.
+		at := now.Add(-copied.Idle).Truncate(time.Second)
+		if (copied.State == "preparing" || copied.State == "installing") && copied.Idle < quietCopy && r.Server != nil {
+			at = now // The leader or the member works, and nobody can see how far it is. The member itself says so.
 		}
-		return now.Add(-copied.Idle).Truncate(time.Second)
+		m.moves[pod.UID] = move{"copy", at}
+		return at
 	}
 	mark := string(pod.Status.Phase)
 	for _, status := range pod.Status.ContainerStatuses {

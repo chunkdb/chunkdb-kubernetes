@@ -142,12 +142,15 @@ func StatefulSet(group *v1beta1.ChunkdbGroup, member Member) *appsv1.StatefulSet
 	template := podTemplate(group, member)
 	template.Annotations[TemplateHashAnnotation] = Revision(group, member.Image)
 	template.Annotations[ImageAnnotation] = member.Image
-	return statefulSet(group, member, template)
+	set := statefulSet(group, member, template)
+	set.Annotations = map[string]string{TemplateAnnotation: templateOf(group, member)}
+	return set
 }
 
 // templateVersion is a part of every revision. Raise it only for a change of the template that has to reach the servers
 // that run already, because it restarts all members of all groups, one after another, when people update the operator.
-// Without it, a changed template waits for the next restart. A test names each change of the template.
+// Without it, the operator only writes a changed template to the StatefulSets, and each member gets it when its pod
+// starts the next time, for whatever reason. A test names each change of the template.
 const templateVersion = 1
 
 // Revision is what people decided about the pods of a group with this image. All members with equal settings have the
@@ -167,6 +170,32 @@ func Revision(group *v1beta1.ChunkdbGroup, image string) string {
 		Placement   v1beta1.Placement
 		PodTemplate v1beta1.PodTemplate
 	}{templateVersion, image, spec.EndpointTemplate, TLSSecret(group), spec.Monitoring.Exporter, spec.Flags, spec.Resources, spec.Placement, spec.PodTemplate})
+}
+
+// templateOf is the hash of the whole template without what counts only until the server is a member.
+func templateOf(group *v1beta1.ChunkdbGroup, member Member) string {
+	return hash(podTemplate(group, Member{Name: member.Name, Image: member.Image}))
+}
+
+// Refresh is the StatefulSet with the template as this version of the operator makes it, or nil if it has that already
+// or if its settings are not the wanted ones. The pod goes on with the old one.
+func Refresh(group *v1beta1.ChunkdbGroup, set *appsv1.StatefulSet) *appsv1.StatefulSet {
+	if set.Spec.Template.Annotations[TemplateHashAnnotation] != Revision(group, group.Spec.Image) {
+		return nil
+	}
+	member := StartOf(set.Spec.Template.Spec)
+	member.Name, member.Image = set.Name, group.Spec.Image
+	if set.Annotations[TemplateAnnotation] == templateOf(group, member) {
+		return nil
+	}
+	wanted := StatefulSet(group, member)
+	set = set.DeepCopy()
+	set.Spec.Template = wanted.Spec.Template
+	if set.Annotations == nil {
+		set.Annotations = map[string]string{}
+	}
+	set.Annotations[TemplateAnnotation] = wanted.Annotations[TemplateAnnotation]
+	return set
 }
 
 // Like is the StatefulSet of a member with the settings of another one, which can be older than the spec.
@@ -193,7 +222,11 @@ func Like(group *v1beta1.ChunkdbGroup, other *appsv1.StatefulSet, member Member)
 			setValue(c.Args, "--uri", loginURI(group, member, MonitorLogin))
 		}
 	}
-	return statefulSet(group, member, begin(template, member))
+	set := statefulSet(group, member, begin(template, member))
+	if made := other.Annotations[TemplateAnnotation]; made != "" {
+		set.Annotations = map[string]string{TemplateAnnotation: made}
+	}
+	return set
 }
 
 // Rebind is the StatefulSet with other start flags. Everything else stays, so no pod has to restart.

@@ -1,6 +1,7 @@
 package controller
 
 import (
+	"cmp"
 	"context"
 	"maps"
 	"net"
@@ -17,6 +18,8 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
+
+	"github.com/chunkdb/chunkdb-go/v2"
 
 	"github.com/chunkdb/chunkdb-kubernetes/api/v1beta1"
 	"github.com/chunkdb/chunkdb-kubernetes/internal/objects"
@@ -38,6 +41,8 @@ type look struct {
 	pods     map[string]*corev1.Pod
 	readings map[string]server.Reading
 	shared   *shared
+	// causes has the members that have to start again and whose claim does not say so yet.
+	causes map[string]string
 	// unowned is true if an object of the group has lost its owner.
 	unowned bool
 }
@@ -59,7 +64,7 @@ func (w *work) observe(ctx context.Context, direct, grave bool) (*look, error) {
 	if err != nil {
 		return nil, err
 	}
-	l := &look{readings: map[string]server.Reading{}}
+	l := &look{readings: map[string]server.Reading{}, causes: map[string]string{}}
 	l.seen.Direct = direct
 	if l.shared, err = w.checkShared(ctx, group); err != nil {
 		return nil, err
@@ -205,7 +210,11 @@ func (w *work) translate(ctx context.Context, l *look) error {
 				broken = ask(reasonAnnotation, "%s; correct or remove it", err)
 			}
 			present[claim.UID] = true
-			m.Claim.Fixed = w.memory.fixed[claim.UID] == l.want.StorageSize
+			if refused := w.memory.sizes[claim.UID]; refused.size == l.want.StorageSize {
+				if m.Claim.Fixed = refused.never; !refused.never {
+					m.Claim.Refused = refused.why
+				}
+			}
 			m.Replace = m.Replace || asksReplacement(claim)
 		}
 		if set := l.sets[name]; set != nil {
@@ -223,9 +232,14 @@ func (w *work) translate(ctx context.Context, l *look) error {
 				return err
 			}
 			m.Pod = podOf(l.group, pod, node, w.memory.watch(pod, answered && reading.Err == nil, l.seen.Now), l.seen.Now)
-			m.Pod.Evict = node.drained && !m.Pod.Ready
+			copied := l.copyOf(name)
+			m.Pod.ProgressAt = w.memory.progress(pod, reading, copied, l.seen.Now)
+			m.Pod.Copy = copyText(copied)
+			// A cordon can also mean that people only want no new pods there. The operator sees no eviction that the budget
+			// refused, so it helps only a member that does not move any more.
+			m.Pod.Evict = node.drained && !m.Pod.Ready && l.seen.Now.Sub(m.Pod.ProgressAt) >= stuckFor
+			m.Pod.NoNode = noNode(pod)
 			m.Pod.Renew = w.renews(name, pod, l.claims[name], l)
-			m.Pod.ProgressAt = w.memory.progress(pod, reading, l.seen.Now)
 			m.Replace = m.Replace || asksReplacement(pod)
 		}
 		l.seen.Members[name] = m
@@ -295,7 +309,7 @@ func claimOf(claim *corev1.PersistentVolumeClaim) (*plan.Claim, error) {
 // templateOf reads the image, the revision and the start flags of a pod or a set.
 func templateOf(group *v1beta1.ChunkdbGroup, meta metav1.ObjectMeta, spec corev1.PodSpec) plan.Template {
 	start := objects.StartOf(spec)
-	t := plan.Template{Image: start.Image, Revision: meta.Annotations[objects.TemplateHashAnnotation],
+	t := plan.Template{Image: cmp.Or(meta.Annotations[objects.ImageAnnotation], start.Image), Revision: meta.Annotations[objects.TemplateHashAnnotation],
 		Start: plan.Start{Create: start.Create, GroupID: start.GroupID, Learner: !start.Voter}}
 	for _, endpoint := range start.Peers {
 		t.Start.Peers = append(t.Start.Peers, objects.MemberOf(group, endpoint))
@@ -324,6 +338,16 @@ func podOf(group *v1beta1.ChunkdbGroup, pod *corev1.Pod, node nodeWord, seen sig
 	}
 	p.Ready = condition(pod, corev1.PodReady) == corev1.ConditionTrue
 	return p
+}
+
+// noNode is why Kubernetes finds no node for a pod.
+func noNode(pod *corev1.Pod) string {
+	for _, c := range pod.Status.Conditions {
+		if c.Type == corev1.PodScheduled && c.Status == corev1.ConditionFalse && pod.Spec.NodeName == "" {
+			return cmp.Or(c.Message, c.Reason, "it waits for one")
+		}
+	}
+	return ""
 }
 
 func condition(pod *corev1.Pod, kind corev1.PodConditionType) corev1.ConditionStatus {
@@ -436,22 +460,15 @@ const (
 	// restartLate is how long a member may show an old certificate, or wait with a volume that has grown, before the
 	// operator starts it again. Before that the operator has asked the server to read the certificate.
 	restartLate = 15 * time.Minute
+	// stuckFor is how long a member may stand still before the operator helps a drain with its pod.
+	stuckFor = 30 * time.Minute
 )
 
-// renews is true if a pod has to start again although its settings are right. Each cause restarts a member once. If that
-// does not help, another restart would not either, and the status names the cause.
-func (w *work) renews(member string, pod *corev1.Pod, claim *corev1.PersistentVolumeClaim, l *look) bool {
+// cause is why a pod has to start again although its settings are right, or empty.
+func (w *work) cause(pod *corev1.Pod, claim *corev1.PersistentVolumeClaim, l *look) string {
 	late := func(since time.Time) bool { return !since.IsZero() && l.seen.Now.Sub(since) >= restartLate }
-	once := func(why string) bool {
-		last, known := w.memory.renewed[member]
-		if known && last.why == why {
-			return last.pod == pod.UID
-		}
-		w.memory.renewed[member] = renewal{why, pod.UID}
-		return true
-	}
 	if late(w.memory.shown[pod.UID].since) && l.shared.leaf != nil {
-		return once("certificate " + l.shared.leaf.SerialNumber.String())
+		return "certificate-" + l.shared.leaf.SerialNumber.Text(16)
 	}
 	// Some storage grows a file system only when a pod mounts it.
 	waits := claim != nil && slices.ContainsFunc(claim.Status.Conditions, func(c corev1.PersistentVolumeClaimCondition) bool {
@@ -459,12 +476,42 @@ func (w *work) renews(member string, pod *corev1.Pod, claim *corev1.PersistentVo
 	})
 	if !waits {
 		delete(w.memory.waits, pod.UID)
-		return false
+		return ""
 	}
 	if w.memory.waits[pod.UID].IsZero() {
 		w.memory.waits[pod.UID] = l.seen.Now
 	}
-	return late(w.memory.waits[pod.UID]) && once("size "+claim.Spec.Resources.Requests.Storage().String())
+	if !late(w.memory.waits[pod.UID]) {
+		return ""
+	}
+	return "size-" + claim.Spec.Resources.Requests.Storage().String()
+}
+
+// renews is true if a pod has to start again for a cause that is noted on its claim together with this pod. Each cause
+// restarts a member once, also if the operator starts again meanwhile. If that does not help, another restart would not
+// either, and the status names the cause.
+func (w *work) renews(member string, pod *corev1.Pod, claim *corev1.PersistentVolumeClaim, l *look) bool {
+	cause := w.cause(pod, claim, l)
+	if cause == "" || claim == nil {
+		return false
+	}
+	noted, uid, _ := strings.Cut(claim.Annotations[objects.RenewedAnnotation], " ")
+	if noted != cause {
+		l.causes[member] = cause // The upkeep notes it first.
+		return false
+	}
+	return uid == string(pod.UID)
+}
+
+// copyOf is the copy that a member takes, in its own words or in those of the leader.
+func (l *look) copyOf(name string) *chunkdb.ReplicationCopy {
+	if r, ok := l.readings[name]; ok && r.Server != nil {
+		return r.Copy
+	}
+	if leader, ok := l.leader(); ok {
+		return leader.Copies[name]
+	}
+	return nil
 }
 
 // leader is the member that says that it leads and takes writes, with the highest term.

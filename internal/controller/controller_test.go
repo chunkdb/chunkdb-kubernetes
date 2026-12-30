@@ -11,6 +11,8 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
+	"github.com/chunkdb/chunkdb-go/v2"
+
 	"github.com/chunkdb/chunkdb-kubernetes/api/v1beta1"
 	"github.com/chunkdb/chunkdb-kubernetes/internal/objects"
 	"github.com/chunkdb/chunkdb-kubernetes/internal/plan"
@@ -230,7 +232,7 @@ func TestWordOfTheKubelet(t *testing.T) {
 func TestCorrectedClockForgets(t *testing.T) {
 	m, now, pod := newMemory("a"), time.Now(), &corev1.Pod{ObjectMeta: metav1.ObjectMeta{UID: "p"}}
 	m.watch(pod, false, now)
-	m.progress(pod, server.Reading{}, now)
+	m.progress(pod, server.Reading{}, nil, now)
 	m.sharedAt, m.users = now, true
 	if m.restart(0); len(m.signs) != 1 || len(m.moves) != 1 {
 		t.Error("nothing was corrected")
@@ -329,5 +331,32 @@ func TestRepeatedSteps(t *testing.T) {
 	}
 	if m.again("CreateUsers") || m.again("SetBudget") {
 		t.Error("another step gets the pause too")
+	}
+}
+
+func TestProgressOfACopy(t *testing.T) {
+	total := uint64(1000)
+	now, pod := time.Date(2027, 1, 1, 0, 0, 0, 0, time.UTC), &corev1.Pod{ObjectMeta: metav1.ObjectMeta{UID: "p"}}
+	for _, test := range []struct {
+		copy chunkdb.ReplicationCopy
+		ago  time.Duration
+		text string
+	}{
+		{chunkdb.ReplicationCopy{State: "copying", Bytes: 459, TotalBytes: &total, Idle: 3 * time.Second}, 3 * time.Second, "about 40% is here"},
+		{chunkdb.ReplicationCopy{State: "waiting", FailedTries: 3, Idle: time.Hour}, time.Hour, "after 3 failed tries"},
+		{chunkdb.ReplicationCopy{State: "preparing", Idle: time.Hour}, 0, "the leader prepares it"},
+		{chunkdb.ReplicationCopy{State: "preparing", Idle: 5 * time.Hour}, 5 * time.Hour, "the leader prepares it"},
+		{chunkdb.ReplicationCopy{State: "something new", Idle: time.Minute}, time.Minute, "it has begun"},
+	} {
+		// An operator that has just started knows it too.
+		if got := newMemory("a").progress(pod, server.Reading{}, &test.copy, now); !got.Equal(now.Add(-test.ago)) {
+			t.Errorf("%+v: moved at %s", test.copy, got)
+		}
+		if got := copyText(&test.copy); !strings.Contains(got, test.text) {
+			t.Errorf("%+v: %q", test.copy, got)
+		}
+	}
+	if copyText(nil) != "" {
+		t.Error("no copy has a text")
 	}
 }

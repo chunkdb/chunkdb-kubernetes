@@ -45,6 +45,9 @@ func (w *work) upkeep(ctx context.Context, l *look) error {
 	if err := w.keepBundle(ctx, l); err != nil {
 		return err
 	}
+	if err := w.keepClaims(ctx, l); err != nil {
+		return err
+	}
 	for _, service := range objects.Services(l.group) {
 		if service.Name != objects.MembersService(l.group.Name) && !l.seen.Services {
 			continue // The planner says when the group opens for clients.
@@ -65,6 +68,34 @@ func (w *work) upkeep(ctx context.Context, l *look) error {
 		return err
 	}
 	return w.memory.attempt("monitor", l.seen.Now, func() error { return w.monitor(ctx, l) })
+}
+
+// sizeAgain is the pause before the operator asks once more for a size that it did not get.
+const sizeAgain = 10 * time.Minute
+
+// keepClaims notes on a claim why its member has to start again, and asks again for a larger size after a while.
+func (w *work) keepClaims(ctx context.Context, l *look) error {
+	for _, name := range slices.Sorted(maps.Keys(l.claims)) {
+		claim, pod := l.claims[name], l.pods[name]
+		if cause := l.causes[name]; cause != "" && pod != nil {
+			claim = claim.DeepCopy()
+			if claim.Annotations == nil {
+				claim.Annotations = map[string]string{}
+			}
+			claim.Annotations[objects.RenewedAnnotation] = cause + " " + string(pod.UID)
+			if err := w.Client.Update(ctx, claim); err != nil {
+				return failure("change", claim, err)
+			}
+			continue
+		}
+		if refused, ok := w.memory.sizes[claim.UID]; ok && !refused.never && refused.size == l.want.StorageSize &&
+			claim.Spec.Resources.Requests.Storage().Value() < refused.size && l.seen.Now.Sub(refused.at) >= sizeAgain {
+			if err := w.resize(ctx, l, claim.DeepCopy()); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
 }
 
 // keepBundle keeps the ConfigMap with the CA. What the operator remembers of its content can be older than a change that

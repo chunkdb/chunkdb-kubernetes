@@ -40,6 +40,12 @@ const (
 	GroupIDAnnotation  = "chunkdb.eventvoid.dev/group-id"
 	IdentityAnnotation = "chunkdb.eventvoid.dev/identity"
 	EndpointAnnotation = "chunkdb.eventvoid.dev/endpoint"
+	// ImageAnnotation is on a pod and its template beside the hash. It has the image that the resource asked for, because
+	// something in the cluster can rewrite the one of the container, for example to a mirror.
+	ImageAnnotation = "chunkdb.eventvoid.dev/image"
+	// RenewedAnnotation is on a claim. It has the last cause that made the operator start the member again although its
+	// settings were right, and the pod that had to go. So no cause takes a member twice.
+	RenewedAnnotation = "chunkdb.eventvoid.dev/renewed"
 	// NextMemberAnnotation is the lowest number that no member had so far, so no name comes twice if the status is lost.
 	NextMemberAnnotation = "chunkdb.eventvoid.dev/next-member"
 	// RestoredFromAnnotation is the name of the backup that the group began with.

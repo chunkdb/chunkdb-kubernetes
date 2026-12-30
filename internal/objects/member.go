@@ -137,19 +137,36 @@ func Claim(group *v1beta1.ChunkdbGroup, member string, owner ClaimOwner) *corev1
 
 // StatefulSet runs the one pod of a member. A pod gets a changed template only after somebody deletes it.
 //
-// The annotation with the hash of the template tells whether a pod has to restart. The hash leaves out everything that
-// a server ignores once it is a member: the peers, the group, and whether it creates or how it joins. A change of
-// these never restarts a pod.
+// The annotation with the revision tells whether a pod has to restart. See Revision.
 func StatefulSet(group *v1beta1.ChunkdbGroup, member Member) *appsv1.StatefulSet {
 	template := podTemplate(group, member)
 	template.Annotations[TemplateHashAnnotation] = Revision(group, member.Image)
+	template.Annotations[ImageAnnotation] = member.Image
 	return statefulSet(group, member, template)
 }
 
-// Revision is the hash of the template for this image. All members with equal settings have the same one, so it is
-// taken for a member that does not exist.
+// templateVersion is a part of every revision. Raise it only for a change of the template that has to reach the servers
+// that run already, because it restarts all members of all groups, one after another, when people update the operator.
+// Without it, a changed template waits for the next restart. A test names each change of the template.
+const templateVersion = 1
+
+// Revision is what people decided about the pods of a group with this image. All members with equal settings have the
+// same one. A pod with another revision has to restart. It leaves out what a server ignores once it is a member: the
+// peers, the group, and whether it creates or how it joins. A new field of the spec stays out of the revision while it
+// has its default, or an update of the operator would restart all groups.
 func Revision(group *v1beta1.ChunkdbGroup, image string) string {
-	return hash(podTemplate(group, Member{Name: MemberName(group.Name, 0), Image: image}))
+	spec := group.Spec
+	return hash(struct {
+		Version     int
+		Image       string
+		Endpoint    string
+		TLS         string
+		Exporter    bool
+		Flags       map[string]v1beta1.FlagValue
+		Resources   corev1.ResourceRequirements
+		Placement   v1beta1.Placement
+		PodTemplate v1beta1.PodTemplate
+	}{templateVersion, image, spec.EndpointTemplate, TLSSecret(group), spec.Monitoring.Exporter, spec.Flags, spec.Resources, spec.Placement, spec.PodTemplate})
 }
 
 // Like is the StatefulSet of a member with the settings of another one, which can be older than the spec.
@@ -255,10 +272,10 @@ func statefulSet(group *v1beta1.ChunkdbGroup, member Member, template corev1.Pod
 	return object
 }
 
-func hash(template corev1.PodTemplateSpec) string {
-	data, err := json.Marshal(template)
+func hash(value any) string {
+	data, err := json.Marshal(value)
 	if err != nil {
-		panic(fmt.Sprintf("a pod template has no JSON form: %v", err))
+		panic(fmt.Sprintf("%T has no JSON form: %v", value, err))
 	}
 	sum := sha256.Sum256(data)
 	return hex.EncodeToString(sum[:8])

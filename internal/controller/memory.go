@@ -13,6 +13,8 @@ import (
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 
+	"github.com/chunkdb/chunkdb-go/v2"
+
 	"github.com/chunkdb/chunkdb-kubernetes/internal/objects"
 	"github.com/chunkdb/chunkdb-kubernetes/internal/plan"
 	"github.com/chunkdb/chunkdb-kubernetes/internal/server"
@@ -76,12 +78,10 @@ type memory struct {
 	// signs are what the operator saw of the pods over time.
 	signs map[types.UID]signs
 	shown map[types.UID]shown
-	// renewed has the last cause that started a member again although its settings were right.
-	renewed map[string]renewal
 	// waits has the pods whose volume has to be mounted anew after it has grown, and since when.
 	waits map[types.UID]time.Time
-	// fixed has the claims whose storage cannot grow, and the size that it refused.
-	fixed map[types.UID]int64
+	// sizes has the claims that did not get their new size.
+	sizes map[types.UID]refusedSize
 	// last is the step before, and repeats how often it came in a row.
 	last    string
 	repeats int
@@ -123,10 +123,12 @@ type signs struct {
 	full     time.Time // when a silent server last got the whole time for an answer
 }
 
-// renewal is why a pod had to go.
-type renewal struct {
-	why string
-	pod types.UID
+// refusedSize is the answer of the API server to a claim that should grow.
+type refusedSize struct {
+	size  int64
+	at    time.Time
+	why   string
+	never bool // the storage cannot do it
 }
 
 // shown is the certificate that a server showed last.
@@ -143,11 +145,18 @@ type writing struct {
 func newMemory(uid types.UID) *memory {
 	return &memory{uid: uid, moves: map[types.UID]move{}, failures: map[string]*failed{}, written: map[string]writing{}, told: map[string]string{},
 		none: map[schema.GroupVersionKind]bool{}, signs: map[types.UID]signs{}, shown: map[types.UID]shown{},
-		waits: map[types.UID]time.Time{}, renewed: map[string]renewal{}, fixed: map[types.UID]int64{}}
+		waits: map[types.UID]time.Time{}, sizes: map[types.UID]refusedSize{}}
 }
 
-// progress is the last time when the operator saw a pod or its server move.
-func (m *memory) progress(pod *corev1.Pod, r server.Reading, now time.Time) time.Time {
+// progress is the last time when the operator saw a pod or its server move. A server that copies the directory of the
+// leader tells by itself since when nothing came, also over failed tries and for an operator that has just started.
+func (m *memory) progress(pod *corev1.Pod, r server.Reading, copied *chunkdb.ReplicationCopy, now time.Time) time.Time {
+	if copied != nil {
+		if (copied.State == "preparing" || copied.State == "installing") && copied.Idle < quietCopy {
+			return now // The leader or the member works, and nobody can see how far it is.
+		}
+		return now.Add(-copied.Idle).Truncate(time.Second)
+	}
 	mark := string(pod.Status.Phase)
 	for _, status := range pod.Status.ContainerStatuses {
 		if status.Name == objects.ServerContainer {
@@ -165,12 +174,41 @@ func (m *memory) progress(pod *corev1.Pod, r server.Reading, now time.Time) time
 	return last.at
 }
 
+// quietCopy is how long the leader may prepare its own copy, or a member may switch to a new one, before the operator
+// calls it a standstill. Both take a time that depends on the size of the data and show no progress.
+const quietCopy = 4 * time.Hour
+
+// copyText says how far a copy is. The share has steps of ten percent, or the status would change at each look.
+func copyText(c *chunkdb.ReplicationCopy) string {
+	if c == nil {
+		return ""
+	}
+	text := ""
+	switch c.State {
+	case "preparing":
+		text = "the leader prepares it"
+	case "installing":
+		text = "all of it is here, and the server switches to it"
+	case "waiting":
+		text = "it waits for the next try"
+	default:
+		text = "it has begun"
+		if c.TotalBytes != nil && *c.TotalBytes > 0 {
+			text = fmt.Sprintf("about %d%% is here", min(c.Bytes, *c.TotalBytes)*10 / *c.TotalBytes * 10)
+		}
+	}
+	if c.FailedTries > 0 {
+		text += fmt.Sprintf(", after %d failed tries; the log of the server has the cause", c.FailedTries)
+	}
+	return text
+}
+
 func (m *memory) forget(present map[types.UID]bool) {
 	maps.DeleteFunc(m.moves, func(uid types.UID, _ move) bool { return !present[uid] })
 	maps.DeleteFunc(m.signs, func(uid types.UID, _ signs) bool { return !present[uid] })
 	maps.DeleteFunc(m.shown, func(uid types.UID, _ shown) bool { return !present[uid] })
 	maps.DeleteFunc(m.waits, func(uid types.UID, _ time.Time) bool { return !present[uid] })
-	maps.DeleteFunc(m.fixed, func(uid types.UID, _ int64) bool { return !present[uid] })
+	maps.DeleteFunc(m.sizes, func(uid types.UID, _ refusedSize) bool { return !present[uid] })
 }
 
 // watch notes whether a pod answers and whether it is being deleted.

@@ -25,6 +25,10 @@ type Reading struct {
 	Role string
 	// Applied is the last log entry in the tables of the member. It moves while the member works.
 	Applied uint64
+	// Copy is how far the member is with its copy of the leader's directory, and Copies what a leader says about the
+	// others. A member that takes no copy, and an older server, have none.
+	Copy   *chunkdb.ReplicationCopy
+	Copies map[string]*chunkdb.ReplicationCopy
 	// Secrets has a digest of each peer secret that the member accepts, first the one that it sends. It is nil if the
 	// server does not tell, and empty if it cannot read its file.
 	Secrets []string
@@ -132,7 +136,15 @@ func (r *Reading) take(g chunkdb.ReplicationGroup, version string) {
 		refuse(NotUnderstood, "the server reports the unknown role "+strconv.Quote(g.Role))
 		return
 	}
-	r.Server, r.Role, r.Applied, r.Secrets = s, g.Role, g.AppliedIndex, g.PeerSecretDigests
+	r.Server, r.Role, r.Applied, r.Secrets, r.Copy = s, g.Role, g.AppliedIndex, g.PeerSecretDigests, g.Copy
+	for _, m := range g.Progress {
+		if m.Copy != nil {
+			if r.Copies == nil {
+				r.Copies = map[string]*chunkdb.ReplicationCopy{}
+			}
+			r.Copies[m.MemberID] = m.Copy
+		}
+	}
 }
 
 func peers(voters []chunkdb.ReplicationVoter) []plan.Peer {

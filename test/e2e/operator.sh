@@ -66,9 +66,16 @@ other_leader() { [[ -n $(leader) && $(leader) != "$1" ]]; }
 behind() { kube get endpointslices -l "kubernetes.io/service-name=$1" -o json | jq -r '[.items[].endpoints[]? | select(.conditions.ready) | .targetRef.name] | sort | join(" ")'; }
 serves() { [[ $(behind "$1") == "$2" ]]; }
 leads_service() { [[ -n $(leader) && $(behind world-leader) == "$(leader)-0" ]]; }
-pods_gone() { [[ -z $(kube get pods -l chunkdb.eventvoid.dev/group=world -o name) ]]; }
+# A question that fails is no answer.
+pods_gone() {
+    local left
+    left=$(kube get pods -l chunkdb.eventvoid.dev/group=world -o name) && [[ -z $left ]]
+}
 claims() { kube get pvc -l chunkdb.eventvoid.dev/group=world -o jsonpath='{.items[*].metadata.uid}'; }
-claims_gone() { [[ -z $(claims) ]]; }
+claims_gone() {
+    local left
+    left=$(claims) && [[ -z $left ]]
+}
 holder() { kubectl -n "$operators" get lease chunkdb-operator -o jsonpath='{.spec.holderIdentity}'; }
 holder_changed() { [[ -n $(holder) && $(holder) != "$1" ]]; }
 

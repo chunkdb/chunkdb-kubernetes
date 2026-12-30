@@ -23,9 +23,12 @@ if [[ $context != kind-* ]]; then
     exit 1
 fi
 
+work=$(mktemp -d)
+watcher=
 kube() { kubectl -n "$namespace" "$@"; }
 finish() {
     local status=$?
+    stop_watch
     if [[ $status != 0 ]]; then
         echo "--- failed, the state of the cluster:" >&2
         kube get chunkdbgroups -o yaml >&2 || true
@@ -39,6 +42,7 @@ finish() {
         kube exec client -- sh -c 'tail -n 20 /tmp/errors' >&2 || true
         kubectl -n "$operators" logs -l app.kubernetes.io/instance=operator --prefix --tail=300 >&2 || true
     fi
+    rm -rf "$work"
 }
 trap finish EXIT
 
@@ -56,6 +60,27 @@ eventually() {
     done
 }
 
+# Writes every state of the group to a file from now on. Work that is over after a second is in it too.
+watch_group() {
+    stop_watch
+    : > "$work/states"
+    kube get chunkdbgroup world --watch -o json >> "$work/states" 2> /dev/null &
+    watcher=$!
+    eventually 30 "the watch" test -s "$work/states"
+}
+stop_watch() {
+    if [[ -n $watcher ]]; then
+        kill "$watcher" 2> /dev/null || true
+        wait "$watcher" 2> /dev/null || true
+        watcher=
+    fi
+}
+saw_operation() { grep -q "\"kind\": \"$1\"" "$work/states"; }
+handed_over() {
+    local count
+    count=$(kube get events -o json | jq --arg text "hand the leadership from $1 to " '[.items[] | select(.reason == "Transfer" and (.message | startswith($text)))] | length') && ((count > 0))
+}
+
 status() { kube get chunkdbgroup world -o json | jq -r ".status$1"; }
 condition() { [[ $(status "| .conditions[]? | select(.type == \"$1\") | .status" 2>/dev/null) == "$2" ]]; }
 voters() { status '.members | map(select(.voter) | .name) | join(" ")' 2>/dev/null; }
@@ -64,9 +89,17 @@ leader() { status '.leader // empty'; }
 settled() { [[ $(voters) == "$1" && $(status '.operation // empty') == "" ]] && condition Available True && condition Healthy True; }
 operation() { [[ $(status '.operation.kind // empty') == "$1" ]]; }
 exists() { kube get "$1" > /dev/null 2>&1; }
+# A question that fails is no answer.
+gone() {
+    local left
+    left=$(kube get "$1" --ignore-not-found -o name) && [[ -z $left ]]
+}
 kill_operators() { kubectl -n "$operators" delete pods --all --grace-period=0 --force; }
 min_available() { kube get poddisruptionbudget world -o jsonpath='{.spec.minAvailable}'; }
-budget_full() { [[ $(min_available) -ge $(voters | wc -w) ]]; }
+budget_full() {
+    local least voting
+    least=$(min_available) && voting=$(voters | wc -w) && [[ -n $least && $voting -gt 0 && $least -ge $voting ]]
+}
 retired() { [[ -n $(kube get pvc "$1" -o json | jq -r '.metadata.annotations["chunkdb.eventvoid.dev/retired-at"] // empty') ]]; }
 
 member_cli() {
@@ -137,13 +170,16 @@ all_have() { settled "world-0 world-1 world-2" && [[ $(with_image "$1") == "worl
 uids() { kube get pods -l chunkdb.eventvoid.dev/group=world -o jsonpath='{.items[*].metadata.uid}'; }
 one_has() { [[ $(with_image "$1" | wc -w) -eq 1 ]]; }
 progressing_because() { [[ $(status '.conditions[] | select(.type == "Progressing") | .reason') == "$1" ]]; }
-cordoned_member_gone() { ! kube get pod "$1" -o jsonpath='{.spec.nodeName}' 2>/dev/null | grep -qx "$2"; }
+cordoned_member_gone() {
+    local node
+    node=$(kube get pod "$1" --ignore-not-found -o jsonpath='{.spec.nodeName}') && [[ $node != "$2" ]]
+}
 
 step "install the operator"
 kubectl create namespace "$operators"
 kubectl create namespace "$namespace"
 helm install operator charts/chunkdb-operator --namespace "$operators" --wait --timeout 3m \
-    --set image.repository="${operator_image%:*}" --set image.tag="${operator_image##*:}" --set watchNamespaces="{$namespace}"
+    --set image.repository="${operator_image%:*}" --set image.tag="${operator_image##*:}" --set watchNamespaces="{$namespace}" --set nodes.read=true
 
 step "create a group of three"
 apply_group "$image" 4
@@ -196,8 +232,9 @@ writes_go_on "the start"
 
 step "change a flag, and kill the operator in the middle"
 before=$(uids)
+watch_group
 apply_group "$image" 6
-eventually 120 "the operation Restart" operation Restart
+eventually 120 "the operation Restart" saw_operation Restart
 eventually 60 "a budget that lets no drain stop a voter" budget_full
 kill_operators
 eventually 600 "the flag on all members" all_have "$image" 6
@@ -207,6 +244,8 @@ done
 writes_go_on "a changed flag"
 
 step "a newer image, with a pause in the middle"
+first_leader=$(leader)
+watch_group
 apply_group chunkdb-next:e2e 6
 eventually 300 "the first member with the newer image" one_has chunkdb-next:e2e
 apply_group chunkdb-next:e2e 6 true
@@ -220,6 +259,12 @@ kill_operators
 eventually 600 "the newer image on all members" all_have chunkdb-next:e2e 6
 same "members that are done" "$(status '.update.done | length')" 3
 same "the way back" "$(status .update.rollbackPossible)" true
+# The two members that had the newer image first are not the one that led at the beginning.
+early=$(jq -r '.status.update.done // [] | select(length == 2) | join(" ")' "$work/states" 2> /dev/null | head -n 1 || true)
+[[ -n $early && " $early " != *" $first_leader "* ]] || fail "the leader $first_leader did not come last: $early"
+handed_over "$first_leader" || fail "$first_leader restarted without a hand-over"
+grep -q '"reason": "Soak"' "$work/states" || fail "no pause before the last member"
+stop_watch
 writes_go_on "a newer image"
 
 step "an image that cannot start takes one member, and goes back"
@@ -246,12 +291,14 @@ kubectl drain "$node" --ignore-daemonsets --delete-emptydir-data --timeout=3m \
 eventually 60 "the pod of $old left $node" cordoned_member_gone "$old-0" "$node"
 eventually 60 "a budget that lets no drain stop a second member" budget_full
 second=$(leader)
-if kubectl drain "$(kube get pod "$second-0" -o jsonpath='{.spec.nodeName}')" --ignore-daemonsets --delete-emptydir-data --timeout=20s \
-    --pod-selector=chunkdb.eventvoid.dev/group=world; then
+second_node=$(kube get pod "$second-0" -o jsonpath='{.spec.nodeName}')
+if kubectl drain "$second_node" --ignore-daemonsets --delete-emptydir-data --timeout=20s \
+    --pod-selector=chunkdb.eventvoid.dev/group=world > "$work/drain" 2>&1; then
     fail "a second drain stopped another member"
 fi
+grep -q "violate the pod's disruption budget" "$work/drain" || fail "the second drain failed for another reason: $(cat "$work/drain")"
 kubectl uncordon "$node"
-kubectl uncordon "$(kube get pod "$second-0" -o jsonpath='{.spec.nodeName}')"
+kubectl uncordon "$second_node"
 eventually 300 "a healthy group after the drain" all_have chunkdb-next:e2e 6
 writes_go_on "a drained node"
 

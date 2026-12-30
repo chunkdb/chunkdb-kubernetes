@@ -522,3 +522,34 @@ func TestPlannerSeesTheChangesOnTheirWay(t *testing.T) {
 		t.Errorf("a replacement that still copies blocks the planner: %s", d.Message)
 	}
 }
+
+// The progress of a copy comes from the member itself, and from the leader about each other member.
+func TestReadsTheProgressOfACopy(t *testing.T) {
+	copying := fields{"state", bulk("copying"), "bytes", number(50), "total_bytes", number(200), "files", number(1), "total_files", number(4),
+		"failed_tries", number(2), "idle_ms", number(1500)}.encode()
+	member := func(n int) string {
+		return append(fields{"member_id", bulk(node(n)), "identity", bulk(identity(n)), "connected", flag(true), "matched_index", number(0),
+			"applied_index", number(0), "needs_snapshot", flag(true), "entry_version", null, "known_features", null}, "copy", copying).encode()
+	}
+	ca := newAuthority(t)
+	c := client(t, ca)
+	for name, reply := range map[string]fields{
+		"member": follower(0).with("role", bulk("joining"), "copy", copying),
+		"leader": leader().with("progress", list(progressOf(1, true, 5000, false), member(2))),
+	} {
+		r := c.Read(t.Context(), start(t, ca, reply).target(0))
+		if r.Err != nil {
+			t.Fatalf("%s: %v", name, r.Err)
+		}
+		got := r.Copy
+		if name == "leader" {
+			if got != nil || len(r.Copies) != 1 {
+				t.Errorf("the leader copies %+v and tells of %v", got, r.Copies)
+			}
+			got = r.Copies[node(2)]
+		}
+		if got == nil || got.State != "copying" || got.Bytes != 50 || *got.TotalBytes != 200 || got.FailedTries != 2 || got.Idle != 1500*time.Millisecond {
+			t.Errorf("%s: %+v", name, got)
+		}
+	}
+}

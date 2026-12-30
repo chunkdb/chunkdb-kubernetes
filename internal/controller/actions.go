@@ -6,6 +6,7 @@ import (
 
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 
@@ -71,7 +72,11 @@ func (w *work) carryOut(ctx context.Context, l *look, d plan.Decision) error {
 }
 
 func createClaim(ctx context.Context, w *work, l *look, s plan.Step) error {
-	return w.create(ctx, objects.Claim(l.group, s.Member, ownerOf(s.Claim.Labels)))
+	claim := objects.Claim(l.group, s.Member, ownerOf(s.Claim.Labels))
+	if s.Claim.Size != l.want.StorageSize {
+		claim.Spec.Resources.Requests[corev1.ResourceStorage] = *resource.NewQuantity(s.Claim.Size, resource.BinarySI)
+	}
+	return w.create(ctx, claim)
 }
 
 func ownerOf(l plan.Labels) objects.ClaimOwner {
@@ -96,19 +101,27 @@ func labelClaim(ctx context.Context, w *work, l *look, s plan.Step) error {
 	return failure("change", claim, w.Client.Update(ctx, claim))
 }
 
-// resizeClaim raises the size of a volume. Not every storage can do that, and only the API server knows. If it says so,
-// the operator remembers it for this size, and the planner names the volume in a warning.
+// resizeClaim raises the size of a volume. Some storage cannot do that, and a quota can stand against it. Then the
+// operator remembers the answer for this size and goes on with other work. The planner names the volume in a warning.
 func resizeClaim(ctx context.Context, w *work, l *look, s plan.Step) error {
 	claim, err := l.claim(s)
 	if err != nil {
 		return err
 	}
+	return w.resize(ctx, l, claim)
+}
+
+func (w *work) resize(ctx context.Context, l *look, claim *corev1.PersistentVolumeClaim) error {
 	claim.Spec.Resources.Requests[corev1.ResourceStorage] = l.group.Spec.Storage.Size
-	err = w.Client.Update(ctx, claim)
-	if apierrors.IsForbidden(err) && strings.Contains(err.Error(), "resize") {
-		w.memory.fixed[claim.UID] = s.Claim.Size
+	err := w.Client.Update(ctx, claim)
+	if apierrors.IsForbidden(err) || apierrors.IsInvalid(err) {
+		text := err.Error()
+		w.memory.sizes[claim.UID] = refusedSize{size: l.want.StorageSize, at: l.seen.Now, why: short(text),
+			// This is the answer of Kubernetes for a storage class without allowVolumeExpansion.
+			never: strings.Contains(text, "must support resize")}
 		return nil
 	}
+	delete(w.memory.sizes, claim.UID)
 	return failure("resize", claim, err)
 }
 

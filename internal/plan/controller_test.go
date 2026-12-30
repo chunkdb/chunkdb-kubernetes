@@ -128,6 +128,7 @@ type rig struct {
 	nodes       bool   // the operator may read nodes
 	cordoned    map[string]bool
 	reloads     int
+	mirror      string                      // what a webhook puts before the image of each pod
 	certificate func(address string) []byte // what the servers show in place of the Secret
 }
 
@@ -152,7 +153,12 @@ func (e *events) Eventf(_, _ runtime.Object, kind, reason, action, note string, 
 }
 
 func newRig(t testing.TB, seed uint64, spec v1beta1.ChunkdbGroupSpec) *rig {
-	r := &rig{t: t, sim: plan.NewSimulation(seed, 7), key: types.NamespacedName{Namespace: "maps", Name: "world"}, spec: spec,
+	return newRigOn(t, seed, 7, spec)
+}
+
+// newRigOn has so many nodes. No two members share one.
+func newRigOn(t testing.TB, seed uint64, nodes int, spec v1beta1.ChunkdbGroupSpec) *rig {
+	r := &rig{t: t, sim: plan.NewSimulation(seed, nodes), key: types.NamespacedName{Namespace: "maps", Name: "world"}, spec: spec,
 		used: map[string]bool{}, events: &events{}, words: map[types.UID]*word{}, conflicts: map[string]int{}}
 	r.api = interceptor.NewClient(
 		newCluster().WithStatusSubresource(&v1beta1.ChunkdbGroup{}, &corev1.Pod{}, &corev1.PersistentVolumeClaim{}).Build(),
@@ -549,6 +555,9 @@ func (r *rig) load() {
 		if op := group.Status.Operation; op != nil {
 			o.Record.Operation = &plan.Operation{Kind: plan.OperationKind(op.Kind), Target: op.Target, Successor: op.Successor}
 		}
+		if u := group.Status.Update; u != nil {
+			o.Record.Update = &plan.Update{From: u.From, To: u.To}
+		}
 		o.Record.GroupID, o.Record.NextMember = group.Status.GroupID, int(group.Status.NextMember)
 		o.Record.Members = map[string]plan.MemberRecord{}
 		for _, m := range group.Status.Members {
@@ -622,6 +631,9 @@ func (r *rig) round() {
 			continue
 		}
 		pod := &corev1.Pod{ObjectMeta: *set.Spec.Template.ObjectMeta.DeepCopy(), Spec: *set.Spec.Template.Spec.DeepCopy()}
+		for i := range pod.Spec.Containers {
+			pod.Spec.Containers[i].Image = r.mirror + pod.Spec.Containers[i].Image // as an admission webhook does
+		}
 		pod.Name, pod.Namespace, pod.UID, pod.Finalizers = objects.PodName(member), r.key.Namespace, types.UID(p.UID), []string{"test/kubelet"}
 		r.must(r.api.Create(ctx, pod))
 		r.show(pod, p)
@@ -671,6 +683,12 @@ func (r *rig) show(pod *corev1.Pod, p plan.SimulatedPod) {
 		pod.Spec.Tolerations = []corev1.Toleration{{Key: corev1.TaintNodeUnreachable, Operator: corev1.TolerationOpExists,
 			Effect: corev1.TaintEffectNoExecute, TolerationSeconds: &stays}}
 		r.must(r.api.Update(ctx, pod))
+	}
+	if p.Node < 0 {
+		pod.Status = corev1.PodStatus{Phase: corev1.PodPending, Conditions: []corev1.PodCondition{{Type: corev1.PodScheduled,
+			Status: corev1.ConditionFalse, Reason: corev1.PodReasonUnschedulable, Message: "0/3 nodes are available: 3 node(s) didn't match pod anti-affinity rules."}}}
+		r.must(r.api.Status().Update(ctx, pod))
+		return
 	}
 	ready := said.ready && said.lost.IsZero()
 	pod.Status.PodIP = ""
@@ -1125,6 +1143,9 @@ func TestControllerChangesMembers(t *testing.T) {
 				})
 				if r.claim(change.left) == nil {
 					t.Error("the volume is gone")
+				}
+				if texts := strings.Join(r.events.texts, "\n"); !strings.Contains(texts, "Normal Leftover Look "+change.left) || strings.Contains(texts, "Unhealthy Look "+change.left+": the volume") {
+					t.Errorf("a volume that stays is no sickness: %s", texts)
 				}
 				return
 			}
@@ -2163,7 +2184,7 @@ func (r *rig) images() (images, uids map[string]string) {
 	r.must(r.api.List(context.Background(), pods))
 	for _, pod := range pods.Items {
 		member := pod.Labels[objects.MemberLabel]
-		images[member], uids[member] = objects.StartOf(pod.Spec).Image, string(pod.UID)
+		images[member], uids[member] = pod.Annotations[objects.ImageAnnotation], string(pod.UID)
 	}
 	return images, uids
 }
@@ -2219,21 +2240,24 @@ func TestControllerStopsAtABadImage(t *testing.T) {
 // An upgrade can go back until the log uses something that the old image does not know. Then a person decides.
 func TestControllerGoesBackWhileTheLogAllowsIt(t *testing.T) {
 	t.Parallel()
-	for _, use := range []string{"nothing", "entry", "feature"} {
+	for _, use := range []string{"nothing", "a mirror", "entry", "feature"} {
 		r := newRig(t, 1, minimal(3))
+		if use == "a mirror" {
+			r.mirror = "mirror.example.com/"
+		}
 		r.until("a healthy group", 60, r.healthy)
 		r.change(func(g *v1beta1.ChunkdbGroup) { g.Spec.Image = "v2" })
 		r.until("the new image", 80, r.healthy)
-		if u := r.group().Status.Update; u == nil || len(u.Done) != 3 || !u.RollbackPossible {
+		if u := r.group().Status.Update; u == nil || u.From != "v1" || len(u.Done) != 3 || !u.RollbackPossible {
 			t.Errorf("update %+v", u)
 		}
-		if use != "nothing" {
+		if use == "entry" || use == "feature" {
 			r.sim.UseNewLog(use == "feature")
 			r.until("no way back", 10, func() bool { u := r.group().Status.Update; return u != nil && !u.RollbackPossible })
 		}
 		_, before := r.images()
 		r.change(func(g *v1beta1.ChunkdbGroup) { g.Spec.Image = "v1" })
-		if use == "nothing" {
+		if use == "nothing" || use == "a mirror" {
 			r.until("the old image", 80, r.healthy)
 			continue
 		}
@@ -2331,7 +2355,10 @@ func TestControllerRestartsForACertificate(t *testing.T) {
 	r.certificate = func(string) []byte { return old }
 	r.renew()
 	seen := map[string]bool{}
-	for range 60 {
+	for n := range 90 {
+		if n == 50 || n == 70 {
+			r.restart() // A new operator does not begin again.
+		}
 		r.turns()
 		r.round()
 		_, now := r.images()
@@ -2352,15 +2379,31 @@ func TestControllerResizesVolumes(t *testing.T) {
 		q := r.claim(member).Spec.Resources.Requests[corev1.ResourceStorage]
 		return q.String()
 	}
-	for _, storage := range []string{"grows", "fixed", "remount"} {
+	for _, storage := range []string{"grows", "fixed", "quota", "remount"} {
 		r := newRig(t, 1, minimal(3))
 		r.until("a healthy group", 60, r.healthy)
 		_, before := r.images()
 		if storage == "fixed" {
 			r.refused, r.refusal = "update persistentvolumeclaims", "only dynamically provisioned pvc can be resized and the storageclass that provisions the pvc must support resize"
 		}
+		if storage == "quota" {
+			r.refused = "update persistentvolumeclaims"
+		}
 		r.refusals = 0
 		r.change(func(g *v1beta1.ChunkdbGroup) { g.Spec.Storage.Size = resource.MustParse("2Gi") })
+		if storage == "quota" {
+			// Other work goes on, a successor gets the old size, and all of them grow when the quota allows it.
+			r.until("a word about the quota", 20, func() bool {
+				return strings.Contains(r.condition(v1beta1.ConditionHealthy).Message, "exceeded quota") && r.healthy()
+			})
+			r.change(func(g *v1beta1.ChunkdbGroup) { g.Spec.Image = "v2" })
+			r.until("other work", 120, r.healthy)
+			r.refused = ""
+			r.until("larger volumes", 40, func() bool {
+				return size(r, "world-0") == "2Gi" && size(r, "world-1") == "2Gi" && size(r, "world-2") == "2Gi"
+			})
+			continue
+		}
 		if storage == "fixed" {
 			r.until("a word about the storage", 20, func() bool {
 				return strings.Contains(r.condition(v1beta1.ConditionHealthy).Message, "cannot grow") && r.healthy()
@@ -2445,4 +2488,73 @@ func TestControllerHelpsADrain(t *testing.T) {
 			t.Error("the drain took another member")
 		}
 	}
+}
+
+// The only member of a group worked before. Silence for a moment is no reason to give it a new image, and its restart is
+// always an operation that names the old one.
+func TestControllerUpgradesTheOnlyMember(t *testing.T) {
+	t.Parallel()
+	r := newRig(t, 1, minimal(1))
+	r.until("a healthy group", 60, r.healthy)
+	r.turns()
+	r.sim.Hang("world-0")
+	r.round()
+	r.writes = nil
+	r.change(func(g *v1beta1.ChunkdbGroup) { g.Spec.Image = "v2" })
+	for range 5 {
+		r.sim.Pass(2 * time.Second)
+		r.turns()
+	}
+	for _, write := range r.writes {
+		if write == "update statefulsets world-0" || write == "delete pods world-0-0" {
+			t.Errorf("%s while the member is silent for a moment", write)
+		}
+	}
+	r.until("the new image", 80, r.healthy)
+	if u := r.group().Status.Update; u == nil || u.From != "v1" || u.To != "v2" {
+		t.Errorf("update %+v", u)
+	}
+	if !slices.ContainsFunc(r.events.texts, func(e string) bool { return strings.Contains(e, "it is the only member, so nobody can read or write") }) {
+		t.Errorf("nobody says that the group stops: %v", r.events.texts)
+	}
+}
+
+// A successor needs a node of its own. The status names the reason of Kubernetes, and the group goes on.
+func TestControllerNeedsAFreeNode(t *testing.T) {
+	t.Parallel()
+	r := newRigOn(t, 1, 3, minimal(3))
+	r.until("a healthy group", 60, r.healthy)
+	r.annotate("world-1", objects.ReplaceAnnotation, "true")
+	r.until("a word about the node", 20, func() bool {
+		c := r.condition(v1beta1.ConditionProgressing)
+		return c.Reason == string(plan.ReasonNoNode) && strings.Contains(c.Message, "world-3") && strings.Contains(c.Message, "anti-affinity")
+	})
+	r.until("a warning", 40, func() bool {
+		return slices.ContainsFunc(r.events.texts, func(e string) bool {
+			return strings.HasPrefix(e, "Warning Stands") && strings.Contains(e, "anti-affinity")
+		})
+	})
+	if !r.is(v1beta1.ConditionAvailable, metav1.ConditionTrue) || len(r.sim.Voters()) != 3 {
+		t.Errorf("the voters are %v", r.sim.Voters())
+	}
+	r.annotate("world-1", objects.ReplaceAnnotation, "")
+	r.until("the group without a successor", 40, r.healthy)
+}
+
+// People raise the size while a restart waits for a member whose disk is full. The volumes grow at once.
+func TestControllerResizesDuringARestart(t *testing.T) {
+	t.Parallel()
+	r := newRig(t, 1, minimal(3))
+	r.until("a healthy group", 60, r.healthy)
+	r.change(func(g *v1beta1.ChunkdbGroup) { g.Spec.Image = "crash" })
+	r.until("the first member", 20, func() bool { images, _ := r.images(); return count(images, "crash") == 1 })
+	r.change(func(g *v1beta1.ChunkdbGroup) { g.Spec.Storage.Size = resource.MustParse("2Gi") })
+	r.until("larger volumes", 5, func() bool {
+		for n := range 3 {
+			if q := r.claim(fmt.Sprintf("world-%d", n)).Spec.Resources.Requests[corev1.ResourceStorage]; q.String() != "2Gi" {
+				return false
+			}
+		}
+		return r.group().Status.Operation != nil
+	})
 }

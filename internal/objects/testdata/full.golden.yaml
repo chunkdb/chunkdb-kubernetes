@@ -390,7 +390,8 @@ spec:
   template:
     metadata:
       annotations:
-        chunkdb.eventvoid.dev/template-hash: a082b563b7d7daf8
+        chunkdb.eventvoid.dev/image: ghcr.io/chunkdb/chunkdb:2.0.0
+        chunkdb.eventvoid.dev/template-hash: 408523ef667888bb
         example.com/note: hello
       labels:
         app.kubernetes.io/instance: world
@@ -667,7 +668,8 @@ spec:
   template:
     metadata:
       annotations:
-        chunkdb.eventvoid.dev/template-hash: 31b97bfd666f737b
+        chunkdb.eventvoid.dev/image: example/older
+        chunkdb.eventvoid.dev/template-hash: a7741c0f0285767f
         example.com/note: hello
       labels:
         app.kubernetes.io/instance: world

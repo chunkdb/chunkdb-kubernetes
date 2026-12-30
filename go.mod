@@ -5,7 +5,7 @@ go 1.26.0
 toolchain go1.26.12
 
 require (
-	github.com/chunkdb/chunkdb-go/v2 v2.0.0-20261230151434-4964a2769d6e
+	github.com/chunkdb/chunkdb-go/v2 v2.0.0-20261230182957-e060c4e0baa1
 	github.com/minio/minio-go/v7 v7.4.1
 	k8s.io/api v0.37.0
 	k8s.io/apiextensions-apiserver v0.37.0

@@ -90,7 +90,7 @@ The operator writes the conditions. While it does not run, they keep their last 
 
 ## Change the number of members
 
-Set `spec.members` to 1, 3, 5 or 7. The operator changes one member at a time, and the group takes writes meanwhile. A new member copies the data first and gets its vote after that. A leader that has to leave hands over before it goes. `status.operation` shows the work, and an event tells its beginning and its end.
+Set `spec.members` to 1, 3, 5 or 7. The operator changes one member at a time, and the group takes writes meanwhile. A new member copies the data first and gets its vote after that. A new member needs a node of its own, so have one node more than members, also for a replacement. Without it the condition `Progressing` names the reason of Kubernetes, and no drain can stop a member until the work ends. A leader that has to leave hands over before it goes. `status.operation` shows the work, and an event tells its beginning and its end.
 
 A member that has left keeps its volume for seven days, or longer while the group tolerates no failure. After that the operator deletes the claim. The names of members are never used again, so a group can have the members 0, 1 and 3.
 
@@ -103,18 +103,19 @@ kubectl -n maps patch chunkdbgroup world --type merge --patch '{"spec":{"image":
 kubectl -n maps get chunkdbgroup world -o jsonpath='{.status.update}'
 ```
 
+- **One member:** a group of one stops while its member restarts, usually for some seconds. The restart begins as soon as you change the resource. An event says so, and `status.operation` shows it.
 - **Pause:** before the last member gets a new image, the operator waits for `update.soak`, 10 minutes by default. The old version can still return in that time.
 - **A bad image** stops at the first member. The others keep the old one and go on. Set the old image again, and only this member restarts.
-- **Go back** by setting the old image. That works while `status.update.rollbackPossible` is true. Later the log can have entries that the old version cannot read. Then the operator changes nothing and asks.
+- **Go back** by setting the old image. That works while `status.update.rollbackPossible` is true. The log can get entries or features that the old version cannot read, for example after `ENABLE FEATURE`. Then the operator changes nothing and asks. So enable no feature before every member runs the new version and you do not want to go back.
 - **Stop:** `spec.paused: true` holds all work at once. The Services still follow the leader. Set it to `false` to go on.
 
 ## Enlarge the volumes
 
-Raise `storage.size`. No pod restarts, unless the storage grows a file system only at the next mount. Then the operator restarts these members one after another. If the storage class does not allow a larger volume, the condition `Healthy` names the volumes, and everything else goes on. To move to other storage, change `storage.className`: the operator replaces the members one after another.
+Raise `storage.size`. No pod restarts, unless the storage grows a file system only at the next mount. Then the operator restarts these members one after another. If the storage class or a quota does not allow a larger volume, the condition `Healthy` names the volumes and the reason, and everything else goes on. The operator asks again every ten minutes, but not for a storage class that cannot grow volumes. To move to other storage, change `storage.className`: the operator replaces the members one after another.
 
 ## Drain a node
 
-`kubectl drain` works as usual. The disruption budget lets one member go at a time, and none while the operator changes the group. If a member on the node does not become ready, the budget holds the drain up. Delete the pod of this member by hand then, or install the operator with `nodes.read=true`, and it does that after it has checked the majority.
+`kubectl drain` works as usual. The disruption budget lets one member go at a time, and none while the operator changes the group. If a member on the node does not become ready, the budget holds the drain up. Delete the pod of this member by hand then, or install the operator with `nodes.read=true`. It then deletes the pod of a member that has not moved for 30 minutes on a node without scheduling, after it has checked the majority. It cannot see the drain itself, so it waits this long.
 
 ## Replace a member
 
@@ -124,10 +125,14 @@ The operator replaces a member by itself if its claim is deleted or its volume i
 kubectl -n maps annotate statefulset world-1 chunkdb.eventvoid.dev/replace=true
 ```
 
-The others must still be a majority. The new member gets the vote of the old one after it has copied the data. A pod on a dead node stays until you delete the node, and does not disturb the group.
+The others must still be a majority, and there must be a free node. The new member gets the vote of the old one after it has copied the data. A pod on a dead node stays until you delete the node, and does not disturb the group.
 
 ## Delete a group
 
 `kubectl delete chunkdbgroup world` stops the members and keeps the volumes. A new resource with the same name continues with the same group and data. To delete the volumes too, set `volumes.onDelete: Delete` first.
 
 The deletion waits for the operator. If it does not run, the resource stays with a time in `metadata.deletionTimestamp` until it runs again. Uninstall the operator only after the groups are deleted. `kubectl delete --cascade=orphan` leaves the servers running and keeps the volumes, also with `volumes.onDelete: Delete`, and a new resource with the same name adopts them.
+
+## Update the operator
+
+`helm upgrade` replaces the operator, and the groups go on meanwhile. An update restarts the members of all groups, one after another, only if its release notes say so. Other changes of the pods wait for the next restart of a member.

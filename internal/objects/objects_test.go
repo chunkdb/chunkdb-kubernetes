@@ -124,6 +124,61 @@ func templateHash(set *appsv1.StatefulSet) string {
 	return set.Spec.Template.Annotations[TemplateHashAnnotation]
 }
 
+// The template can change without a new version, and then running pods keep the old one until they restart for another
+// reason. This test fails so that somebody decides: put the new hash here, and raise templateVersion too if the change
+// has to reach the servers that run already.
+func TestTemplateVersion(t *testing.T) {
+	known := map[int]string{1: "3352ce72b39a9748"}
+	var all []corev1.PodTemplateSpec
+	for _, name := range []string{"minimal", "full"} {
+		group := load(t, name)
+		all = append(all, podTemplate(group, members(group)[0]))
+	}
+	if got := hash(all); got != known[templateVersion] {
+		t.Errorf("the template of version %d has the hash %s, not %s", templateVersion, got, known[templateVersion])
+	}
+}
+
+// Every setting that changes the pods changes the revision, and no other one does.
+func TestRevisionHasEverySetting(t *testing.T) {
+	yes := true
+	for name, change := range map[string]func(*v1beta1.ChunkdbGroupSpec){
+		"members":     func(s *v1beta1.ChunkdbGroupSpec) { s.Members = 7 },
+		"image":       func(s *v1beta1.ChunkdbGroupSpec) { s.Image = "other" },
+		"storage":     func(s *v1beta1.ChunkdbGroupSpec) { s.Storage = v1beta1.Storage{} },
+		"volumes":     func(s *v1beta1.ChunkdbGroupSpec) { s.Volumes = v1beta1.Volumes{} },
+		"tls":         func(s *v1beta1.ChunkdbGroupSpec) { s.TLS = &v1beta1.TLS{SecretName: "own"} },
+		"endpoint":    func(s *v1beta1.ChunkdbGroupSpec) { s.EndpointTemplate = "{member}.other.example.com" },
+		"flags":       func(s *v1beta1.ChunkdbGroupSpec) { s.Flags = map[string]v1beta1.FlagValue{"workers": "3"} },
+		"resources":   func(s *v1beta1.ChunkdbGroupSpec) { s.Resources = corev1.ResourceRequirements{} },
+		"nodes":       func(s *v1beta1.ChunkdbGroupSpec) { s.Placement.NodeSelector = nil },
+		"tolerations": func(s *v1beta1.ChunkdbGroupSpec) { s.Placement.Tolerations = nil },
+		"hosts":       func(s *v1beta1.ChunkdbGroupSpec) { s.Placement.Hosts = v1beta1.Require },
+		"zones":       func(s *v1beta1.ChunkdbGroupSpec) { s.Placement.Zones = v1beta1.Prefer },
+		"labels":      func(s *v1beta1.ChunkdbGroupSpec) { s.PodTemplate.Labels = nil },
+		"notes":       func(s *v1beta1.ChunkdbGroupSpec) { s.PodTemplate.Annotations = nil },
+		"priority":    func(s *v1beta1.ChunkdbGroupSpec) { s.PodTemplate.PriorityClassName = "" },
+		"pullers":     func(s *v1beta1.ChunkdbGroupSpec) { s.PodTemplate.ImagePullSecrets = nil },
+		"mounts":      func(s *v1beta1.ChunkdbGroupSpec) { s.PodTemplate.Volumes, s.PodTemplate.VolumeMounts = nil, nil },
+		"admin":       func(s *v1beta1.ChunkdbGroupSpec) { s.AdminSecretName = "" },
+		"network":     func(s *v1beta1.ChunkdbGroupSpec) { s.NetworkPolicy = v1beta1.NetworkPolicy{} },
+		"exporter":    func(s *v1beta1.ChunkdbGroupSpec) { s.Monitoring.Exporter = false },
+		"monitor":     func(s *v1beta1.ChunkdbGroupSpec) { s.Monitoring.PodMonitor, s.Monitoring.PodMonitorLabels = false, nil },
+		"backup":      func(s *v1beta1.ChunkdbGroupSpec) { s.Backup = nil },
+		"restore":     func(s *v1beta1.ChunkdbGroupSpec) { s.RestoreFrom = &v1beta1.RestoreFrom{} },
+		"update":      func(s *v1beta1.ChunkdbGroupSpec) { s.Update = v1beta1.Update{} },
+		"pause":       func(s *v1beta1.ChunkdbGroupSpec) { s.Paused = yes },
+	} {
+		group := load(t, "full")
+		member := Member{Name: MemberName(group.Name, 0), Image: "same"}
+		before, revision := hash(podTemplate(group, member)), Revision(group, "same")
+		change(&group.Spec)
+		if pods, known := hash(podTemplate(group, member)) != before, Revision(group, "same") != revision; pods != known {
+			t.Errorf("%s: the pods change: %v, the revision changes: %v", name, pods, known)
+		}
+	}
+}
+
 func TestTemplateHash(t *testing.T) {
 	group := load(t, "full")
 	member := members(group)[0]

@@ -670,6 +670,21 @@ func TestRows(t *testing.T) {
 			s.seen.Record.Update = &Update{From: "v1", To: "v2", Reads: 1, Knows: 127}
 			s.seen.Record.LogFeatures = 255
 		}, expect{kind: StepWait, reason: ReasonRollbackRefused, decide: true}},
+		{"Rollback", "refused although a voter runs the old image", whole(3), func(s *scene) {
+			// The log got a feature while that voter was stopped, so it cannot start again.
+			s.image("v2", "r2", Release{2, 1, 0})
+			s.updated("world-0", "world-1")
+			s.image("v1", "r1", Release{2, 0, 0})
+			s.seen.Record.Update = &Update{From: "v1", To: "v2", Reads: 1, Knows: 1}
+			s.seen.Record.LogFeatures = 3
+			s.seen.Members["world-2"].Server.KnownFeatures = 1
+		}, expect{kind: StepWait, reason: ReasonRollbackRefused, decide: true}},
+		{"Rollback", "no pause before the last member", whole(3), func(s *scene) {
+			s.image("v2", "r2", Release{2, 1, 0})
+			s.updated("world-0")
+			s.image("v1", "r1", Release{2, 0, 0})
+			s.seen.Record.Update = &Update{From: "v1", To: "v2", Reads: 1}
+		}, expect{kind: StepWriteRecord, also: operation(OperationRestart, "world-0", "")}},
 		{"Rollback", "an older version that nobody ran", whole(3), func(s *scene) { s.image("v0", "r0", Release{1, 9, 0}) },
 			expect{kind: StepWait, reason: ReasonDowngradeRefused, decide: true}},
 
@@ -728,9 +743,19 @@ func TestRows(t *testing.T) {
 			}
 			s.work(Operation{Kind: OperationRestart, Target: "world-1"})
 		}, expect{kind: StepApplySet, member: "world-1"}},
-		{"Failed upgrade", "and the only voter", whole(1), func(s *scene) {
+		{"Failed upgrade", "not the only voter that is silent for a moment", whole(1), func(s *scene) {
+			upgrade(s)
+			s.away("world-0")
+		}, expect{kind: StepWait, reason: ReasonNoLeader}},
+		{"Failed upgrade", "the only voter that is down for good, as an operation", whole(1), func(s *scene) {
 			upgrade(s)
 			s.stopped("world-0")
+			s.seen.Members["world-0"].Pod.ProgressAt = noon.Add(-time.Hour)
+		}, expect{kind: StepWriteRecord, also: operation(OperationRestart, "world-0", "")}},
+		{"Failed upgrade", "and then its settings", whole(1), func(s *scene) {
+			upgrade(s)
+			s.stopped("world-0")
+			s.work(Operation{Kind: OperationRestart, Target: "world-0"})
 		}, expect{kind: StepApplySet, member: "world-0"}},
 		{"Failed upgrade", "and a member that never worked", whole(3), func(s *scene) {
 			upgrade(s)
@@ -851,6 +876,40 @@ func TestRows(t *testing.T) {
 		{"Volumes", "a pod that has to start again", whole(3), func(s *scene) {
 			s.seen.Members["world-1"].Pod.Renew = true
 		}, expect{kind: StepWriteRecord, also: record(func(r Record) bool { return r.Operation.PodUID == "pod-world-1" })}},
+		{"Volumes", "a member that is down for the cause of its restart", whole(3), func(s *scene) {
+			s.stopped("world-1")
+			s.seen.Members["world-1"].Pod.Renew = true
+			s.seen.Budget = 3
+		}, expect{kind: StepWriteRecord, also: record(func(r Record) bool { return r.Operation != nil && r.Operation.PodUID == "pod-world-1" })}},
+		{"Volumes", "a larger size while a restart waits", whole(3), func(s *scene) {
+			upgrade(s)
+			s.updated("world-2")
+			s.stopped("world-2")
+			s.work(Operation{Kind: OperationRestart, Target: "world-2"})
+			s.want.StorageSize = 20
+		}, expect{kind: StepResizeClaim, member: "world-0"}},
+		{"Volumes", "a quota stands against the size", whole(3), func(s *scene) {
+			upgrade(s)
+			s.want.StorageSize = 20
+			for i := range 3 {
+				s.seen.Members[node(i)].Claim.Refused = "exceeded quota"
+			}
+		}, expect{kind: StepWriteRecord, also: operation(OperationRestart, "world-2", "")}},
+		{"Volumes", "a successor gets the size that the quota allows", whole(3), func(s *scene) {
+			s.want.StorageSize = 20
+			for i := range 3 {
+				s.seen.Members[node(i)].Claim.Refused = "exceeded quota"
+			}
+			s.member("world-1", func(m *Member) { m.Replace = true })
+			s.seen.Record.NextMember = 4
+			s.seen.Record.Members["world-3"] = MemberRecord{}
+			s.work(Operation{Kind: OperationReplace, Target: "world-1", Successor: "world-3"})
+			s.seen.Budget = 3
+		}, expect{kind: StepCreateClaim, member: "world-3", also: func(t *testing.T, d Decision) {
+			if d.Step.Claim.Size != 10 {
+				t.Errorf("size %d", d.Step.Claim.Size)
+			}
+		}}},
 		{"Volumes", "raise the size", whole(3), func(s *scene) { s.want.StorageSize = 20 },
 			expect{kind: StepResizeClaim, member: "world-0"}},
 		{"Volumes", "the storage cannot grow", whole(1), func(s *scene) {
@@ -1162,6 +1221,7 @@ func TestRows(t *testing.T) {
 		{"Rollback", "an older version does not pass in an outage", whole(1), func(s *scene) {
 			s.image("v0", "r0", Release{1, 9, 0})
 			s.stopped("world-0")
+			s.seen.Members["world-0"].Pod.ProgressAt = noon.Add(-time.Hour)
 			s.seen.Record.Release = Release{2, 0, 0}
 		}, expect{kind: StepWait, reason: ReasonDowngradeRefused, decide: true}},
 		{"Rollback", "the newest version is noted", whole(3), func(s *scene) {
@@ -1448,5 +1508,66 @@ func TestRows(t *testing.T) {
 				t.Errorf("the same observation gives another step: %+v", again.Step)
 			}
 		})
+	}
+}
+
+// A vote for the successor of the only voter takes nothing away, also if that voter stops at this moment. History 9093
+// had this case.
+func TestAddedVote(t *testing.T) {
+	yes := func(names ...string) map[string]bool {
+		m := map[string]bool{}
+		for _, name := range names {
+			m[name] = true
+		}
+		return m
+	}
+	for name, test := range map[string]struct {
+		voters []string
+		works  map[string]bool
+		wrong  bool
+	}{
+		"the only voter stops":              {[]string{"world-0"}, yes("world-3"), false},
+		"the only voter works":              {[]string{"world-0"}, yes("world-0", "world-3"), false},
+		"one of three works":                {[]string{"world-0", "world-1", "world-2"}, yes("world-0", "world-3"), true},
+		"two of three work":                 {[]string{"world-0", "world-1", "world-2"}, yes("world-0", "world-1"), true},
+		"two of three and the new one work": {[]string{"world-0", "world-1", "world-2"}, yes("world-0", "world-1", "world-3"), false},
+	} {
+		f := facts{voters: test.voters, works: test.works, identity: map[string]string{"world-3": "m3"}}
+		if _, wrong := f.check(Step{Kind: StepAddMember, Member: "world-3"})["quorum"]; wrong != test.wrong {
+			t.Errorf("%s: wrong is %v", name, wrong)
+		}
+	}
+}
+
+// A successor that never came up gets the wanted settings, although another voter runs with its present ones. History
+// 8422 stood still here.
+func TestStuckSuccessor(t *testing.T) {
+	s := whole(3)
+	s.image("v2", "r2", Release{2, 1, 0})
+	s.updated("world-0")
+	s.add("world-3")
+	s.seen.Record.Members["world-3"] = MemberRecord{ClaimUID: "claim-world-3"}
+	s.seen.Record.NextMember = 4
+	s.member("world-1", func(m *Member) { m.Replace = true })
+	s.member("world-3", func(m *Member) {
+		m.Server, m.Set.Template.Revision, m.Set.Template.Image = nil, "r1", "v1"
+		m.Pod.Template, m.Pod.Ready, m.Pod.Started, m.Pod.Process = m.Set.Template, false, false, ProcessStopped
+		m.Pod.ReadySince = time.Time{}
+	})
+	s.work(Operation{Kind: OperationReplace, Target: "world-1", Successor: "world-3"})
+	s.count()
+	for _, test := range []struct {
+		since time.Duration
+		want  StepKind
+	}{{time.Minute, StepWait}, {time.Hour, StepApplySet}} {
+		s.member("world-3", func(m *Member) { m.Pod.ProgressAt = noon.Add(-test.since) })
+		d := Next(s.want, s.seen)
+		for d.Step.Kind == StepSetBudget {
+			s.seen.Budget = d.Step.MinAvailable
+			d = Next(s.want, s.seen)
+		}
+		if d.Step.Kind != test.want || test.want == StepApplySet && d.Step.Template.Revision != "r2" {
+			t.Errorf("after %s: %s %s (%s)", test.since, d.Step.Kind, d.Step.Member, d.Message)
+		}
 	}
 }

@@ -23,9 +23,12 @@ if [[ $context != kind-* ]]; then
     exit 1
 fi
 
+work=$(mktemp -d)
+watcher=
 kube() { kubectl -n "$namespace" "$@"; }
 finish() {
     local status=$?
+    stop_watch
     if [[ $status != 0 ]]; then
         echo "--- failed, the state of the cluster:" >&2
         kube get chunkdbgroups -o yaml >&2 || true
@@ -39,6 +42,7 @@ finish() {
         kube exec client -- sh -c 'tail -n 20 /tmp/errors' >&2 || true
         kubectl -n "$operators" logs -l app.kubernetes.io/instance=operator --prefix --tail=300 >&2 || true
     fi
+    rm -rf "$work"
 }
 trap finish EXIT
 
@@ -56,6 +60,27 @@ eventually() {
     done
 }
 
+# Writes every state of the group to a file from now on. Work that is over after a second is in it too.
+watch_group() {
+    stop_watch
+    : > "$work/states"
+    kube get chunkdbgroup world --watch -o json >> "$work/states" 2> /dev/null &
+    watcher=$!
+    eventually 30 "the watch" test -s "$work/states"
+}
+stop_watch() {
+    if [[ -n $watcher ]]; then
+        kill "$watcher" 2> /dev/null || true
+        wait "$watcher" 2> /dev/null || true
+        watcher=
+    fi
+}
+saw_operation() { grep -q "\"kind\": \"$1\"" "$work/states"; }
+handed_over() {
+    local count
+    count=$(kube get events -o json | jq --arg text "hand the leadership from $1 to " '[.items[] | select(.reason == "Transfer" and (.message | startswith($text)))] | length') && ((count > 0))
+}
+
 status() { kube get chunkdbgroup world -o json | jq -r ".status$1"; }
 condition() { [[ $(status "| .conditions[]? | select(.type == \"$1\") | .status" 2>/dev/null) == "$2" ]]; }
 voters() { status '.members | map(select(.voter) | .name) | join(" ")' 2>/dev/null; }
@@ -64,9 +89,17 @@ leader() { status '.leader // empty'; }
 settled() { [[ $(voters) == "$1" && $(status '.operation // empty') == "" ]] && condition Available True && condition Healthy True; }
 operation() { [[ $(status '.operation.kind // empty') == "$1" ]]; }
 exists() { kube get "$1" > /dev/null 2>&1; }
+# A question that fails is no answer.
+gone() {
+    local left
+    left=$(kube get "$1" --ignore-not-found -o name) && [[ -z $left ]]
+}
 kill_operators() { kubectl -n "$operators" delete pods --all --grace-period=0 --force; }
 min_available() { kube get poddisruptionbudget world -o jsonpath='{.spec.minAvailable}'; }
-budget_full() { [[ $(min_available) -ge $(voters | wc -w) ]]; }
+budget_full() {
+    local least voting
+    least=$(min_available) && voting=$(voters | wc -w) && [[ -n $least && $voting -gt 0 && $least -ge $voting ]]
+}
 retired() { [[ -n $(kube get pvc "$1" -o json | jq -r '.metadata.annotations["chunkdb.eventvoid.dev/retired-at"] // empty') ]]; }
 
 member_cli() {
@@ -129,15 +162,24 @@ spec:
 EOF
 }
 
-# Kills the operator as soon as an operation has begun, and once more after this check: interrupt KIND COMMAND...
+# Keeps an operation open until release: with this quota no pod of a new member can start.
+hold() {
+    kube create quota hold --hard="pods=$(kube get pods -o name | wc -l | tr -d ' ')"
+    eventually 30 "the quota counts" quota_counts
+}
+quota_counts() { [[ -n $(kube get quota hold -o jsonpath='{.status.used.pods}') ]]; }
+release() { kube delete quota hold; }
+
+# Kills the operator in the middle of an operation that is held open: interrupt KIND OBJECT
 interrupt() {
-    local kind=$1
-    shift
+    local kind=$1 object=$2
     eventually 120 "the operation $kind" operation "$kind"
     eventually 60 "a budget that lets no drain stop a voter" budget_full
     kill_operators
-    eventually 300 "the middle of the operation $kind" "$@"
+    eventually 300 "the middle of the operation $kind" exists "$object"
+    operation "$kind" || fail "the operation $kind is over although nothing can start"
     kill_operators
+    release
 }
 
 step "install the operator"
@@ -196,22 +238,25 @@ kube exec client -- sh -c 'nohup sh /tmp/write.sh > /dev/null 2>&1 &'
 writes_go_on "the start"
 
 step "grow to five"
+hold
 apply_group 5
-interrupt Grow exists statefulset/world-3
+interrupt Grow statefulset/world-3
 eventually 600 "five voters" settled "world-0 world-1 world-2 world-3 world-4"
 same "failures tolerated" "$(status .failuresTolerated)" 2
 same "minAvailable" "$(min_available)" 4
 writes_go_on "growing"
 
 step "shrink to three"
+watch_group
 apply_group 3
-eventually 120 "the operation Shrink" operation Shrink
 kill_operators
 eventually 600 "three voters" eval '[[ $(voters | wc -w) -eq 3 && $(status ".operation // empty") == "" ]] && condition Healthy True'
+saw_operation Shrink || fail "no state shows the operation Shrink"
+stop_watch
 kept=$(voters)
 for member in world-0 world-1 world-2 world-3 world-4; do
     if [[ " $kept " != *" $member "* ]]; then
-        eventually 60 "no StatefulSet of $member" eval "! exists statefulset/$member"
+        eventually 60 "no StatefulSet of $member" gone "statefulset/$member"
         eventually 60 "the volume of $member stays with a time" retired "$member-data"
     fi
 done
@@ -222,21 +267,24 @@ victim=
 for member in $kept; do
     if [[ $member != "$(leader)" ]]; then victim=$member; fi
 done
+hold
 kube delete pvc "$victim-data" --wait=false
 kube delete pod "$victim-0"
-interrupt Replace exists statefulset/world-5
+interrupt Replace statefulset/world-5
 want=$(tr ' ' '\n' <<< "$kept world-5" | grep -vx "$victim" | sort | paste -sd ' ' -)
 eventually 600 "the voters $want" settled "$want"
-eventually 60 "no claim of $victim" eval "! exists pvc/$victim-data"
+eventually 60 "no claim of $victim" gone "pvc/$victim-data"
 writes_go_on "a deleted claim"
 
 step "replace the leader"
 kept=$(voters)
 old=$(leader)
+hold
 kube annotate statefulset "$old" chunkdb.eventvoid.dev/replace=true
-interrupt Replace exists statefulset/world-6
+interrupt Replace statefulset/world-6
 want=$(tr ' ' '\n' <<< "$kept world-6" | grep -vx "$old" | sort | paste -sd ' ' -)
 eventually 600 "the voters $want" settled "$want"
+handed_over "$old" || fail "$old left without a hand-over"
 eventually 60 "the volume of $old stays with a time" retired "$old-data"
 writes_go_on "a replaced leader"
 

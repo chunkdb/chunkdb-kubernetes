@@ -115,8 +115,12 @@ type Claim struct {
 	Class    string
 	Size     int64
 	// Fixed is true if the storage cannot grow.
-	Fixed  bool
-	Labels Labels
+	Fixed bool
+	// Refused is why the API server does not let the claim grow now, for
+	// example a quota. A new claim of the wanted size would get the same
+	// answer.
+	Refused string
+	Labels  Labels
 }
 
 // Labels are the notes on a claim. They outlive the resource.
@@ -188,6 +192,10 @@ type Pod struct {
 	// It is a time of the operator's clock.
 	ProgressAt time.Time
 	Deleting   bool
+	// Copy says how far the server is with its copy of the data, or is empty.
+	Copy string
+	// NoNode is why no node takes the pod, or empty.
+	NoNode string
 	// Evict is true if a drain wants the pod to leave and cannot make it.
 	Evict bool
 	// Renew is true if the pod has to start again although its settings are
@@ -481,6 +489,7 @@ const (
 	ReasonOldObjects   Reason = "OldObjects"
 	ReasonRestoring    Reason = "Restoring"
 	ReasonStarting     Reason = "Starting"
+	ReasonNoNode       Reason = "NoNode"
 	ReasonJoining      Reason = "Joining"
 	ReasonStopping     Reason = "Stopping"
 	ReasonNoLeader     Reason = "NoLeader"

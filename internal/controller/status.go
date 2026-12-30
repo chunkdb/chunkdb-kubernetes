@@ -129,18 +129,7 @@ func (w *work) conditions(l *look, s *v1beta1.ChunkdbGroupStatus, rec plan.Recor
 		}
 	}
 	complete := leads && voters == l.want.Members && int(*s.FailuresTolerated) >= (voters-1)/2
-	var sick, leftovers []string
-	var reason plan.Reason
-	for _, warning := range d.Warnings {
-		text := warning.Member + ": " + warning.Message
-		if warning.Reason == plan.ReasonPodKept || warning.Reason == plan.ReasonVolumeKept || warning.Reason == plan.ReasonVolumeFixed {
-			leftovers = append(leftovers, text) // The group works without it.
-			continue
-		}
-		if sick = append(sick, text); reason == "" {
-			reason = warning.Reason
-		}
-	}
+	sick, leftovers, reason := sorted(d.Warnings)
 	switch {
 	case len(sick) > 0:
 		set(v1beta1.ConditionHealthy, false, string(reason), strings.Join(append(sick, leftovers...), "; "))
@@ -222,6 +211,23 @@ func (w *work) certificateCondition(l *look, set func(kind string, on bool, reas
 	}
 }
 
+// sorted takes the warnings about the members of the group apart from those about things that the group works without,
+// such as the volume of a former member. The reason is the first one of the members.
+func sorted(warnings []plan.Warning) (sick, leftovers []string, reason plan.Reason) {
+	for _, warning := range warnings {
+		text := warning.Member + ": " + warning.Message
+		switch warning.Reason {
+		case plan.ReasonPodKept, plan.ReasonVolumeKept, plan.ReasonVolumeFixed:
+			leftovers = append(leftovers, text)
+			continue
+		}
+		if sick = append(sick, text); reason == "" {
+			reason = warning.Reason
+		}
+	}
+	return sick, leftovers, reason
+}
+
 // events tells people what changed. The same text comes only once in a row.
 func (w *work) events(l *look, now *v1beta1.ChunkdbGroupStatus, d plan.Decision, trouble *problem) {
 	say := func(topic, kind, reason, action, text string) {
@@ -232,7 +238,7 @@ func (w *work) events(l *look, now *v1beta1.ChunkdbGroupStatus, d plan.Decision,
 			w.Events.Eventf(l.group, nil, kind, reason, action, "%s", short(text))
 		}
 	}
-	question, stands, warnings := "", "", ""
+	question, stands := "", ""
 	switch {
 	case trouble != nil && trouble.person:
 		question = trouble.message
@@ -243,9 +249,7 @@ func (w *work) events(l *look, now *v1beta1.ChunkdbGroupStatus, d plan.Decision,
 	case d.Stalled:
 		stands = d.Message
 	}
-	for _, warning := range d.Warnings {
-		warnings += warning.Member + ": " + warning.Message + "; "
-	}
+	sick, leftovers, _ := sorted(d.Warnings)
 	for _, c := range now.Conditions {
 		if c.Type == v1beta1.ConditionCertificateValid && c.Status == metav1.ConditionFalse {
 			say("certificate", corev1.EventTypeWarning, c.Reason, "CheckCertificate", c.Message)
@@ -263,7 +267,8 @@ func (w *work) events(l *look, now *v1beta1.ChunkdbGroupStatus, d plan.Decision,
 	}
 	say("question", corev1.EventTypeWarning, v1beta1.ConditionNeedsDecision, "Wait", question)
 	say("stands", corev1.EventTypeWarning, "Stands", "Wait", stands)
-	say("warnings", corev1.EventTypeWarning, "Unhealthy", "Look", strings.TrimSuffix(warnings, "; "))
+	say("warnings", corev1.EventTypeWarning, "Unhealthy", "Look", strings.Join(sick, "; "))
+	say("leftovers", corev1.EventTypeNormal, "Leftover", "Look", strings.Join(leftovers, "; "))
 	if trouble == nil && !quiet[d.Step.Kind] {
 		say("step", corev1.EventTypeNormal, string(d.Step.Kind), string(d.Step.Kind), d.Message)
 	}

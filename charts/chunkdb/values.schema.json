@@ -1,0 +1,167 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "Values of the chart chunkdb",
+  "type": "object",
+  "additionalProperties": false,
+  "definitions": {
+    "name": {"type": "string", "maxLength": 253, "pattern": "^([a-z0-9]([-a-z0-9.]*[a-z0-9])?)?$"},
+    "key": {"type": "string", "maxLength": 253, "pattern": "^[-._a-zA-Z0-9]+$"},
+    "user": {"type": "string", "maxLength": 63, "pattern": "^[a-z_][a-z0-9_]*$"},
+    "duration": {"type": "string", "pattern": "^([0-9]+(ms|s|m|h))+$"},
+    "strings": {"type": "object", "additionalProperties": {"type": "string"}},
+    "objects": {"type": "array", "items": {"type": "object"}},
+    "probe": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "initialDelaySeconds": {"type": "integer", "minimum": 0},
+        "periodSeconds": {"type": "integer", "minimum": 1},
+        "timeoutSeconds": {"description": "The check itself can take two seconds.", "type": "integer", "minimum": 3},
+        "failureThreshold": {"type": "integer", "minimum": 1}
+      }
+    }
+  },
+  "properties": {
+    "global": {"type": "object"},
+    "nameOverride": {"type": "string", "maxLength": 52, "pattern": "^([a-z]([-a-z0-9]*[a-z0-9])?)?$"},
+    "fullnameOverride": {"type": "string", "maxLength": 52, "pattern": "^([a-z]([-a-z0-9]*[a-z0-9])?)?$"},
+    "image": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["repository"],
+      "properties": {
+        "repository": {"type": "string", "minLength": 1},
+        "tag": {"type": "string", "maxLength": 128, "pattern": "^([a-zA-Z0-9_][-a-zA-Z0-9_.]*)?$"},
+        "digest": {"type": "string", "pattern": "^([a-z0-9]+:[a-f0-9]{32,})?$"},
+        "pullPolicy": {"enum": ["Always", "IfNotPresent", "Never"]}
+      }
+    },
+    "imagePullSecrets": {"$ref": "#/definitions/objects"},
+    "auth": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "adminUser": {"$ref": "#/definitions/user"},
+        "existingSecret": {"$ref": "#/definitions/name"},
+        "passwordKey": {"$ref": "#/definitions/key"}
+      }
+    },
+    "tls": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "enabled": {"type": "boolean"},
+        "secretName": {"$ref": "#/definitions/name"},
+        "certManager": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "issuerRef": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "name": {"$ref": "#/definitions/name"},
+                "kind": {"type": "string", "minLength": 1},
+                "group": {"type": "string", "minLength": 1}
+              }
+            },
+            "duration": {"$ref": "#/definitions/duration"},
+            "renewBefore": {"$ref": "#/definitions/duration"}
+          }
+        },
+        "dnsNames": {"type": "array", "items": {"type": "string", "minLength": 1}},
+        "clusterDomain": {"type": "string", "minLength": 1}
+      }
+    },
+    "flags": {
+      "description": "Server flags by name. The chart sets the refused ones itself.",
+      "type": ["object", "null"],
+      "propertyNames": {
+        "maxLength": 64,
+        "pattern": "^[a-z][a-z0-9]*(-[a-z0-9]+)*$",
+        "not": {
+          "anyOf": [
+            {"enum": ["host", "port", "listen-uri", "data-dir", "auth", "admin-user", "admin-password-file", "tls-cert", "tls-key", "print-replication-genesis", "convert-shared-durability-log", "help", "version"]},
+            {"pattern": "^replication-"}
+          ]
+        }
+      },
+      "additionalProperties": {"type": ["string", "number", "boolean", "null"]}
+    },
+    "listenAddress": {"type": "string", "pattern": "^([0-9.]+|\\[[0-9a-fA-F:]+\\])$"},
+    "persistence": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "enabled": {"type": "boolean"},
+        "size": {"type": "string", "pattern": "^[0-9]+(\\.[0-9]+)?([KMGTPE]i|[kMGTPE])?$"},
+        "storageClassName": {"$ref": "#/definitions/name"},
+        "accessModes": {"type": "array", "minItems": 1, "maxItems": 1, "items": {"enum": ["ReadWriteOnce", "ReadWriteOncePod", "ReadWriteMany"]}},
+        "annotations": {"$ref": "#/definitions/strings"},
+        "existingClaim": {"$ref": "#/definitions/name"}
+      }
+    },
+    "service": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "type": {"enum": ["ClusterIP", "NodePort", "LoadBalancer"]},
+        "port": {"type": "integer", "minimum": 1, "maximum": 65535},
+        "annotations": {"$ref": "#/definitions/strings"},
+        "loadBalancerSourceRanges": {"type": "array", "items": {"type": "string"}}
+      }
+    },
+    "networkPolicy": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "enabled": {"type": "boolean"},
+        "clients": {"$ref": "#/definitions/objects"},
+        "monitoring": {"$ref": "#/definitions/objects"},
+        "extraEgress": {"$ref": "#/definitions/objects"}
+      }
+    },
+    "metrics": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "enabled": {"type": "boolean"},
+        "user": {"$ref": "#/definitions/user"},
+        "existingSecret": {"$ref": "#/definitions/name"},
+        "passwordKey": {"$ref": "#/definitions/key"},
+        "resources": {"type": "object"},
+        "podMonitor": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "enabled": {"type": "boolean"},
+            "interval": {"$ref": "#/definitions/duration"},
+            "labels": {"$ref": "#/definitions/strings"}
+          }
+        }
+      }
+    },
+    "resources": {"type": "object"},
+    "probes": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "startup": {"$ref": "#/definitions/probe"},
+        "liveness": {"$ref": "#/definitions/probe"},
+        "readiness": {"$ref": "#/definitions/probe"}
+      }
+    },
+    "terminationGracePeriodSeconds": {"type": "integer", "minimum": 1},
+    "podSecurityContext": {"type": "object"},
+    "securityContext": {"type": "object"},
+    "podLabels": {"$ref": "#/definitions/strings"},
+    "podAnnotations": {"$ref": "#/definitions/strings"},
+    "priorityClassName": {"type": "string"},
+    "nodeSelector": {"$ref": "#/definitions/strings"},
+    "tolerations": {"$ref": "#/definitions/objects"},
+    "affinity": {"type": "object"},
+    "extraEnv": {"$ref": "#/definitions/objects"},
+    "extraVolumes": {"$ref": "#/definitions/objects"},
+    "extraVolumeMounts": {"$ref": "#/definitions/objects"}
+  }
+}

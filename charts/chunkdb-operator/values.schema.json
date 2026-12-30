@@ -1,0 +1,64 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "Values of the chart chunkdb-operator",
+  "type": "object",
+  "additionalProperties": false,
+  "definitions": {
+    "name": {"type": "string", "maxLength": 63, "pattern": "^([a-z0-9]([-a-z0-9]*[a-z0-9])?)?$"},
+    "strings": {"type": "object", "additionalProperties": {"type": "string"}},
+    "objects": {"type": "array", "items": {"type": "object"}},
+    "switch": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {"enabled": {"type": "boolean"}}
+    }
+  },
+  "properties": {
+    "global": {"type": "object"},
+    "nameOverride": {"$ref": "#/definitions/name"},
+    "fullnameOverride": {"$ref": "#/definitions/name"},
+    "image": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["repository"],
+      "properties": {
+        "repository": {"type": "string", "minLength": 1},
+        "tag": {"type": "string", "maxLength": 128, "pattern": "^([a-zA-Z0-9_][-a-zA-Z0-9_.]*)?$"},
+        "digest": {"type": "string", "pattern": "^([a-z0-9]+:[a-f0-9]{32,})?$"},
+        "pullPolicy": {"enum": ["Always", "IfNotPresent", "Never"]}
+      }
+    },
+    "imagePullSecrets": {"$ref": "#/definitions/objects"},
+    "replicas": {"type": "integer", "minimum": 0},
+    "crds": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {"install": {"type": "boolean"}}
+    },
+    "watchNamespaces": {
+      "type": "array",
+      "uniqueItems": true,
+      "items": {"type": "string", "maxLength": 63, "pattern": "^[a-z0-9]([-a-z0-9]*[a-z0-9])?$"}
+    },
+    "clusterDomain": {"type": "string", "minLength": 1},
+    "certManager": {"$ref": "#/definitions/switch"},
+    "podMonitors": {"$ref": "#/definitions/switch"},
+    "serviceAccount": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "create": {"type": "boolean"},
+        "name": {"type": "string", "maxLength": 253},
+        "annotations": {"$ref": "#/definitions/strings"}
+      }
+    },
+    "resources": {"type": "object"},
+    "podSecurityContext": {"type": "object"},
+    "securityContext": {"type": "object"},
+    "podLabels": {"$ref": "#/definitions/strings"},
+    "podAnnotations": {"$ref": "#/definitions/strings"},
+    "priorityClassName": {"type": "string"},
+    "nodeSelector": {"$ref": "#/definitions/strings"},
+    "tolerations": {"$ref": "#/definitions/objects"}
+  }
+}

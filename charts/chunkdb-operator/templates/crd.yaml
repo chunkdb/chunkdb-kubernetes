@@ -1,0 +1,3 @@
+{{- if .Values.crds.install }}
+{{ .Files.Get "files/chunkdb.eventvoid.dev_chunkdbgroups.yaml" }}
+{{- end }}

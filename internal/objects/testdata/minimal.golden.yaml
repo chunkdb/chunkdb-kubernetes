@@ -1,0 +1,669 @@
+---
+apiVersion: v1
+kind: Service
+metadata:
+  labels:
+    app.kubernetes.io/instance: world
+    app.kubernetes.io/managed-by: chunkdb-operator
+    app.kubernetes.io/name: chunkdb
+    chunkdb.eventvoid.dev/group: world
+  name: world
+  namespace: maps
+  ownerReferences:
+  - apiVersion: chunkdb.eventvoid.dev/v1beta1
+    blockOwnerDeletion: true
+    controller: true
+    kind: ChunkdbGroup
+    name: world
+    uid: 7d4c1a52-6a3e-4a57-9a53-0f0a4d1b7c11
+spec:
+  ports:
+  - name: chunkdb
+    port: 4242
+    protocol: TCP
+    targetPort: chunkdb
+  selector:
+    chunkdb.eventvoid.dev/group: world
+  type: ClusterIP
+status:
+  loadBalancer: {}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  labels:
+    app.kubernetes.io/instance: world
+    app.kubernetes.io/managed-by: chunkdb-operator
+    app.kubernetes.io/name: chunkdb
+    chunkdb.eventvoid.dev/group: world
+  name: world-leader
+  namespace: maps
+  ownerReferences:
+  - apiVersion: chunkdb.eventvoid.dev/v1beta1
+    blockOwnerDeletion: true
+    controller: true
+    kind: ChunkdbGroup
+    name: world
+    uid: 7d4c1a52-6a3e-4a57-9a53-0f0a4d1b7c11
+spec:
+  ports:
+  - name: chunkdb
+    port: 4242
+    protocol: TCP
+    targetPort: chunkdb
+  selector:
+    chunkdb.eventvoid.dev/group: world
+    chunkdb.eventvoid.dev/leader: "true"
+  type: ClusterIP
+status:
+  loadBalancer: {}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  labels:
+    app.kubernetes.io/instance: world
+    app.kubernetes.io/managed-by: chunkdb-operator
+    app.kubernetes.io/name: chunkdb
+    chunkdb.eventvoid.dev/group: world
+  name: world-readers
+  namespace: maps
+  ownerReferences:
+  - apiVersion: chunkdb.eventvoid.dev/v1beta1
+    blockOwnerDeletion: true
+    controller: true
+    kind: ChunkdbGroup
+    name: world
+    uid: 7d4c1a52-6a3e-4a57-9a53-0f0a4d1b7c11
+spec:
+  ports:
+  - name: chunkdb
+    port: 4242
+    protocol: TCP
+    targetPort: chunkdb
+  selector:
+    chunkdb.eventvoid.dev/group: world
+    chunkdb.eventvoid.dev/reader: "true"
+  type: ClusterIP
+status:
+  loadBalancer: {}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  labels:
+    app.kubernetes.io/instance: world
+    app.kubernetes.io/managed-by: chunkdb-operator
+    app.kubernetes.io/name: chunkdb
+    chunkdb.eventvoid.dev/group: world
+  name: world-members
+  namespace: maps
+  ownerReferences:
+  - apiVersion: chunkdb.eventvoid.dev/v1beta1
+    blockOwnerDeletion: true
+    controller: true
+    kind: ChunkdbGroup
+    name: world
+    uid: 7d4c1a52-6a3e-4a57-9a53-0f0a4d1b7c11
+spec:
+  clusterIP: None
+  ports:
+  - name: chunkdb
+    port: 4242
+    protocol: TCP
+    targetPort: chunkdb
+  publishNotReadyAddresses: true
+  selector:
+    chunkdb.eventvoid.dev/group: world
+  type: ClusterIP
+status:
+  loadBalancer: {}
+---
+apiVersion: v1
+data:
+  secret: cGVlcg==
+kind: Secret
+metadata:
+  labels:
+    app.kubernetes.io/instance: world
+    app.kubernetes.io/managed-by: chunkdb-operator
+    app.kubernetes.io/name: chunkdb
+    chunkdb.eventvoid.dev/group: world
+  name: world-peer
+  namespace: maps
+type: Opaque
+---
+apiVersion: v1
+data:
+  password: c2VjcmV0
+  username: Y2h1bmtkYl9vcGVyYXRvcg==
+kind: Secret
+metadata:
+  labels:
+    app.kubernetes.io/instance: world
+    app.kubernetes.io/managed-by: chunkdb-operator
+    app.kubernetes.io/name: chunkdb
+    chunkdb.eventvoid.dev/group: world
+  name: world-operator
+  namespace: maps
+type: Opaque
+---
+apiVersion: v1
+data:
+  ca.crt: |
+    bundle
+kind: ConfigMap
+metadata:
+  labels:
+    app.kubernetes.io/instance: world
+    app.kubernetes.io/managed-by: chunkdb-operator
+    app.kubernetes.io/name: chunkdb
+    chunkdb.eventvoid.dev/group: world
+  name: world-ca
+  namespace: maps
+  ownerReferences:
+  - apiVersion: chunkdb.eventvoid.dev/v1beta1
+    blockOwnerDeletion: true
+    controller: true
+    kind: ChunkdbGroup
+    name: world
+    uid: 7d4c1a52-6a3e-4a57-9a53-0f0a4d1b7c11
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  labels:
+    app.kubernetes.io/instance: world
+    app.kubernetes.io/managed-by: chunkdb-operator
+    app.kubernetes.io/name: chunkdb
+    chunkdb.eventvoid.dev/group: world
+  name: world
+  namespace: maps
+  ownerReferences:
+  - apiVersion: chunkdb.eventvoid.dev/v1beta1
+    blockOwnerDeletion: true
+    controller: true
+    kind: ChunkdbGroup
+    name: world
+    uid: 7d4c1a52-6a3e-4a57-9a53-0f0a4d1b7c11
+spec:
+  egress:
+  - ports:
+    - port: 53
+      protocol: UDP
+    - port: 53
+      protocol: TCP
+  - ports:
+    - port: 4242
+      protocol: TCP
+    to:
+    - podSelector:
+        matchLabels:
+          chunkdb.eventvoid.dev/group: world
+  ingress:
+  - from:
+    - podSelector:
+        matchLabels:
+          chunkdb.eventvoid.dev/group: world
+    - podSelector:
+        matchLabels:
+          chunkdb.eventvoid.dev/backup-of: world
+    - namespaceSelector:
+        matchLabels:
+          kubernetes.io/metadata.name: chunkdb-system
+      podSelector:
+        matchLabels:
+          app.kubernetes.io/name: chunkdb-operator
+    - podSelector: {}
+    ports:
+    - port: 4242
+      protocol: TCP
+  podSelector:
+    matchLabels:
+      chunkdb.eventvoid.dev/group: world
+  policyTypes:
+  - Ingress
+  - Egress
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  labels:
+    app.kubernetes.io/instance: world
+    app.kubernetes.io/managed-by: chunkdb-operator
+    app.kubernetes.io/name: chunkdb
+    chunkdb.eventvoid.dev/group: world
+  name: world
+  namespace: maps
+  ownerReferences:
+  - apiVersion: chunkdb.eventvoid.dev/v1beta1
+    blockOwnerDeletion: true
+    controller: true
+    kind: ChunkdbGroup
+    name: world
+    uid: 7d4c1a52-6a3e-4a57-9a53-0f0a4d1b7c11
+spec:
+  minAvailable: 2
+  selector:
+    matchLabels:
+      chunkdb.eventvoid.dev/group: world
+      chunkdb.eventvoid.dev/voter: "true"
+status:
+  currentHealthy: 0
+  desiredHealthy: 0
+  disruptionsAllowed: 0
+  expectedPods: 0
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  annotations:
+    chunkdb.eventvoid.dev/endpoint: chunks://world-0-0.world-members.maps.svc:4242/
+  labels:
+    app.kubernetes.io/instance: world
+    app.kubernetes.io/managed-by: chunkdb-operator
+    app.kubernetes.io/name: chunkdb
+    chunkdb.eventvoid.dev/group: world
+    chunkdb.eventvoid.dev/member: world-0
+  name: world-0-data
+  namespace: maps
+spec:
+  accessModes:
+  - ReadWriteOnce
+  resources:
+    requests:
+      storage: 20Gi
+status: {}
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  labels:
+    app.kubernetes.io/instance: world
+    app.kubernetes.io/managed-by: chunkdb-operator
+    app.kubernetes.io/name: chunkdb
+    chunkdb.eventvoid.dev/group: world
+    chunkdb.eventvoid.dev/member: world-0
+  name: world-0
+  namespace: maps
+  ownerReferences:
+  - apiVersion: chunkdb.eventvoid.dev/v1beta1
+    blockOwnerDeletion: true
+    controller: true
+    kind: ChunkdbGroup
+    name: world
+    uid: 7d4c1a52-6a3e-4a57-9a53-0f0a4d1b7c11
+spec:
+  replicas: 1
+  revisionHistoryLimit: 2
+  selector:
+    matchLabels:
+      chunkdb.eventvoid.dev/group: world
+      chunkdb.eventvoid.dev/member: world-0
+  serviceName: world-members
+  template:
+    metadata:
+      annotations:
+        chunkdb.eventvoid.dev/template-hash: a0f6fede421341b8
+      labels:
+        app.kubernetes.io/instance: world
+        app.kubernetes.io/managed-by: chunkdb-operator
+        app.kubernetes.io/name: chunkdb
+        chunkdb.eventvoid.dev/group: world
+        chunkdb.eventvoid.dev/member: world-0
+        chunkdb.eventvoid.dev/voter: "true"
+    spec:
+      affinity:
+        podAntiAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+          - labelSelector:
+              matchLabels:
+                chunkdb.eventvoid.dev/group: world
+            topologyKey: kubernetes.io/hostname
+      automountServiceAccountToken: false
+      containers:
+      - args:
+        - --listen-uri
+        - chunks://0.0.0.0:4242/
+        - --data-dir
+        - /var/lib/chunkdb/data
+        - --tls-cert
+        - /run/chunkdb/tls/tls.crt
+        - --tls-key
+        - /run/chunkdb/tls/tls.key
+        - --admin-user
+        - chunkdb_operator
+        - --admin-password-file
+        - /run/chunkdb/operator/password
+        - --replication-member
+        - world-0
+        - --replication-endpoint
+        - chunks://world-0-0.world-members.maps.svc:4242/
+        - --replication-peer-secret-file
+        - /run/chunkdb/peer/secret
+        - --replication-peer-ca-file
+        - /run/chunkdb/ca/ca.crt
+        - --replication-peers
+        - chunks://world-0-0.world-members.maps.svc:4242/,chunks://world-1-0.world-members.maps.svc:4242/,chunks://world-2-0.world-members.maps.svc:4242/
+        - --replication-join-as
+        - voter
+        - --replication-create
+        env:
+        - name: CHUNKDB_HEALTH_URI
+          value: chunks://chunkdb_probe@world-0-0.world-members.maps.svc:4242/
+        - name: CHUNKDB_HEALTH_PASSWORD_FILE
+          value: /run/chunkdb/probe/password
+        - name: CHUNKDB_HEALTH_CA_FILE
+          value: /run/chunkdb/ca/ca.crt
+        image: ghcr.io/chunkdb/chunkdb:2.0.0
+        livenessProbe:
+          exec:
+            command:
+            - chunkdb-healthcheck
+            - live
+          failureThreshold: 6
+          periodSeconds: 10
+          timeoutSeconds: 5
+        name: chunkdb
+        ports:
+        - containerPort: 4242
+          name: chunkdb
+          protocol: TCP
+        readinessProbe:
+          exec:
+            command:
+            - chunkdb-healthcheck
+            - read
+          failureThreshold: 3
+          periodSeconds: 5
+          timeoutSeconds: 5
+        resources: {}
+        securityContext:
+          allowPrivilegeEscalation: false
+          capabilities:
+            drop:
+            - ALL
+          readOnlyRootFilesystem: true
+        startupProbe:
+          exec:
+            command:
+            - chunkdb-healthcheck
+            - started
+          failureThreshold: 8640
+          periodSeconds: 10
+          timeoutSeconds: 5
+        volumeMounts:
+        - mountPath: /var/lib/chunkdb
+          name: chunkdb-data
+        - mountPath: /tmp
+          name: chunkdb-tmp
+        - mountPath: /run/chunkdb/tls
+          name: chunkdb-tls
+          readOnly: true
+        - mountPath: /run/chunkdb/peer
+          name: chunkdb-peer
+          readOnly: true
+        - mountPath: /run/chunkdb/operator
+          name: chunkdb-operator
+          readOnly: true
+        - mountPath: /run/chunkdb/probe
+          name: chunkdb-probe
+          readOnly: true
+        - mountPath: /run/chunkdb/ca
+          name: chunkdb-ca
+          readOnly: true
+      enableServiceLinks: false
+      securityContext:
+        fsGroup: 999
+        fsGroupChangePolicy: OnRootMismatch
+        runAsGroup: 999
+        runAsNonRoot: true
+        runAsUser: 999
+        seccompProfile:
+          type: RuntimeDefault
+      terminationGracePeriodSeconds: 120
+      topologySpreadConstraints:
+      - labelSelector:
+          matchLabels:
+            chunkdb.eventvoid.dev/group: world
+        maxSkew: 1
+        topologyKey: topology.kubernetes.io/zone
+        whenUnsatisfiable: ScheduleAnyway
+      volumes:
+      - name: chunkdb-data
+        persistentVolumeClaim:
+          claimName: world-0-data
+      - emptyDir: {}
+        name: chunkdb-tmp
+      - name: chunkdb-tls
+        secret:
+          defaultMode: 288
+          secretName: world-tls
+      - name: chunkdb-peer
+        secret:
+          defaultMode: 288
+          secretName: world-peer
+      - name: chunkdb-operator
+        secret:
+          defaultMode: 288
+          secretName: world-operator
+      - name: chunkdb-probe
+        secret:
+          defaultMode: 288
+          secretName: world-probe
+      - configMap:
+          name: world-ca
+        name: chunkdb-ca
+  updateStrategy:
+    type: OnDelete
+status:
+  availableReplicas: 0
+  replicas: 0
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  annotations:
+    chunkdb.eventvoid.dev/endpoint: chunks://world-7-0.world-members.maps.svc:4242/
+    chunkdb.eventvoid.dev/group-id: 3a78d434c7124ad8a8baa1b094e8b041
+    chunkdb.eventvoid.dev/identity: abababababababababababababababab
+  labels:
+    app.kubernetes.io/instance: world
+    app.kubernetes.io/managed-by: chunkdb-operator
+    app.kubernetes.io/name: chunkdb
+    chunkdb.eventvoid.dev/group: world
+    chunkdb.eventvoid.dev/member: world-7
+  name: world-7-data
+  namespace: maps
+spec:
+  accessModes:
+  - ReadWriteOnce
+  resources:
+    requests:
+      storage: 20Gi
+status: {}
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  labels:
+    app.kubernetes.io/instance: world
+    app.kubernetes.io/managed-by: chunkdb-operator
+    app.kubernetes.io/name: chunkdb
+    chunkdb.eventvoid.dev/group: world
+    chunkdb.eventvoid.dev/member: world-7
+  name: world-7
+  namespace: maps
+  ownerReferences:
+  - apiVersion: chunkdb.eventvoid.dev/v1beta1
+    blockOwnerDeletion: true
+    controller: true
+    kind: ChunkdbGroup
+    name: world
+    uid: 7d4c1a52-6a3e-4a57-9a53-0f0a4d1b7c11
+spec:
+  replicas: 1
+  revisionHistoryLimit: 2
+  selector:
+    matchLabels:
+      chunkdb.eventvoid.dev/group: world
+      chunkdb.eventvoid.dev/member: world-7
+  serviceName: world-members
+  template:
+    metadata:
+      annotations:
+        chunkdb.eventvoid.dev/template-hash: c7dd73c1ba5d5053
+      labels:
+        app.kubernetes.io/instance: world
+        app.kubernetes.io/managed-by: chunkdb-operator
+        app.kubernetes.io/name: chunkdb
+        chunkdb.eventvoid.dev/group: world
+        chunkdb.eventvoid.dev/member: world-7
+    spec:
+      affinity:
+        podAntiAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+          - labelSelector:
+              matchLabels:
+                chunkdb.eventvoid.dev/group: world
+            topologyKey: kubernetes.io/hostname
+      automountServiceAccountToken: false
+      containers:
+      - args:
+        - --listen-uri
+        - chunks://0.0.0.0:4242/
+        - --data-dir
+        - /var/lib/chunkdb/data
+        - --tls-cert
+        - /run/chunkdb/tls/tls.crt
+        - --tls-key
+        - /run/chunkdb/tls/tls.key
+        - --admin-user
+        - chunkdb_operator
+        - --admin-password-file
+        - /run/chunkdb/operator/password
+        - --replication-member
+        - world-7
+        - --replication-endpoint
+        - chunks://world-7-0.world-members.maps.svc:4242/
+        - --replication-peer-secret-file
+        - /run/chunkdb/peer/secret
+        - --replication-peer-ca-file
+        - /run/chunkdb/ca/ca.crt
+        - --replication-peers
+        - chunks://world-0-0.world-members.maps.svc:4242/,chunks://world-1-0.world-members.maps.svc:4242/,chunks://world-2-0.world-members.maps.svc:4242/
+        - --replication-join-as
+        - learner
+        - --replication-group
+        - 3a78d434c7124ad8a8baa1b094e8b041
+        env:
+        - name: CHUNKDB_HEALTH_URI
+          value: chunks://chunkdb_probe@world-7-0.world-members.maps.svc:4242/
+        - name: CHUNKDB_HEALTH_PASSWORD_FILE
+          value: /run/chunkdb/probe/password
+        - name: CHUNKDB_HEALTH_CA_FILE
+          value: /run/chunkdb/ca/ca.crt
+        image: example/older
+        livenessProbe:
+          exec:
+            command:
+            - chunkdb-healthcheck
+            - live
+          failureThreshold: 6
+          periodSeconds: 10
+          timeoutSeconds: 5
+        name: chunkdb
+        ports:
+        - containerPort: 4242
+          name: chunkdb
+          protocol: TCP
+        readinessProbe:
+          exec:
+            command:
+            - chunkdb-healthcheck
+            - read
+          failureThreshold: 3
+          periodSeconds: 5
+          timeoutSeconds: 5
+        resources: {}
+        securityContext:
+          allowPrivilegeEscalation: false
+          capabilities:
+            drop:
+            - ALL
+          readOnlyRootFilesystem: true
+        startupProbe:
+          exec:
+            command:
+            - chunkdb-healthcheck
+            - started
+          failureThreshold: 8640
+          periodSeconds: 10
+          timeoutSeconds: 5
+        volumeMounts:
+        - mountPath: /var/lib/chunkdb
+          name: chunkdb-data
+        - mountPath: /tmp
+          name: chunkdb-tmp
+        - mountPath: /run/chunkdb/tls
+          name: chunkdb-tls
+          readOnly: true
+        - mountPath: /run/chunkdb/peer
+          name: chunkdb-peer
+          readOnly: true
+        - mountPath: /run/chunkdb/operator
+          name: chunkdb-operator
+          readOnly: true
+        - mountPath: /run/chunkdb/probe
+          name: chunkdb-probe
+          readOnly: true
+        - mountPath: /run/chunkdb/ca
+          name: chunkdb-ca
+          readOnly: true
+      enableServiceLinks: false
+      securityContext:
+        fsGroup: 999
+        fsGroupChangePolicy: OnRootMismatch
+        runAsGroup: 999
+        runAsNonRoot: true
+        runAsUser: 999
+        seccompProfile:
+          type: RuntimeDefault
+      terminationGracePeriodSeconds: 120
+      topologySpreadConstraints:
+      - labelSelector:
+          matchLabels:
+            chunkdb.eventvoid.dev/group: world
+        maxSkew: 1
+        topologyKey: topology.kubernetes.io/zone
+        whenUnsatisfiable: ScheduleAnyway
+      volumes:
+      - name: chunkdb-data
+        persistentVolumeClaim:
+          claimName: world-7-data
+      - emptyDir: {}
+        name: chunkdb-tmp
+      - name: chunkdb-tls
+        secret:
+          defaultMode: 288
+          secretName: world-tls
+      - name: chunkdb-peer
+        secret:
+          defaultMode: 288
+          secretName: world-peer
+      - name: chunkdb-operator
+        secret:
+          defaultMode: 288
+          secretName: world-operator
+      - name: chunkdb-probe
+        secret:
+          defaultMode: 288
+          secretName: world-probe
+      - configMap:
+          name: world-ca
+        name: chunkdb-ca
+  updateStrategy:
+    type: OnDelete
+status:
+  availableReplicas: 0
+  replicas: 0

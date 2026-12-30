@@ -1,0 +1,1407 @@
+---
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  annotations:
+    controller-gen.kubebuilder.io/version: v0.23.0
+    helm.sh/resource-policy: keep
+  name: chunkdbgroups.chunkdb.eventvoid.dev
+spec:
+  group: chunkdb.eventvoid.dev
+  names:
+    categories:
+    - all
+    kind: ChunkdbGroup
+    listKind: ChunkdbGroupList
+    plural: chunkdbgroups
+    shortNames:
+    - cdbg
+    singular: chunkdbgroup
+  scope: Namespaced
+  versions:
+  - additionalPrinterColumns:
+    - jsonPath: .spec.members
+      name: Members
+      type: integer
+    - jsonPath: .status.conditions[?(@.type=="Available")].status
+      name: Available
+      type: string
+    - description: Voters that may fail before the group stops taking writes
+      jsonPath: .status.failuresTolerated
+      name: Tolerates
+      type: integer
+    - jsonPath: .status.leader
+      name: Leader
+      type: string
+    - jsonPath: .status.operation.kind
+      name: Operation
+      type: string
+    - jsonPath: .status.lastBackup.time
+      name: Backup
+      priority: 1
+      type: date
+    - jsonPath: .spec.image
+      name: Image
+      priority: 1
+      type: string
+    - jsonPath: .metadata.creationTimestamp
+      name: Age
+      type: date
+    name: v1beta1
+    schema:
+      openAPIV3Schema:
+        description: |-
+          ChunkdbGroup is one chunkdb replication group.
+
+          The limits of the name leave room for the names of members, pods and Services.
+          The endings would give one Service to two groups.
+        properties:
+          apiVersion:
+            description: |-
+              APIVersion defines the versioned schema of this representation of an object.
+              Servers should convert recognized schemas to the latest internal value, and
+              may reject unrecognized values.
+              More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#resources
+            type: string
+          kind:
+            description: |-
+              Kind is a string value representing the REST resource this object represents.
+              Servers may infer this from the endpoint the client submits requests to.
+              Cannot be updated.
+              In CamelCase.
+              More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#types-kinds
+            type: string
+          metadata:
+            type: object
+          spec:
+            description: ChunkdbGroupSpec is the wanted state of a group.
+            properties:
+              adminSecretName:
+                description: |-
+                  AdminSecretName names a Secret with the first password of the user admin under the key password.
+                  Without it the operator makes one.
+                maxLength: 253
+                type: string
+              backup:
+                description: Backup makes backups on a schedule.
+                properties:
+                  destination:
+                    description: Destination of the backups.
+                    properties:
+                      claimName:
+                        description: ClaimName names a volume claim in the namespace
+                          of the group.
+                        maxLength: 253
+                        minLength: 1
+                        type: string
+                      s3:
+                        description: S3 is a bucket with the S3 interface.
+                        properties:
+                          bucket:
+                            maxLength: 63
+                            minLength: 3
+                            type: string
+                          credentialsSecretName:
+                            description: CredentialsSecretName names a Secret with
+                              the keys accessKeyID and secretAccessKey.
+                            maxLength: 253
+                            minLength: 1
+                            type: string
+                          endpoint:
+                            description: Endpoint is the URL of the service, for example
+                              https://s3.eu-central-1.amazonaws.com.
+                            maxLength: 1024
+                            pattern: ^https?://
+                            type: string
+                          prefix:
+                            description: Prefix of all names in the bucket.
+                            maxLength: 512
+                            type: string
+                          region:
+                            maxLength: 63
+                            type: string
+                        required:
+                        - bucket
+                        - credentialsSecretName
+                        - endpoint
+                        type: object
+                    type: object
+                    x-kubernetes-validations:
+                    - message: set exactly one of s3 and claimName
+                      rule: has(self.s3) != has(self.claimName)
+                  retention:
+                    default: {}
+                    description: Retention of old backups.
+                    properties:
+                      days:
+                        description: Days keeps all backups that are younger.
+                        format: int32
+                        minimum: 0
+                        type: integer
+                      keep:
+                        default: 7
+                        description: Keep is the number of the newest backups to keep.
+                        format: int32
+                        minimum: 1
+                        type: integer
+                    type: object
+                  schedule:
+                    description: Schedule in the format of cron, in UTC.
+                    maxLength: 128
+                    minLength: 1
+                    type: string
+                required:
+                - destination
+                - schedule
+                type: object
+              endpointTemplate:
+                description: |-
+                  EndpointTemplate is the address of each member for clients outside the cluster, for example
+                  {member}.world.example.com:4242. The other members use the same address.
+                  Without it the address is the name inside the cluster.
+                maxLength: 200
+                pattern: ^\{member\}(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)+(:[1-9][0-9]{0,4})?$
+                type: string
+                x-kubernetes-validations:
+                - message: the port is at most 65535
+                  rule: '!self.contains('':'') || int(self.split('':'')[1]) <= 65535'
+              flags:
+                additionalProperties:
+                  description: FlagValue is the value of a server flag.
+                  maxLength: 1024
+                  type: string
+                description: |-
+                  Flags are server flags by name, without the dashes. An empty value gives a flag that takes none.
+                  The operator sets the flags for the address, TLS, the first administrator and the group itself.
+                maxProperties: 64
+                type: object
+                x-kubernetes-validations:
+                - message: the name of a flag has no dashes in front, at most 64 characters
+                    and holds only a-z, 0-9 and -
+                  rule: self.all(name, name.size() <= 64 && name.matches('^[a-z][a-z0-9]*(-[a-z0-9]+)*$'))
+                - message: the operator sets this flag, or a member of a group cannot
+                    use it
+                  rule: self.all(name, !(name in ['host', 'port', 'listen-uri', 'data-dir',
+                    'backup-dir', 'auth', 'admin-user', 'admin-password-file', 'tls-cert',
+                    'tls-key', 'proxy-protocol', 'read-only', 'archive-dir', 'archive-command',
+                    'print-replication-genesis', 'convert-shared-durability-log',
+                    'help', 'version']))
+                - message: only replication-quorum-timeout-ms and replication-log-retain-bytes
+                    can be set, the operator sets the other flags of the group
+                  rule: self.all(name, !name.startsWith('replication-') || name in
+                    ['replication-quorum-timeout-ms', 'replication-log-retain-bytes'])
+              image:
+                description: Image is the server image with a tag or a digest. A change
+                  is an upgrade, one member at a time.
+                maxLength: 512
+                minLength: 1
+                type: string
+              members:
+                default: 3
+                description: Members is the number of voters. An even number tolerates
+                  no more failures than the odd one below it.
+                enum:
+                - 1
+                - 3
+                - 5
+                - 7
+                format: int32
+                type: integer
+              monitoring:
+                default: {}
+                description: Monitoring exports metrics to Prometheus.
+                properties:
+                  exporter:
+                    description: Exporter runs chunkdb_exporter beside each server
+                      on port 14242.
+                    type: boolean
+                  podMonitor:
+                    description: PodMonitor creates a PodMonitor of the Prometheus
+                      operator.
+                    type: boolean
+                  podMonitorLabels:
+                    additionalProperties:
+                      type: string
+                    description: PodMonitorLabels are more labels of the PodMonitor,
+                      by which Prometheus can choose it.
+                    maxProperties: 64
+                    type: object
+                type: object
+                x-kubernetes-validations:
+                - message: podMonitor needs exporter
+                  rule: '!(has(self.podMonitor) && self.podMonitor) || (has(self.exporter)
+                    && self.exporter)'
+              networkPolicy:
+                default: {}
+                description: NetworkPolicy limits the connections of the members.
+                properties:
+                  clients:
+                    description: Clients can connect to the servers. Without it all
+                      pods of the namespace can. An empty list allows none.
+                    items:
+                      description: |-
+                        NetworkPolicyPeer describes a peer to allow traffic to/from. Only certain combinations of
+                        fields are allowed
+                      properties:
+                        ipBlock:
+                          description: |-
+                            ipBlock defines policy on a particular IPBlock. If this field is set then
+                            neither of the other fields can be.
+                          properties:
+                            cidr:
+                              description: |-
+                                cidr is a string representing the IPBlock
+                                Valid examples are "192.168.1.0/24" or "2001:db8::/64"
+                              type: string
+                            except:
+                              description: |-
+                                except is a slice of CIDRs that should not be included within an IPBlock
+                                Valid examples are "192.168.1.0/24" or "2001:db8::/64"
+                                Except values will be rejected if they are outside the cidr range
+                              items:
+                                type: string
+                              type: array
+                              x-kubernetes-list-type: atomic
+                          required:
+                          - cidr
+                          type: object
+                        namespaceSelector:
+                          description: |-
+                            namespaceSelector selects namespaces using cluster-scoped labels. This field follows
+                            standard label selector semantics; if present but empty, it selects all namespaces.
+
+                            If podSelector is also set, then the NetworkPolicyPeer as a whole selects
+                            the pods matching podSelector in the namespaces selected by namespaceSelector.
+                            Otherwise it selects all pods in the namespaces selected by namespaceSelector.
+                          properties:
+                            matchExpressions:
+                              description: matchExpressions is a list of label selector
+                                requirements. The requirements are ANDed.
+                              items:
+                                description: |-
+                                  A label selector requirement is a selector that contains values, a key, and an operator that
+                                  relates the key and values.
+                                properties:
+                                  key:
+                                    description: key is the label key that the selector
+                                      applies to.
+                                    type: string
+                                  operator:
+                                    description: |-
+                                      operator represents a key's relationship to a set of values.
+                                      Valid operators are In, NotIn, Exists and DoesNotExist.
+                                    type: string
+                                  values:
+                                    description: |-
+                                      values is an array of string values. If the operator is In or NotIn,
+                                      the values array must be non-empty. If the operator is Exists or DoesNotExist,
+                                      the values array must be empty. This array is replaced during a strategic
+                                      merge patch.
+                                    items:
+                                      type: string
+                                    type: array
+                                    x-kubernetes-list-type: atomic
+                                required:
+                                - key
+                                - operator
+                                type: object
+                              type: array
+                              x-kubernetes-list-type: atomic
+                            matchLabels:
+                              additionalProperties:
+                                type: string
+                              description: |-
+                                matchLabels is a map of {key,value} pairs. A single {key,value} in the matchLabels
+                                map is equivalent to an element of matchExpressions, whose key field is "key", the
+                                operator is "In", and the values array contains only "value". The requirements are ANDed.
+                              type: object
+                          type: object
+                          x-kubernetes-map-type: atomic
+                        podSelector:
+                          description: |-
+                            podSelector is a label selector which selects pods. This field follows standard label
+                            selector semantics; if present but empty, it selects all pods.
+
+                            If namespaceSelector is also set, then the NetworkPolicyPeer as a whole selects
+                            the pods matching podSelector in the Namespaces selected by NamespaceSelector.
+                            Otherwise it selects the pods matching podSelector in the policy's own namespace.
+                          properties:
+                            matchExpressions:
+                              description: matchExpressions is a list of label selector
+                                requirements. The requirements are ANDed.
+                              items:
+                                description: |-
+                                  A label selector requirement is a selector that contains values, a key, and an operator that
+                                  relates the key and values.
+                                properties:
+                                  key:
+                                    description: key is the label key that the selector
+                                      applies to.
+                                    type: string
+                                  operator:
+                                    description: |-
+                                      operator represents a key's relationship to a set of values.
+                                      Valid operators are In, NotIn, Exists and DoesNotExist.
+                                    type: string
+                                  values:
+                                    description: |-
+                                      values is an array of string values. If the operator is In or NotIn,
+                                      the values array must be non-empty. If the operator is Exists or DoesNotExist,
+                                      the values array must be empty. This array is replaced during a strategic
+                                      merge patch.
+                                    items:
+                                      type: string
+                                    type: array
+                                    x-kubernetes-list-type: atomic
+                                required:
+                                - key
+                                - operator
+                                type: object
+                              type: array
+                              x-kubernetes-list-type: atomic
+                            matchLabels:
+                              additionalProperties:
+                                type: string
+                              description: |-
+                                matchLabels is a map of {key,value} pairs. A single {key,value} in the matchLabels
+                                map is equivalent to an element of matchExpressions, whose key field is "key", the
+                                operator is "In", and the values array contains only "value". The requirements are ANDed.
+                              type: object
+                          type: object
+                          x-kubernetes-map-type: atomic
+                      type: object
+                    maxItems: 64
+                    type: array
+                    x-kubernetes-list-type: atomic
+                  enabled:
+                    default: true
+                    description: Enabled creates the policy.
+                    type: boolean
+                  monitoring:
+                    description: Monitoring can read the metrics. Without it all pods
+                      of the namespace can. An empty list allows none.
+                    items:
+                      description: |-
+                        NetworkPolicyPeer describes a peer to allow traffic to/from. Only certain combinations of
+                        fields are allowed
+                      properties:
+                        ipBlock:
+                          description: |-
+                            ipBlock defines policy on a particular IPBlock. If this field is set then
+                            neither of the other fields can be.
+                          properties:
+                            cidr:
+                              description: |-
+                                cidr is a string representing the IPBlock
+                                Valid examples are "192.168.1.0/24" or "2001:db8::/64"
+                              type: string
+                            except:
+                              description: |-
+                                except is a slice of CIDRs that should not be included within an IPBlock
+                                Valid examples are "192.168.1.0/24" or "2001:db8::/64"
+                                Except values will be rejected if they are outside the cidr range
+                              items:
+                                type: string
+                              type: array
+                              x-kubernetes-list-type: atomic
+                          required:
+                          - cidr
+                          type: object
+                        namespaceSelector:
+                          description: |-
+                            namespaceSelector selects namespaces using cluster-scoped labels. This field follows
+                            standard label selector semantics; if present but empty, it selects all namespaces.
+
+                            If podSelector is also set, then the NetworkPolicyPeer as a whole selects
+                            the pods matching podSelector in the namespaces selected by namespaceSelector.
+                            Otherwise it selects all pods in the namespaces selected by namespaceSelector.
+                          properties:
+                            matchExpressions:
+                              description: matchExpressions is a list of label selector
+                                requirements. The requirements are ANDed.
+                              items:
+                                description: |-
+                                  A label selector requirement is a selector that contains values, a key, and an operator that
+                                  relates the key and values.
+                                properties:
+                                  key:
+                                    description: key is the label key that the selector
+                                      applies to.
+                                    type: string
+                                  operator:
+                                    description: |-
+                                      operator represents a key's relationship to a set of values.
+                                      Valid operators are In, NotIn, Exists and DoesNotExist.
+                                    type: string
+                                  values:
+                                    description: |-
+                                      values is an array of string values. If the operator is In or NotIn,
+                                      the values array must be non-empty. If the operator is Exists or DoesNotExist,
+                                      the values array must be empty. This array is replaced during a strategic
+                                      merge patch.
+                                    items:
+                                      type: string
+                                    type: array
+                                    x-kubernetes-list-type: atomic
+                                required:
+                                - key
+                                - operator
+                                type: object
+                              type: array
+                              x-kubernetes-list-type: atomic
+                            matchLabels:
+                              additionalProperties:
+                                type: string
+                              description: |-
+                                matchLabels is a map of {key,value} pairs. A single {key,value} in the matchLabels
+                                map is equivalent to an element of matchExpressions, whose key field is "key", the
+                                operator is "In", and the values array contains only "value". The requirements are ANDed.
+                              type: object
+                          type: object
+                          x-kubernetes-map-type: atomic
+                        podSelector:
+                          description: |-
+                            podSelector is a label selector which selects pods. This field follows standard label
+                            selector semantics; if present but empty, it selects all pods.
+
+                            If namespaceSelector is also set, then the NetworkPolicyPeer as a whole selects
+                            the pods matching podSelector in the Namespaces selected by NamespaceSelector.
+                            Otherwise it selects the pods matching podSelector in the policy's own namespace.
+                          properties:
+                            matchExpressions:
+                              description: matchExpressions is a list of label selector
+                                requirements. The requirements are ANDed.
+                              items:
+                                description: |-
+                                  A label selector requirement is a selector that contains values, a key, and an operator that
+                                  relates the key and values.
+                                properties:
+                                  key:
+                                    description: key is the label key that the selector
+                                      applies to.
+                                    type: string
+                                  operator:
+                                    description: |-
+                                      operator represents a key's relationship to a set of values.
+                                      Valid operators are In, NotIn, Exists and DoesNotExist.
+                                    type: string
+                                  values:
+                                    description: |-
+                                      values is an array of string values. If the operator is In or NotIn,
+                                      the values array must be non-empty. If the operator is Exists or DoesNotExist,
+                                      the values array must be empty. This array is replaced during a strategic
+                                      merge patch.
+                                    items:
+                                      type: string
+                                    type: array
+                                    x-kubernetes-list-type: atomic
+                                required:
+                                - key
+                                - operator
+                                type: object
+                              type: array
+                              x-kubernetes-list-type: atomic
+                            matchLabels:
+                              additionalProperties:
+                                type: string
+                              description: |-
+                                matchLabels is a map of {key,value} pairs. A single {key,value} in the matchLabels
+                                map is equivalent to an element of matchExpressions, whose key field is "key", the
+                                operator is "In", and the values array contains only "value". The requirements are ANDed.
+                              type: object
+                          type: object
+                          x-kubernetes-map-type: atomic
+                      type: object
+                    maxItems: 64
+                    type: array
+                    x-kubernetes-list-type: atomic
+                type: object
+              paused:
+                description: Paused stops all changes. The operator only reports.
+                type: boolean
+              placement:
+                default: {}
+                description: Placement says on which nodes the members run.
+                properties:
+                  hosts:
+                    default: Require
+                    description: Hosts says whether two members can share a node.
+                      Prefer is for test clusters.
+                    enum:
+                    - Require
+                    - Prefer
+                    type: string
+                  nodeSelector:
+                    additionalProperties:
+                      type: string
+                    description: NodeSelector chooses nodes by their labels.
+                    type: object
+                  tolerations:
+                    description: Tolerations let the pods run on tainted nodes.
+                    items:
+                      description: |-
+                        The pod this Toleration is attached to tolerates any taint that matches
+                        the triple <key,value,effect> using the matching operator <operator>.
+                      properties:
+                        effect:
+                          description: |-
+                            Effect indicates the taint effect to match. Empty means match all taint effects.
+                            When specified, allowed values are NoSchedule, PreferNoSchedule and NoExecute.
+                          type: string
+                        key:
+                          description: |-
+                            Key is the taint key that the toleration applies to. Empty means match all taint keys.
+                            If the key is empty, operator must be Exists; this combination means to match all values and all keys.
+                          type: string
+                        operator:
+                          description: |-
+                            Operator represents a key's relationship to the value.
+                            Valid operators are Exists, Equal, Lt, and Gt. Defaults to Equal.
+                            Exists is equivalent to wildcard for value, so that a pod can
+                            tolerate all taints of a particular category.
+                            Lt and Gt perform numeric comparisons (requires feature gate TaintTolerationComparisonOperators).
+                          type: string
+                        tolerationSeconds:
+                          description: |-
+                            TolerationSeconds represents the period of time the toleration (which must be
+                            of effect NoExecute, otherwise this field is ignored) tolerates the taint. By default,
+                            it is not set, which means tolerate the taint forever (do not evict). Zero and
+                            negative values will be treated as 0 (evict immediately) by the system.
+                          format: int64
+                          type: integer
+                        value:
+                          description: |-
+                            Value is the taint value the toleration matches to.
+                            If the operator is Exists, the value should be empty, otherwise just a regular string.
+                          type: string
+                      type: object
+                    type: array
+                    x-kubernetes-list-type: atomic
+                  zones:
+                    default: Prefer
+                    description: Zones says whether the members must be spread evenly
+                      over the zones.
+                    enum:
+                    - Require
+                    - Prefer
+                    type: string
+                type: object
+              podTemplate:
+                description: PodTemplate adds labels, annotations and volumes to the
+                  pods.
+                properties:
+                  annotations:
+                    additionalProperties:
+                      type: string
+                    description: Annotations of the pods.
+                    maxProperties: 64
+                    type: object
+                  imagePullSecrets:
+                    description: ImagePullSecrets for the server image.
+                    items:
+                      description: |-
+                        LocalObjectReference contains enough information to let you locate the
+                        referenced object inside the same namespace.
+                      properties:
+                        name:
+                          default: ""
+                          description: |-
+                            Name of the referent.
+                            This field is effectively required, but due to backwards compatibility is
+                            allowed to be empty. Instances of this type with an empty value here are
+                            almost certainly wrong.
+                            More info: https://kubernetes.io/docs/concepts/overview/working-with-objects/names/#names
+                          type: string
+                      type: object
+                      x-kubernetes-map-type: atomic
+                    type: array
+                    x-kubernetes-list-type: atomic
+                  labels:
+                    additionalProperties:
+                      type: string
+                    description: Labels of the pods. The labels of the operator win.
+                    maxProperties: 64
+                    type: object
+                  priorityClassName:
+                    description: PriorityClassName of the pods.
+                    type: string
+                  volumeMounts:
+                    description: VolumeMounts are more mounts of the server.
+                    items:
+                      description: VolumeMount describes a mounting of a Volume within
+                        a container.
+                      properties:
+                        bindMountOptions:
+                          description: |-
+                            bindMountOptions is the list of additional bind mount options to apply when
+                            mounting this volume into the container. Allowed values are noexec,
+                            nodev, and nosuid. These are Linux mount options and have no effect on
+                            Windows nodes.
+                            This field is not supported with image volumes.
+                            This is an alpha field and requires enabling the VolumeBindMountOptions feature gate.
+                          items:
+                            type: string
+                          type: array
+                          x-kubernetes-list-type: set
+                        mountPath:
+                          description: Path within the container at which the volume
+                            should be mounted.
+                          type: string
+                        mountPropagation:
+                          description: |-
+                            mountPropagation determines how mounts are propagated from the host
+                            to container and the other way around.
+                            When not set, MountPropagationNone is used.
+                            This field is beta in 1.10.
+                            When RecursiveReadOnly is set to IfPossible or to Enabled, MountPropagation must be None or unspecified
+                            (which defaults to None).
+                          type: string
+                        name:
+                          description: This must match the Name of a Volume.
+                          type: string
+                        readOnly:
+                          description: |-
+                            Mounted read-only if true, read-write otherwise (false or unspecified).
+                            Defaults to false.
+                          type: boolean
+                        recursiveReadOnly:
+                          description: |-
+                            RecursiveReadOnly specifies whether read-only mounts should be handled
+                            recursively.
+
+                            If ReadOnly is false, this field has no meaning and must be unspecified.
+
+                            If ReadOnly is true, and this field is set to Disabled, the mount is not made
+                            recursively read-only.  If this field is set to IfPossible, the mount is made
+                            recursively read-only, if it is supported by the container runtime.  If this
+                            field is set to Enabled, the mount is made recursively read-only if it is
+                            supported by the container runtime, otherwise the pod will not be started and
+                            an error will be generated to indicate the reason.
+
+                            If this field is set to IfPossible or Enabled, MountPropagation must be set to
+                            None (or be unspecified, which defaults to None).
+
+                            If this field is not specified, it is treated as an equivalent of Disabled.
+                          type: string
+                        subPath:
+                          description: |-
+                            Path within the volume from which the container's volume should be mounted.
+                            Defaults to "" (volume's root).
+                          type: string
+                        subPathExpr:
+                          description: |-
+                            Expanded path within the volume from which the container's volume should be mounted.
+                            Behaves similarly to SubPath but environment variable references $(VAR_NAME) are expanded using the container's environment.
+                            Defaults to "" (volume's root).
+                            SubPathExpr and SubPath are mutually exclusive.
+                          type: string
+                      required:
+                      - mountPath
+                      - name
+                      type: object
+                    maxItems: 16
+                    type: array
+                    x-kubernetes-list-type: atomic
+                  volumes:
+                    description: Volumes are more volumes of the pods. A name cannot
+                      start with chunkdb-.
+                    items:
+                      description: Volume is one more volume of the pods. Exactly
+                        one source is set.
+                      properties:
+                        configMap:
+                          description: |-
+                            Adapts a ConfigMap into a volume.
+
+                            The contents of the target ConfigMap's Data field will be presented in a
+                            volume as files using the keys in the Data field as the file names, unless
+                            the items element is populated with specific mappings of keys to paths.
+                            ConfigMap volumes support ownership management and SELinux relabeling.
+                          properties:
+                            defaultMode:
+                              description: |-
+                                defaultMode is optional: mode bits used to set permissions on created files by default.
+                                Must be an octal value between 0000 and 0777 or a decimal value between 0 and 511.
+                                YAML accepts both octal and decimal values, JSON requires decimal values for mode bits.
+                                Defaults to 0644.
+                                Directories within the path are not affected by this setting.
+                                This might be in conflict with other options that affect the file
+                                mode, like fsGroup, and the result can be other mode bits set.
+                              format: int32
+                              type: integer
+                            defaultUser:
+                              description: |-
+                                defaultUser is Optional: The owner UID of the created files by default.
+                                The defaultUser field is only used as a fallback when the item-level user field is unset.
+                                (Alpha) This field requires the AtomicWriteVolumeUserFields feature gate to be enabled.
+                              format: int64
+                              type: integer
+                            items:
+                              description: |-
+                                items if unspecified, each key-value pair in the Data field of the referenced
+                                ConfigMap will be projected into the volume as a file whose name is the
+                                key and content is the value. If specified, the listed keys will be
+                                projected into the specified paths, and unlisted keys will not be
+                                present. If a key is specified which is not present in the ConfigMap,
+                                the volume setup will error unless it is marked optional. Paths must be
+                                relative and may not contain the '..' path or start with '..'.
+                              items:
+                                description: Maps a string key to a path within a
+                                  volume.
+                                properties:
+                                  key:
+                                    description: key is the key to project.
+                                    type: string
+                                  mode:
+                                    description: |-
+                                      mode is Optional: mode bits used to set permissions on this file.
+                                      Must be an octal value between 0000 and 0777 or a decimal value between 0 and 511.
+                                      YAML accepts both octal and decimal values, JSON requires decimal values for mode bits.
+                                      If not specified, the volume defaultMode will be used.
+                                      This might be in conflict with other options that affect the file
+                                      mode, like fsGroup, and the result can be other mode bits set.
+                                    format: int32
+                                    type: integer
+                                  path:
+                                    description: |-
+                                      path is the relative path of the file to map the key to.
+                                      May not be an absolute path.
+                                      May not contain the path element '..'.
+                                      May not start with the string '..'.
+                                    type: string
+                                  user:
+                                    description: |-
+                                      user is Optional: The owner UID of the created file.
+                                      If specified, the item-level user field takes precedence over defaultUser.
+                                      (Alpha) This field requires the AtomicWriteVolumeUserFields feature gate to be enabled.
+                                    format: int64
+                                    type: integer
+                                required:
+                                - key
+                                - path
+                                type: object
+                              type: array
+                              x-kubernetes-list-type: atomic
+                            name:
+                              default: ""
+                              description: |-
+                                Name of the referent.
+                                This field is effectively required, but due to backwards compatibility is
+                                allowed to be empty. Instances of this type with an empty value here are
+                                almost certainly wrong.
+                                More info: https://kubernetes.io/docs/concepts/overview/working-with-objects/names/#names
+                              type: string
+                            optional:
+                              description: optional specify whether the ConfigMap
+                                or its keys must be defined
+                              type: boolean
+                          type: object
+                          x-kubernetes-map-type: atomic
+                        emptyDir:
+                          description: |-
+                            Represents an empty directory for a pod.
+                            Empty directory volumes support ownership management and SELinux relabeling.
+                          properties:
+                            medium:
+                              description: |-
+                                medium represents what type of storage medium should back this directory.
+                                The default is "" which means to use the node's default medium.
+                                Must be an empty string (default) or Memory.
+                                More info: https://kubernetes.io/docs/concepts/storage/volumes#emptydir
+                              type: string
+                            mode:
+                              description: |-
+                                mode specifies the permission bits for the emptyDir directory, in numeric
+                                notation (e.g., 0755, 01777). Must be a value between 0000 and 01777.
+                                If not specified, defaults to 0777.
+                                This might be in conflict with other options that affect the file
+                                mode, like fsGroup. If fsGroup is specified, the fsGroup permissions
+                                will override the mode specified here.
+                                This field has no effect on Windows.
+                                This field is alpha and requires EmptyDirVolumeMode featuregate to be enabled.
+                              format: int32
+                              type: integer
+                            sizeLimit:
+                              anyOf:
+                              - type: integer
+                              - type: string
+                              description: |-
+                                sizeLimit is the total amount of local storage required for this EmptyDir volume.
+                                The size limit is also applicable for memory medium.
+                                The maximum usage on memory medium EmptyDir would be the minimum value between
+                                the SizeLimit specified here and the sum of memory limits of all containers in a pod.
+                                The default is nil which means that the limit is undefined.
+                                More info: https://kubernetes.io/docs/concepts/storage/volumes#emptydir
+                              pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
+                              x-kubernetes-int-or-string: true
+                          type: object
+                        name:
+                          maxLength: 63
+                          minLength: 1
+                          type: string
+                        secret:
+                          description: |-
+                            Adapts a Secret into a volume.
+
+                            The contents of the target Secret's Data field will be presented in a volume
+                            as files using the keys in the Data field as the file names.
+                            Secret volumes support ownership management and SELinux relabeling.
+                          properties:
+                            defaultMode:
+                              description: |-
+                                defaultMode is Optional: mode bits used to set permissions on created files by default.
+                                Must be an octal value between 0000 and 0777 or a decimal value between 0 and 511.
+                                YAML accepts both octal and decimal values, JSON requires decimal values
+                                for mode bits. Defaults to 0644.
+                                Directories within the path are not affected by this setting.
+                                This might be in conflict with other options that affect the file
+                                mode, like fsGroup, and the result can be other mode bits set.
+                              format: int32
+                              type: integer
+                            defaultUser:
+                              description: |-
+                                defaultUser is Optional: The owner UID of the created files by default.
+                                The defaultUser field is only used as a fallback when the item-level user field is unset.
+                                (Alpha) This field requires the AtomicWriteVolumeUserFields feature gate to be enabled.
+                              format: int64
+                              type: integer
+                            items:
+                              description: |-
+                                items If unspecified, each key-value pair in the Data field of the referenced
+                                Secret will be projected into the volume as a file whose name is the
+                                key and content is the value. If specified, the listed keys will be
+                                projected into the specified paths, and unlisted keys will not be
+                                present. If a key is specified which is not present in the Secret,
+                                the volume setup will error unless it is marked optional. Paths must be
+                                relative and may not contain the '..' path or start with '..'.
+                              items:
+                                description: Maps a string key to a path within a
+                                  volume.
+                                properties:
+                                  key:
+                                    description: key is the key to project.
+                                    type: string
+                                  mode:
+                                    description: |-
+                                      mode is Optional: mode bits used to set permissions on this file.
+                                      Must be an octal value between 0000 and 0777 or a decimal value between 0 and 511.
+                                      YAML accepts both octal and decimal values, JSON requires decimal values for mode bits.
+                                      If not specified, the volume defaultMode will be used.
+                                      This might be in conflict with other options that affect the file
+                                      mode, like fsGroup, and the result can be other mode bits set.
+                                    format: int32
+                                    type: integer
+                                  path:
+                                    description: |-
+                                      path is the relative path of the file to map the key to.
+                                      May not be an absolute path.
+                                      May not contain the path element '..'.
+                                      May not start with the string '..'.
+                                    type: string
+                                  user:
+                                    description: |-
+                                      user is Optional: The owner UID of the created file.
+                                      If specified, the item-level user field takes precedence over defaultUser.
+                                      (Alpha) This field requires the AtomicWriteVolumeUserFields feature gate to be enabled.
+                                    format: int64
+                                    type: integer
+                                required:
+                                - key
+                                - path
+                                type: object
+                              type: array
+                              x-kubernetes-list-type: atomic
+                            optional:
+                              description: optional field specify whether the Secret
+                                or its keys must be defined
+                              type: boolean
+                            secretName:
+                              description: |-
+                                secretName is the name of the secret in the pod's namespace to use.
+                                More info: https://kubernetes.io/docs/concepts/storage/volumes#secret
+                              type: string
+                          type: object
+                      required:
+                      - name
+                      type: object
+                      x-kubernetes-validations:
+                      - message: set exactly one of secret, configMap and emptyDir
+                        rule: '[has(self.secret), has(self.configMap), has(self.emptyDir)].exists_one(source,
+                          source)'
+                    maxItems: 16
+                    type: array
+                    x-kubernetes-list-map-keys:
+                    - name
+                    x-kubernetes-list-type: map
+                    x-kubernetes-validations:
+                    - message: the name of a volume cannot start with chunkdb-, because
+                        the operator uses these names
+                      rule: self.all(volume, !volume.name.startsWith('chunkdb-'))
+                type: object
+              resources:
+                description: Resources are the CPU and the memory of each server.
+                properties:
+                  claims:
+                    description: |-
+                      Claims lists the names of resources, defined in spec.resourceClaims,
+                      that are used by this container.
+
+                      This field depends on the
+                      DynamicResourceAllocation feature gate.
+
+                      This field is immutable. It can only be set for containers.
+                    items:
+                      description: ResourceClaim references one entry in PodSpec.ResourceClaims.
+                      properties:
+                        name:
+                          description: |-
+                            Name must match the name of one entry in pod.spec.resourceClaims of
+                            the Pod where this field is used. It makes that resource available
+                            inside a container.
+                          type: string
+                        request:
+                          description: |-
+                            Request is the name chosen for a request in the referenced claim.
+                            If empty, everything from the claim is made available, otherwise
+                            only the result of this request.
+                          type: string
+                      required:
+                      - name
+                      type: object
+                    type: array
+                    x-kubernetes-list-map-keys:
+                    - name
+                    x-kubernetes-list-type: map
+                  limits:
+                    additionalProperties:
+                      anyOf:
+                      - type: integer
+                      - type: string
+                      pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
+                      x-kubernetes-int-or-string: true
+                    description: |-
+                      Limits describes the maximum amount of compute resources allowed.
+                      More info: https://kubernetes.io/docs/concepts/configuration/manage-resources-containers/
+                    type: object
+                  requests:
+                    additionalProperties:
+                      anyOf:
+                      - type: integer
+                      - type: string
+                      pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
+                      x-kubernetes-int-or-string: true
+                    description: |-
+                      Requests describes the minimum amount of compute resources required.
+                      If Requests is omitted for a container, it defaults to Limits if that is explicitly specified,
+                      otherwise to an implementation-defined value. Requests cannot exceed Limits.
+                      More info: https://kubernetes.io/docs/concepts/configuration/manage-resources-containers/
+                    type: object
+                type: object
+              restoreFrom:
+                description: RestoreFrom is the backup that a new group starts with.
+                properties:
+                  name:
+                    description: Name of the backup, as status.lastBackup.name of
+                      its group shows it.
+                    maxLength: 512
+                    minLength: 1
+                    type: string
+                  source:
+                    description: Source is the place of the backup.
+                    properties:
+                      claimName:
+                        description: ClaimName names a volume claim in the namespace
+                          of the group.
+                        maxLength: 253
+                        minLength: 1
+                        type: string
+                      s3:
+                        description: S3 is a bucket with the S3 interface.
+                        properties:
+                          bucket:
+                            maxLength: 63
+                            minLength: 3
+                            type: string
+                          credentialsSecretName:
+                            description: CredentialsSecretName names a Secret with
+                              the keys accessKeyID and secretAccessKey.
+                            maxLength: 253
+                            minLength: 1
+                            type: string
+                          endpoint:
+                            description: Endpoint is the URL of the service, for example
+                              https://s3.eu-central-1.amazonaws.com.
+                            maxLength: 1024
+                            pattern: ^https?://
+                            type: string
+                          prefix:
+                            description: Prefix of all names in the bucket.
+                            maxLength: 512
+                            type: string
+                          region:
+                            maxLength: 63
+                            type: string
+                        required:
+                        - bucket
+                        - credentialsSecretName
+                        - endpoint
+                        type: object
+                    type: object
+                    x-kubernetes-validations:
+                    - message: set exactly one of s3 and claimName
+                      rule: has(self.s3) != has(self.claimName)
+                required:
+                - name
+                - source
+                type: object
+              storage:
+                description: Storage is the volume of each member.
+                properties:
+                  accessMode:
+                    default: ReadWriteOnce
+                    description: AccessMode of the volume. ReadWriteOncePod is stricter
+                      and needs a CSI driver.
+                    enum:
+                    - ReadWriteOnce
+                    - ReadWriteOncePod
+                    type: string
+                  className:
+                    description: |-
+                      ClassName is the storage class. Without it the cluster uses its default.
+                      A change replaces the members one at a time.
+                    maxLength: 253
+                    minLength: 1
+                    type: string
+                  size:
+                    anyOf:
+                    - type: integer
+                    - type: string
+                    description: Size of each volume. It can only grow. Plan for more
+                      than twice the size of the data.
+                    pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
+                    x-kubernetes-int-or-string: true
+                    x-kubernetes-validations:
+                    - message: the size is a quantity above zero, such as 20Gi
+                      rule: isQuantity(string(self)) && quantity(string(self)).isGreaterThan(quantity('0'))
+                required:
+                - size
+                type: object
+                x-kubernetes-validations:
+                - message: a volume can grow but not shrink
+                  rule: quantity(string(self.size)).compareTo(quantity(string(oldSelf.size)))
+                    >= 0
+              tls:
+                description: TLS says where the server certificate comes from. Without
+                  it the operator makes its own CA.
+                properties:
+                  dnsNames:
+                    description: DNSNames are more names in a certificate that the
+                      operator or cert-manager makes.
+                    items:
+                      maxLength: 253
+                      minLength: 1
+                      type: string
+                    maxItems: 32
+                    type: array
+                    x-kubernetes-list-type: set
+                  issuerRef:
+                    description: IssuerRef names an issuer of cert-manager.
+                    properties:
+                      group:
+                        default: cert-manager.io
+                        maxLength: 253
+                        type: string
+                      kind:
+                        default: Issuer
+                        description: Kind is Issuer, ClusterIssuer or the kind of
+                          an external issuer.
+                        maxLength: 63
+                        type: string
+                      name:
+                        maxLength: 253
+                        minLength: 1
+                        type: string
+                    required:
+                    - name
+                    type: object
+                  secretName:
+                    description: SecretName names a Secret with tls.crt, tls.key and
+                      ca.crt.
+                    maxLength: 253
+                    minLength: 1
+                    type: string
+                type: object
+                x-kubernetes-validations:
+                - message: set issuerRef or secretName, not both
+                  rule: '!(has(self.issuerRef) && has(self.secretName))'
+              update:
+                default: {}
+                description: Update controls upgrades and restarts.
+                properties:
+                  soak:
+                    default: 10m
+                    description: Soak is the pause before the last member of an upgrade,
+                      while the old version can still return.
+                    maxLength: 32
+                    pattern: ^([0-9]+(\.[0-9]+)?(ms|s|m|h))+$
+                    type: string
+                    x-kubernetes-validations:
+                    - message: soak cannot be negative
+                      rule: duration(self) >= duration('0s')
+                type: object
+              volumes:
+                default: {}
+                description: Volumes says what happens to the volumes when the group
+                  is deleted.
+                properties:
+                  onDelete:
+                    default: Retain
+                    description: OnDelete is Retain, which keeps the volumes when
+                      the group is deleted, or Delete.
+                    enum:
+                    - Retain
+                    - Delete
+                    type: string
+                type: object
+            required:
+            - image
+            - storage
+            type: object
+            x-kubernetes-validations:
+            - message: endpointTemplate cannot change, because the endpoint of a member
+                is fixed
+              rule: has(self.endpointTemplate) == has(oldSelf.endpointTemplate) &&
+                (!has(self.endpointTemplate) || self.endpointTemplate == oldSelf.endpointTemplate)
+            - message: restoreFrom cannot change, because it applies only to a new
+                group
+              rule: has(self.restoreFrom) == has(oldSelf.restoreFrom) && (!has(self.restoreFrom)
+                || self.restoreFrom == oldSelf.restoreFrom)
+            - message: with endpointTemplate, set networkPolicy.clients to the addresses
+                that connections from outside come from, or set networkPolicy.enabled
+                to false
+              rule: '!has(self.endpointTemplate) || (has(self.networkPolicy) && ((has(self.networkPolicy.enabled)
+                && !self.networkPolicy.enabled) || has(self.networkPolicy.clients)))'
+          status:
+            description: ChunkdbGroupStatus is the observed state of a group.
+            properties:
+              bootstrap:
+                description: BootstrapStatus records how the group is created.
+                properties:
+                  founder:
+                    description: Founder is the member that creates the group.
+                    type: string
+                  founderClaimUID:
+                    description: FounderClaimUID is the only volume on which the group
+                      may be created.
+                    type: string
+                  members:
+                    items:
+                      type: string
+                    type: array
+                    x-kubernetes-list-type: set
+                  phase:
+                    type: string
+                required:
+                - founder
+                - phase
+                type: object
+              conditions:
+                items:
+                  description: Condition contains details for one aspect of the current
+                    state of this API Resource.
+                  properties:
+                    lastTransitionTime:
+                      description: |-
+                        lastTransitionTime is the last time the condition transitioned from one status to another.
+                        This should be when the underlying condition changed.  If that is not known, then using the time when the API field changed is acceptable.
+                      format: date-time
+                      type: string
+                    message:
+                      description: |-
+                        message is a human readable message indicating details about the transition.
+                        This may be an empty string.
+                      maxLength: 32768
+                      type: string
+                    observedGeneration:
+                      description: |-
+                        observedGeneration represents the .metadata.generation that the condition was set based upon.
+                        For instance, if .metadata.generation is currently 12, but the .status.conditions[x].observedGeneration is 9, the condition is out of date
+                        with respect to the current state of the instance.
+                      format: int64
+                      minimum: 0
+                      type: integer
+                    reason:
+                      description: |-
+                        reason contains a programmatic identifier indicating the reason for the condition's last transition.
+                        Producers of specific condition types may define expected values and meanings for this field,
+                        and whether the values are considered a guaranteed API.
+                        The value should be a CamelCase string.
+                        This field may not be empty.
+                      maxLength: 1024
+                      minLength: 1
+                      pattern: ^[A-Za-z]([A-Za-z0-9_,:]*[A-Za-z0-9_])?$
+                      type: string
+                    status:
+                      description: status of the condition, one of True, False, Unknown.
+                      enum:
+                      - "True"
+                      - "False"
+                      - Unknown
+                      type: string
+                    type:
+                      description: type of condition in CamelCase or in foo.example.com/CamelCase.
+                      maxLength: 316
+                      pattern: ^([a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*/)?(([A-Za-z0-9][-A-Za-z0-9_.]*)?[A-Za-z0-9])$
+                      type: string
+                  required:
+                  - lastTransitionTime
+                  - message
+                  - reason
+                  - status
+                  - type
+                  type: object
+                type: array
+                x-kubernetes-list-map-keys:
+                - type
+                x-kubernetes-list-type: map
+              configurationIndex:
+                description: ConfigurationIndex is the log index of the present list
+                  of members.
+                format: int64
+                type: integer
+              failuresTolerated:
+                description: |-
+                  FailuresTolerated is the number of voters that may fail before the group stops taking writes.
+                  It is absent while no leader reports it.
+                format: int32
+                type: integer
+              groupID:
+                description: GroupID is the ID that the first member gave the group.
+                  It never changes.
+                type: string
+              lastBackup:
+                description: BackupStatus is the newest complete backup.
+                properties:
+                  name:
+                    type: string
+                  sizeBytes:
+                    format: int64
+                    type: integer
+                  time:
+                    format: date-time
+                    type: string
+                required:
+                - name
+                - time
+                type: object
+              leader:
+                description: Leader is the name of the member that leads.
+                type: string
+              members:
+                items:
+                  description: MemberStatus is the observed state of a member.
+                  properties:
+                    claim:
+                      description: ClaimReference names one volume claim.
+                      properties:
+                        name:
+                          type: string
+                        uid:
+                          description: UID tells a claim from another one that got
+                            the same name later.
+                          type: string
+                      required:
+                      - name
+                      - uid
+                      type: object
+                    endpoint:
+                      type: string
+                    identity:
+                      description: Identity that the group gave the member.
+                      type: string
+                    image:
+                      type: string
+                    lag:
+                      description: Lag is the number of entries that the member is
+                        behind the leader.
+                      format: int64
+                      type: integer
+                    name:
+                      type: string
+                    role:
+                      description: Role as the server reports it.
+                      type: string
+                  required:
+                  - name
+                  type: object
+                type: array
+                x-kubernetes-list-map-keys:
+                - name
+                x-kubernetes-list-type: map
+              nextMember:
+                description: NextMember is the number of the next new member. A number
+                  is never used twice.
+                format: int32
+                type: integer
+              observedGeneration:
+                description: ObservedGeneration is the generation of the spec that
+                  this status describes.
+                format: int64
+                type: integer
+              operation:
+                description: OperationStatus is the one operation that runs.
+                properties:
+                  kind:
+                    type: string
+                  since:
+                    format: date-time
+                    type: string
+                  step:
+                    type: string
+                  target:
+                    type: string
+                  waiting:
+                    description: Waiting says what the operation waits for.
+                    type: string
+                required:
+                - kind
+                - since
+                type: object
+              term:
+                description: Term of the leader.
+                format: int64
+                type: integer
+              update:
+                description: UpdateStatus is the state of an upgrade.
+                properties:
+                  done:
+                    description: Done are the members that run the new version.
+                    items:
+                      type: string
+                    type: array
+                    x-kubernetes-list-type: set
+                  from:
+                    type: string
+                  rollbackPossible:
+                    type: boolean
+                  to:
+                    type: string
+                required:
+                - from
+                - to
+                type: object
+            type: object
+        required:
+        - spec
+        type: object
+        x-kubernetes-validations:
+        - message: the name of a group starts with a letter, has at most 40 characters
+            and holds only a-z, 0-9 and -
+          rule: self.metadata.name.size() <= 40 && self.metadata.name.matches('^[a-z]([-a-z0-9]*[a-z0-9])?$')
+        - message: the name of a group cannot end in -leader, -readers or -members,
+            which are names of Services
+          rule: '!self.metadata.name.matches(''-(leader|readers|members)$'')'
+    served: true
+    storage: true
+    subresources:
+      status: {}

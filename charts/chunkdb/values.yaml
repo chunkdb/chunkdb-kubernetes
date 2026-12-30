@@ -1,0 +1,127 @@
+# The name of all objects. Default: the release name, with "chunkdb" added if it is not a part of it.
+nameOverride: ""
+fullnameOverride: ""
+
+image:
+  repository: ghcr.io/chunkdb/chunkdb
+  # Default: the appVersion of the chart.
+  tag: ""
+  # A digest such as sha256:... wins over the tag.
+  digest: ""
+  pullPolicy: IfNotPresent
+imagePullSecrets: []
+
+auth:
+  # The first administrator. Both settings apply only while the volume has no users.
+  adminUser: admin
+  # A Secret with the password. Without it the first install makes a Secret with a random password.
+  # Set it if a tool renders the chart without access to the cluster.
+  existingSecret: ""
+  passwordKey: password
+
+tls:
+  # Encrypts all connections. Needs secretName or certManager.issuerRef.name.
+  enabled: false
+  # A Secret with tls.crt and tls.key, and with ca.crt if metrics.enabled is true.
+  secretName: ""
+  certManager:
+    issuerRef:
+      name: ""
+      kind: Issuer
+      group: cert-manager.io
+    duration: 2160h
+    renewBefore: 720h
+  # More names in the certificate of cert-manager.
+  dnsNames: []
+  # The domain of the cluster, for the names in the certificate of cert-manager.
+  clusterDomain: cluster.local
+
+# Server flags by name, without the dashes. true gives a flag that takes no value, null or false leaves a flag out.
+# https://github.com/chunkdb/chunkdb/blob/main/docs/SERVER_FLAGS.md
+flags:
+  workers: 4
+
+# The address on which the server listens. Use "[::]" in a cluster with IPv6 only.
+listenAddress: 0.0.0.0
+
+persistence:
+  # Without a volume the data is lost when the pod goes.
+  enabled: true
+  size: 10Gi
+  # Default: the default storage class of the cluster.
+  storageClassName: ""
+  accessModes: [ReadWriteOnce]
+  annotations: {}
+  # A claim that you made. The server refuses a volume whose last writer had another host name than <name>-0.
+  existingClaim: ""
+
+service:
+  type: ClusterIP
+  port: 4242
+  annotations: {}
+  loadBalancerSourceRanges: []
+
+networkPolicy:
+  enabled: true
+  # Who can connect to the server. Default: all pods of the namespace. An empty list allows none.
+  clients:
+    - podSelector: {}
+  # Who can read the metrics.
+  monitoring:
+    - podSelector: {}
+  # More outgoing connections. The server needs none, and the exporter needs only DNS.
+  extraEgress: []
+
+metrics:
+  # Runs chunkdb_exporter beside the server on port 14242.
+  enabled: false
+  # A user with the right MONITOR, which you create in the server.
+  user: monitor
+  # A Secret with the password of that user.
+  existingSecret: ""
+  passwordKey: password
+  resources:
+    requests: {cpu: 10m, memory: 32Mi}
+  podMonitor:
+    # Needs the PodMonitor resource of the Prometheus operator.
+    enabled: false
+    interval: 15s
+    labels: {}
+
+# A memory limit has to leave room for the caches. See the flag cache-max-bytes.
+resources:
+  requests: {cpu: 250m, memory: 512Mi}
+
+probes:
+  # Recovery after a crash can take long. A stop in between only makes it start again, so the default limit is 24 hours.
+  startup: {periodSeconds: 10, timeoutSeconds: 5, failureThreshold: 8640}
+  liveness: {periodSeconds: 10, timeoutSeconds: 5, failureThreshold: 6}
+  readiness: {periodSeconds: 5, timeoutSeconds: 5, failureThreshold: 3}
+
+# The time for a clean stop. A server that is killed recovers from its log at the next start.
+terminationGracePeriodSeconds: 120
+
+# The image runs as 999:999.
+podSecurityContext:
+  runAsNonRoot: true
+  runAsUser: 999
+  runAsGroup: 999
+  fsGroup: 999
+  fsGroupChangePolicy: OnRootMismatch
+  seccompProfile: {type: RuntimeDefault}
+securityContext:
+  allowPrivilegeEscalation: false
+  readOnlyRootFilesystem: true
+  capabilities: {drop: [ALL]}
+
+podLabels: {}
+podAnnotations: {}
+priorityClassName: ""
+nodeSelector: {}
+tolerations: []
+affinity: {}
+
+# More environment variables, volumes and mounts of the server.
+extraEnv: []
+extraVolumes: []
+extraVolumeMounts: []

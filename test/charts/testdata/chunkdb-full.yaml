@@ -1,0 +1,30 @@
+fullnameOverride: tiles
+image: {repository: registry.example.com/chunkdb, tag: "2.1", pullPolicy: Always}
+imagePullSecrets: [{name: registry}]
+auth: {adminUser: root, existingSecret: people, passwordKey: root.password}
+tls:
+  enabled: true
+  certManager: {issuerRef: {name: ca, kind: ClusterIssuer}}
+  dnsNames: [db.example.com]
+flags: {workers: 16, durability: fsync-wal, background-maintenance: true}
+listenAddress: "[::]"
+persistence: {size: 1Ti, storageClassName: fast, accessModes: [ReadWriteOncePod], annotations: {example.com/note: hello}}
+service: {type: LoadBalancer, port: 5000, annotations: {example.com/scheme: internal}, loadBalancerSourceRanges: [192.0.2.0/24]}
+networkPolicy:
+  clients: [{ipBlock: {cidr: 192.0.2.0/24}}]
+  monitoring: [{namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: monitoring}}}]
+  extraEgress: [{to: [{ipBlock: {cidr: 198.51.100.0/24}}]}]
+metrics:
+  enabled: true
+  existingSecret: monitor
+  podMonitor: {enabled: true, labels: {release: prometheus}}
+resources: {requests: {cpu: "2", memory: 8Gi}, limits: {memory: 8Gi}}
+podLabels: {team: maps}
+podAnnotations: {example.com/note: hello}
+priorityClassName: database
+nodeSelector: {disk: ssd}
+tolerations: [{key: database, operator: Exists}]
+affinity: {nodeAffinity: {requiredDuringSchedulingIgnoredDuringExecution: {nodeSelectorTerms: [{matchFields: [{key: metadata.name, operator: In, values: [a]}]}]}}}
+extraEnv: [{name: TZ, value: UTC}]
+extraVolumes: [{name: audit, emptyDir: {}}]
+extraVolumeMounts: [{name: audit, mountPath: /audit}]

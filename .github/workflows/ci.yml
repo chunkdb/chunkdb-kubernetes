@@ -1,0 +1,142 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+# A new push to a pull request replaces the run still going for it.
+concurrency:
+  group: ${{ github.event_name == 'pull_request' && format('{0}-{1}', github.workflow, github.event.pull_request.number) || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  go:
+    name: Go
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+      - uses: azure/setup-helm@v5
+        with:
+          version: v4.3.3
+      - name: Format check
+        run: |
+          fmt_out=$(gofmt -l .)
+          if [ -n "$fmt_out" ]; then
+            echo "The following files are not gofmt-formatted:"
+            echo "$fmt_out"
+            exit 1
+          fi
+      - name: Generated files and modules are up to date
+        run: |
+          go generate ./...
+          go mod tidy
+          git diff --exit-code
+      - name: Vet
+        run: go vet ./...
+      - name: Build
+        run: go build ./...
+      - name: Test
+        env:
+          CHUNKDB_REQUIRE_HELM: '1'
+        run: go test -race -count=1 ./...
+
+  charts:
+    name: Charts (Helm ${{ matrix.helm }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        helm: [v3.22.2, v4.3.3]
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+      - uses: azure/setup-helm@v5
+        with:
+          version: ${{ matrix.helm }}
+      - name: Lint
+        run: |
+          helm lint --strict charts/chunkdb charts/chunkdb-operator
+          helm lint --strict charts/chunkdb --values test/charts/testdata/chunkdb-full.yaml
+      - name: Template tests
+        env:
+          CHUNKDB_REQUIRE_HELM: '1'
+        run: go test -count=1 ./test/charts
+      - name: Check the objects against the schemas of Kubernetes
+        run: |
+          GOBIN="$RUNNER_TEMP" go install github.com/yannh/kubeconform/cmd/kubeconform@v0.8.0
+          for version in 1.35.0 1.36.0 1.37.0 1.38.0; do
+            echo "Kubernetes $version"
+            {
+              helm template world charts/chunkdb --kube-version "$version"
+              echo '---'
+              helm template tiles charts/chunkdb --kube-version "$version" --values test/charts/testdata/chunkdb-full.yaml
+              echo '---'
+              helm template operator charts/chunkdb-operator --kube-version "$version"
+              cat internal/objects/testdata/*.golden.yaml
+            } | "$RUNNER_TEMP/kubeconform" -strict -summary -kubernetes-version "$version" \
+                  -skip CustomResourceDefinition,Certificate,PodMonitor
+          done
+
+  standalone:
+    name: Standalone chart in kind
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+      - name: Choose the branches of the server and the client
+        id: refs
+        env:
+          BRANCH: ${{ github.head_ref || github.ref_name }}
+        run: |
+          # The branch of the same name if there is one, else main.
+          for repository in chunkdb chunk-cli; do
+            ref=main
+            if git ls-remote --heads "https://github.com/chunkdb/$repository.git" "refs/heads/$BRANCH" \
+                | cut -f 2 | grep -qxF "refs/heads/$BRANCH"; then
+              ref=$BRANCH
+            fi
+            echo "$repository=$ref" >> "$GITHUB_OUTPUT"
+          done
+      - uses: actions/checkout@v5
+        with:
+          repository: chunkdb/chunkdb
+          ref: ${{ steps.refs.outputs.chunkdb }}
+          path: .sources/chunkdb
+      - uses: actions/checkout@v5
+        with:
+          repository: chunkdb/chunk-cli
+          ref: ${{ steps.refs.outputs.chunk-cli }}
+          path: .sources/chunk-cli
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+      - uses: azure/setup-helm@v5
+        with:
+          version: v4.3.3
+      - name: Build the client
+        run: go build -C .sources/chunk-cli -o "$RUNNER_TEMP/chunk-cli" ./cmd/chunk-cli
+      # Until 2.0.0 is published there is no image to pull.
+      - name: Build the server image
+        run: docker build --tag chunkdb:e2e .sources/chunkdb
+      - name: Create the cluster
+        run: |
+          GOBIN="$RUNNER_TEMP" go install sigs.k8s.io/kind@v0.33.0
+          "$RUNNER_TEMP/kind" create cluster --wait 3m \
+            --image kindest/node:v1.37.0@sha256:a1ed56cfb0e7b93589bdf97c8cd566405a265939e3620fc4f5de89adff580ae5
+          "$RUNNER_TEMP/kind" load docker-image chunkdb:e2e
+      - name: Install, write, install again and read
+        env:
+          CHUNKDB_IMAGE: chunkdb:e2e
+          CHUNK_CLI: ${{ runner.temp }}/chunk-cli
+        run: test/e2e/chart.sh

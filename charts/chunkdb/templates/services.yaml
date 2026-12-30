@@ -1,0 +1,39 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "chunkdb.fullname" . }}
+  labels:
+    {{- include "chunkdb.labels" . | nindent 4 }}
+  {{- with .Values.service.annotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+spec:
+  type: {{ .Values.service.type }}
+  {{- with .Values.service.loadBalancerSourceRanges }}
+  loadBalancerSourceRanges:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+  selector:
+    {{- include "chunkdb.selectorLabels" . | nindent 4 }}
+  ports:
+    - name: chunkdb
+      port: {{ .Values.service.port }}
+      targetPort: chunkdb
+---
+# Gives the pod its own name, also while it is not ready.
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "chunkdb.membersService" . }}
+  labels:
+    {{- include "chunkdb.labels" . | nindent 4 }}
+spec:
+  clusterIP: None
+  publishNotReadyAddresses: true
+  selector:
+    {{- include "chunkdb.selectorLabels" . | nindent 4 }}
+  ports:
+    - name: chunkdb
+      port: 4242
+      targetPort: chunkdb

@@ -46,6 +46,13 @@ func (p *planner) keep() Decision {
 	if d, ok := p.revive(); ok {
 		return d
 	}
+	if l := p.view.leader; !p.healthy(l) {
+		d := wait(ReasonStopping, "the leader %s stops or has just started", l)
+		if pod := p.seen.Members[l].Pod; pod != nil {
+			d.Stalled = p.overdue(pod.ProgressAt)
+		}
+		return d
+	}
 	if n := p.budget(); n != p.seen.Budget {
 		return act(Step{Kind: StepSetBudget, MinAvailable: n}, "keep %d voters during a drain", n)
 	}
@@ -193,22 +200,31 @@ func (p *planner) wanted() settings {
 }
 
 // settings chooses for a member that has no set or no vote. A voter whose set
-// is gone keeps the old settings until its turn. A new member gets settings
-// that work, so that a bad image cannot stop a replacement. If the image is
-// refused and nothing else is known, it returns the refusal.
+// is gone keeps the old settings until its turn. A new member gets the wanted
+// settings only if a healthy voter runs with them and none fails, so that a bad
+// image cannot stop a replacement. If the image is refused and nothing else is
+// known, it returns the refusal.
 func (p *planner) settings(name string) (use settings, no Decision, ok bool) {
 	no, ok = p.reads()
 	m, op := p.seen.Members[name], p.rec.Operation
 	turn := op != nil && op.Kind == OperationRestart && op.Target == name ||
 		m.Pod != nil && m.Pod.Template.Revision == p.want.Revision
-	votes := p.voter(name) || p.view == nil && p.rec.Members[name].Voter
-	if ok && (votes && turn || !votes && p.failing("") == "") {
+	votes := p.voter(name) || p.view == nil && has(p.known, name)
+	if ok && (votes && turn || !votes && p.runs(p.want.Revision) && p.failing("") == "") {
 		return p.wanted(), no, true
 	}
 	if use, found := p.source(name); found {
 		return use, no, true
 	}
 	return p.wanted(), no, ok
+}
+
+// runs is true if a healthy voter runs with a revision.
+func (p *planner) runs(revision string) bool {
+	return slices.ContainsFunc(p.voters(), func(name string) bool {
+		pod := p.seen.Members[name].Pod
+		return pod != nil && pod.Template.Revision == revision && p.healthy(name)
+	})
 }
 
 // source finds older settings that another voter has run with. A healthy
@@ -315,30 +331,55 @@ func (p *planner) leaderless() Decision {
 	}
 	voters := p.members()
 	var gone, alive []string
-	for _, name := range voters {
-		if p.lost(name) || p.empty(name) || p.vanished(name) {
+	for _, name := range slices.Sorted(maps.Keys(p.known)) {
+		if p.dead(name) {
 			gone = append(gone, name)
 		} else {
 			alive = append(alive, name)
 		}
 	}
-	if len(voters) > 0 && len(voters)-len(gone) < majority(len(voters)) {
+	broken := false
+	for _, set := range []map[string]string{p.known, p.next} {
+		n := 0
+		for name := range set {
+			if !p.dead(name) {
+				n++
+			} else if !slices.Contains(gone, name) {
+				gone = append(gone, name)
+			}
+		}
+		broken = broken || len(set) > 0 && n < majority(len(set))
+	}
+	if broken && (!p.told || p.heard()) {
 		if len(alive) > 0 {
 			return decide(ReasonMajorityLost, "most voters lost their volume: %s; these still have the data: %s; "+
-				"run the backup job on one of them first, then restore that backup into a new group", list(gone), list(alive))
+				"run the backup job on one of them first, then restore that backup into a new group with another name", list(gone), list(alive))
 		}
-		return decide(ReasonMajorityLost, "all voters lost their volume: %s; restore the last backup into a new group", list(gone))
+		return decide(ReasonMajorityLost, "all voters lost their volume: %s; restore the last backup into a new group with another name", list(gone))
 	}
 	if b := p.rec.Bootstrap; b != nil && len(voters) == 0 && p.lost(b.Founder) {
 		return decide(ReasonFounderLost, "the founder %s lost its volume before another member had a vote", b.Founder)
 	}
-	if len(voters) == 0 && !slices.ContainsFunc(p.names, p.intact) {
-		return decide(ReasonMajorityLost, "no volume of the group is left; restore a backup into a new group")
+	if len(voters) == 0 && !slices.ContainsFunc(p.names, func(name string) bool { return p.intact(name) && !p.left(name) }) {
+		return decide(ReasonMajorityLost, "no volume of the group is left; restore a backup into a new group with another name")
 	}
 	if len(voters) == 0 && p.hollow() {
-		return decide(ReasonMajorityLost, "every server answers, and none has the data of the group; restore a backup into a new group")
+		return decide(ReasonMajorityLost, "every server answers, and none has the data of the group; restore a backup into a new group with another name")
 	}
 	return p.noLeader()
+}
+
+// dead is true if a voter has lost its data.
+func (p *planner) dead(name string) bool {
+	return p.lost(name) || p.empty(name) || p.vanished(name)
+}
+
+// heard is true if every member with a volume has answered. One that is silent
+// could know a newer list.
+func (p *planner) heard() bool {
+	return !slices.ContainsFunc(p.names, func(name string) bool {
+		return p.intact(name) && !p.left(name) && p.seen.Members[name].Server == nil
+	})
 }
 
 // hollow is true if every member with a volume answers that it has no data.
@@ -367,7 +408,7 @@ func (p *planner) repair() (Decision, bool) {
 	for _, name := range p.names {
 		m, op := p.seen.Members[name], p.rec.Operation
 		if m.Set == nil || m.Set.Deleting || m.Set.Stopped || !p.intact(name) || p.left(name) ||
-			!p.outdated(name) || !p.down(name) && !p.sole(name) {
+			!p.outdated(name) || !p.down(name) && !p.sole(name) || p.unreachable(name) {
 			continue
 		}
 		if turn := op != nil && op.Kind == OperationRestart && op.Target == name || p.sole(name); !turn &&
@@ -406,9 +447,8 @@ func (p *planner) noLeader() Decision {
 	if len(silent)+len(empty) > 0 {
 		d = wait(ReasonNoLeader, "no majority confirms a leader; no answer from: %s; empty volume: %s", list(silent), list(empty))
 	}
-	if op := p.rec.Operation; op != nil {
-		d.Stalled = p.overdue(op.Since)
-	}
+	op := p.rec.Operation
+	d.Stalled = op != nil && p.overdue(op.Since)
 	return d
 }
 
@@ -422,7 +462,6 @@ func (p *planner) outdated(name string) bool {
 // start notes an operation before its first action.
 func (p *planner) start(op Operation) Decision {
 	if op.Kind == OperationRestart {
-		p.soaking(time.Time{})
 		p.noteUpdate(op.Target)
 	}
 	p.operation(&op)
@@ -466,10 +505,13 @@ func (p *planner) bring(name string, learner bool) (d Decision, ready bool) {
 	if m.Set != nil && m.Set.Deleting {
 		return wait(ReasonStopping, "the old set of %s is being deleted", name), false
 	}
-	if p.learner(name) && p.counted(name) && (m.Pod == nil || !m.Pod.Deleting) {
-		// The leader can give it a vote at any moment, also if the operator
-		// does not reach it. So it is no longer touched.
+	if p.healthy(name) {
 		return Decision{}, true
+	}
+	if p.learner(name) && p.counted(name) && m.Pod != nil && !m.Pod.Deleting && m.Pod.Started {
+		// The leader can give it a vote at any moment, so it is no longer
+		// touched. But the operator asks for no vote on an old word.
+		return wait(ReasonJoining, "the leader counts %s, but it does not answer the operator", name), false
 	}
 	use, no, ok := p.settings(name)
 	if !ok {
@@ -502,22 +544,10 @@ func (p *planner) bring(name string, learner bool) (d Decision, ready bool) {
 // proven is true if a new member can stay with its settings: they are the
 // chosen ones, or a healthy voter runs with them.
 func (p *planner) proven(revision string, use settings) bool {
-	return revision == use.revision || slices.ContainsFunc(p.voters(), func(name string) bool {
-		m := p.seen.Members[name]
-		return m.Pod != nil && m.Pod.Template.Revision == revision && p.healthy(name)
-	})
+	return revision == use.revision || p.runs(revision)
 }
 
 // reaches is true if a joining server knows at least one present voter.
 func (p *planner) reaches(name string, s Start) bool {
 	return p.learner(name) || slices.ContainsFunc(s.Peers, p.voter)
-}
-
-// soaking notes when the pause before the last member began.
-func (p *planner) soaking(since time.Time) {
-	if u := p.rec.Update; u != nil && !u.SoakSince.Equal(since) {
-		next := *u
-		next.SoakSince = since
-		p.rec.Update = &next
-	}
 }

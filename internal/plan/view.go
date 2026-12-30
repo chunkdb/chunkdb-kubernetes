@@ -61,14 +61,31 @@ func (p *planner) lead() *view {
 	return best
 }
 
+// confirmed is true if a majority of the voters belongs to this leader. The
+// operator may have no way to a foreign voter, so the leader's word counts for
+// it, unless a voter has seen a newer term.
 func (p *planner) confirmed(v *view, voters map[string]string) bool {
-	n := 0
+	n, words := 0, 0
 	for name, identity := range voters {
-		if p.follows(v, name, identity) {
+		s := p.seen.Members[name].Server
+		switch {
+		case p.follows(v, name, identity):
 			n++
+		case s != nil && s.State == ServerMember && s.GroupID == p.rec.GroupID && s.Identity == identity && s.Term > v.term:
+			words = -len(voters)
+		case s == nil && p.number(name) < 0 && counts(v.answer.Progress, name, identity):
+			words++
 		}
 	}
-	return len(voters) > 0 && n >= majority(len(voters))
+	return len(voters) > 0 && n+max(0, words) >= majority(len(voters))
+}
+
+// counts is true if the leader counts a member for failures_tolerated. The
+// connection alone is not enough.
+func counts(progress []Progress, name, identity string) bool {
+	return slices.ContainsFunc(progress, func(m Progress) bool {
+		return m.Name == name && m.Identity == identity && m.Connected && m.Matched > 0 && m.Lag <= maxLag && !m.NeedsSnapshot
+	})
 }
 
 // follows is true if the member itself says that it belongs to this leader.
@@ -115,17 +132,16 @@ func (p *planner) connected(name string) (m Progress, ok bool) {
 	return Progress{}, false
 }
 
-// counted is true if the leader counts a member for failures_tolerated. The
-// connection alone is not enough.
+// counted is counts for the confirmed leader.
 func (p *planner) counted(name string) bool {
-	m, ok := p.connected(name)
-	return ok && (name == p.view.leader || m.Matched > 0 && m.Lag <= maxLag && !m.NeedsSnapshot)
+	return name == p.view.leader || counts(p.view.answer.Progress, name, p.identity(name))
 }
 
 // healthy is true if the leader and the member agree that the member can
-// confirm writes, now and in a moment. A pod that stops still answers for a
-// while, but it does not count. The operator may have no way to a foreign
-// member, so only the leader's word counts there.
+// confirm writes, now and in a moment. The pod is read after the answer, so it
+// tells more: a pod that is gone, that stops or that has not started since says
+// that the answer came from a server that ends. Only the leader's word counts
+// for a foreign member, because the operator may have no way to it.
 func (p *planner) healthy(name string) bool {
 	if !p.voter(name) && !p.learner(name) || !p.counted(name) {
 		return false
@@ -134,7 +150,7 @@ func (p *planner) healthy(name string) bool {
 		return true
 	}
 	pod := p.seen.Members[name].Pod
-	return (pod == nil || !pod.Deleting) && p.follows(p.view, name, p.identity(name))
+	return pod != nil && !pod.Deleting && pod.Started && p.follows(p.view, name, p.identity(name))
 }
 
 // able counts the healthy members.
@@ -151,6 +167,12 @@ func (p *planner) able(names []string) int {
 // quorumWith is true if the healthy members among voters are a majority.
 func (p *planner) quorumWith(voters []string) bool {
 	return len(voters) > 0 && p.able(voters) >= majority(len(voters))
+}
+
+// allows is true if the group can take a change to these voters. The change
+// itself needs a majority of the present voters too.
+func (p *planner) allows(next []string) bool {
+	return p.quorumWith(p.voters()) && p.quorumWith(next)
 }
 
 // voters returns the voters without some names, in a fixed order.
@@ -216,8 +238,8 @@ func (p *planner) down(name string) bool {
 }
 
 // sole is true if name is the only voter. Its stop is a short outage that
-// nothing can avoid. Without a leader the record decides, and only if no other
-// member can have a vote that nobody noted yet.
+// nothing can avoid. Without a leader the last known list decides, and only if
+// no other member can have a vote that nobody noted yet.
 func (p *planner) sole(name string) bool {
 	if p.view != nil {
 		return p.voter(name) && len(p.view.voters) == 1 && !p.view.joint
@@ -227,7 +249,7 @@ func (p *planner) sole(name string) bool {
 			return false
 		}
 	}
-	return p.rec.Members[name].Voter
+	return len(p.known) == 1 && has(p.known, name)
 }
 
 // lost is true if the only claim of a member is gone or has no volume.
@@ -292,10 +314,33 @@ func (p *planner) order(names []string) {
 // empty is true if the server of a voter runs without the data of the voter:
 // it has no group yet, or it came back with another identity.
 func (p *planner) empty(name string) bool {
-	s, identity := p.seen.Members[name].Server, p.identity(name)
+	s, identity, votes := p.seen.Members[name].Server, p.identity(name), p.voter(name)
 	if p.view == nil {
-		identity = p.rec.Members[name].Identity
+		if identity, votes = p.known[name]; !votes {
+			identity, votes = p.next[name]
+		}
 	}
-	return s != nil && (p.voter(name) || p.view == nil && p.rec.Members[name].Voter) &&
+	return s != nil && votes &&
 		(s.State == ServerWaiting || s.State == ServerJoining || s.Identity != "" && identity != "" && s.Identity != identity)
+}
+
+// recall returns the last known voters when nobody is confirmed as leader.
+// After the resource was made again the record knows none, but every member
+// has the list on its disk. The newest list counts.
+// During a change of the members the next voters count too.
+func (p *planner) recall() (voters, next map[string]string, told bool) {
+	voters = map[string]string{}
+	for name, m := range p.rec.Members {
+		if m.Voter {
+			voters[name] = m.Identity
+		}
+	}
+	newest := p.rec.Configuration
+	for _, name := range p.names {
+		s := p.seen.Members[name].Server
+		if s != nil && s.State == ServerMember && s.GroupID == p.rec.GroupID && s.Configuration > newest && len(s.Voters) > 0 {
+			voters, next, newest, told = identities(s.Voters), identities(s.Incoming), s.Configuration, true
+		}
+	}
+	return voters, next, told
 }

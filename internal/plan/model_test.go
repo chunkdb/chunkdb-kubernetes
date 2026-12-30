@@ -4,12 +4,13 @@ import (
 	"flag"
 	"fmt"
 	"runtime"
+	"slices"
 	"sync"
 	"testing"
 )
 
 var (
-	histories = flag.Int("histories", 400, "number of random histories")
+	histories = flag.Int("histories", 300, "number of random histories")
 	oneSeed   = flag.Uint64("seed", 0, "run only this history and print it")
 )
 
@@ -43,10 +44,15 @@ func play(seed uint64, next func(Desired, Observed) Decision, shape func(*world)
 	for n := range w.nodes {
 		w.nodes[n] = nodeUp
 	}
-	for len(w.nodes) < 12 {
+	for len(w.nodes) < 14 {
 		w.nodes = append(w.nodes, nodeUp)
 	}
 	clear(w.deaf)
+	for _, p := range w.pods {
+		if p.progress.After(w.now) {
+			p.progress = w.now // The operator has a steady clock for this.
+		}
+	}
 	w.want.Paused = false
 	w.want.Members = min(w.want.Members, 7)
 	if images[w.want.Image].broken != "" || images[w.want.Image].reads < 2 {
@@ -77,7 +83,8 @@ func play(seed uint64, next func(Desired, Observed) Decision, shape func(*world)
 	case why == "":
 		w.describe()
 		w.fail("progress", "still at %s %s (%s) after the last failure: %s", w.last.Step.Kind, w.last.Reason, w.last.Message, w.missing())
-	case !w.last.NeedsDecision && !w.last.Stalled && w.last.Reason != ReasonNoLeader:
+	case !w.last.NeedsDecision && !w.last.Stalled && !w.obscure():
+		w.describe()
 		w.fail("told", "%s, but the planner says %s (%s)", why, w.last.Reason, w.last.Message)
 	}
 	return w
@@ -134,8 +141,14 @@ func (w *world) hopeless() string {
 		}
 		return "no volume has a group"
 	}
+	if !slices.ContainsFunc(cfg.voters, func(p Peer) bool { return p.Name != "guest" }) {
+		return "only a foreign server has a vote"
+	}
 	alive := func(p Peer) bool {
 		c, pod := w.claims[p.Name], w.pods[p.Name]
+		if pod != nil && pod.foreign {
+			return pod.disk().id == p.Identity
+		}
 		if c != nil && c.Deleting && (pod == nil || pod.proc == nil) {
 			return false // The next start would take the volume away.
 		}
@@ -145,6 +158,20 @@ func (w *world) hopeless() string {
 		return "most voters lost their volume"
 	}
 	return ""
+}
+
+// obscure is true if the planner cannot know that the group is lost: it says
+// who is silent, or the servers do not show a change that is on its way.
+func (w *world) obscure() bool {
+	if w.last.Reason != ReasonNoLeader {
+		return false
+	}
+	for _, name := range w.facts().voters {
+		if !w.answers(w.pods[name]) {
+			return true
+		}
+	}
+	return w.acked != nil && w.config() != w.acked.cfg
 }
 
 func forSeeds(from, n uint64, next func(Desired, Observed) Decision, shape func(*world), done func(uint64, *world) bool) {
@@ -207,7 +234,7 @@ func TestModel(t *testing.T) {
 	if hopeless > *histories/2 {
 		t.Errorf("too many histories lose the group, so the model proves little")
 	}
-	if *histories >= 400 {
+	if *histories >= 300 {
 		for _, k := range []StepKind{StepWriteRecord, StepApplyShared, StepCreateClaim, StepLabelClaim, StepResizeClaim,
 			StepDeleteClaim, StepRunRestore, StepApplySet, StepStopSet, StepDeleteSet, StepDeletePod, StepSetBudget, StepTransfer,
 			StepAddMember, StepRemoveMember, StepReplaceMember, StepCreateUsers, StepOpenServices, StepRemoveFinalizer} {

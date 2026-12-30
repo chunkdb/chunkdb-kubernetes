@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"slices"
 	"testing"
+	"time"
 )
 
 // planted is a planner with one broken rule. It changes what the planner sees
@@ -22,6 +23,21 @@ func restoring(w *world) { w.want.RestoreFrom, w.keepJob = "backup", 100 }
 func fresh(w *world) { w.want.RestoreFrom = "" }
 
 func badImages(w *world) { w.want.Members, w.images = 5, []string{"crash"} }
+
+func foreign(w *world) { w.want.Members, w.guests, w.hidden = 3, 30, true }
+
+func silent(w *world) { w.want.Members, w.silent = 5, true }
+
+func former(w *world) { w.want.Members, w.jumps = 5, 20 }
+
+func slowClocks(w *world) {
+	w.want.Members, w.want.Soak = 3, 2*time.Hour
+	for i := range w.skew {
+		w.skew[i] = -3 * time.Hour
+	}
+}
+
+func wiping(w *world) { w.want.Members, w.wipes = 5, 20 }
 
 func deleting(w *world) { w.want.DeleteVolumes = true }
 
@@ -217,6 +233,84 @@ var faults = []planted{
 		}
 		return Next(want, seen)
 	}, restoring},
+	{"reads the pods before it asks the servers", "quorum", Next, func(w *world) { w.podsFirst = true }},
+	{"counts a server whose pod is gone or new", "quorum", func(want Desired, seen Observed) Decision {
+		return Next(want, change(seen, func(name string, m *Member) {
+			if m.Server == nil {
+				return
+			}
+			p := Pod{UID: "old", Process: ProcessRunning, Template: Template{Revision: want.Revision}}
+			if m.Pod != nil {
+				p = *m.Pod
+			}
+			if !p.Deleting {
+				p.Started = true
+			}
+			m.Pod = &p
+		}))
+	}, nil},
+	{"does not take the leader's word about a foreign voter", "progress", func(want Desired, seen Observed) Decision {
+		p := &planner{want: want, seen: seen, rec: seen.Record}
+		if d := Next(want, seen); seen.Record.GroupID == "" || p.sure() {
+			return d
+		}
+		return wait(ReasonNoLeader, "no majority confirms a leader")
+	}, foreign},
+	{"does not read the voters from an answer", "told", func(want Desired, seen Observed) Decision {
+		d := Next(want, seen)
+		if d.Reason == ReasonMajorityLost && len((&planner{want: want, seen: seen, rec: seen.Record}).noted()) == 0 {
+			return wait(ReasonNoLeader, "no majority confirms a leader")
+		}
+		return d
+	}, nil},
+	{"restarts a member whose node is silent", "silent-node", func(want Desired, seen Observed) Decision {
+		return Next(want, change(seen, func(_ string, m *Member) {
+			if m.Pod != nil && m.Pod.Process == ProcessUnknown {
+				p := *m.Pod
+				p.Process = ProcessRunning
+				m.Pod = &p
+			}
+		}))
+	}, silent},
+	{"believes the clock of a node", "soak", func(want Desired, seen Observed) Decision {
+		d := Next(want, seen)
+		r := d.Step.Record
+		if r == nil || r.Update == nil {
+			return d
+		}
+		notes := map[string]Soak{}
+		for name, s := range r.Update.Soak {
+			s.SeenAt = s.ReadySince
+			if s.SeenAt.After(seen.Now) {
+				s.SeenAt = seen.Now
+			}
+			notes[name] = s
+		}
+		u := *r.Update
+		u.Soak = notes
+		r.Update = &u
+		return d
+	}, slowClocks},
+	{"deletes an old volume while the group tolerates nothing", "last-copy", func(want Desired, seen Observed) Decision {
+		return early(want, seen, func(p *planner, _ string) bool { return p.tolerated() < 1 })
+	}, former},
+	{"deletes a volume whose notes name a voter", "last-copy", func(want Desired, seen Observed) Decision {
+		return early(want, seen, func(p *planner, identity string) bool { return p.listed(identity) })
+	}, former},
+	{"gives a vote although too few voters are healthy", "quorum", func(want Desired, seen Observed) Decision {
+		d := Next(want, seen)
+		p := &planner{want: want, seen: seen, rec: seen.Record}
+		if p.view = p.lead(); d.Reason != ReasonQuorumAtRisk || p.view == nil || p.view.joint || p.canGrow() {
+			return d
+		}
+		for _, name := range sorted(p.view.learn) {
+			d.Step = Step{Kind: StepRefresh}
+			if seen.Direct {
+				d.Step = p.statement(StepAddMember, name, "")
+			}
+		}
+		return d
+	}, func(w *world) { w.slow = 40 }},
 	{"counts a pod that is being deleted", "quorum", func(want Desired, seen Observed) Decision {
 		op := seen.Record.Operation
 		return Next(want, change(seen, func(name string, m *Member) {
@@ -268,7 +362,51 @@ var faults = []planted{
 			})
 			m.Server = &s
 		}))
-	}, nil},
+	}, wiping},
+}
+
+// sure is true if a majority of the voters confirms a leader itself.
+func (p *planner) sure() bool {
+	v := p.lead()
+	n := 0
+	if v == nil {
+		return false
+	}
+	for name, identity := range v.voters {
+		if p.follows(v, name, identity) {
+			n++
+		}
+	}
+	return n >= majority(len(v.voters))
+}
+
+// noted returns the voters in the record.
+func (p *planner) noted() []string {
+	var out []string
+	for name, m := range p.rec.Members {
+		if m.Voter {
+			out = append(out, name)
+		}
+	}
+	return out
+}
+
+// early deletes the volume of a former member in a case that has to wait.
+func early(want Desired, seen Observed, in func(*planner, string) bool) Decision {
+	d := Next(want, seen)
+	p := &planner{want: want, seen: seen, rec: seen.Record}
+	if p.view = p.lead(); p.view == nil || want.Deleted || d.Step.Kind.acts() {
+		return d
+	}
+	for name, m := range seen.Members {
+		if m.Claim != nil && !m.Claim.Deleting && p.expired(m.Claim) && m.Set == nil && !p.voter(name) && in(p, m.Claim.Labels.Identity) {
+			d.Step = Step{Kind: StepRefresh}
+			if seen.Direct {
+				d.Step = Step{Kind: StepDeleteClaim, Member: name, UID: m.Claim.UID}
+			}
+		}
+	}
+	return d
 }
 
 // spread gives the wanted settings to one more voter instead of waiting.

@@ -40,7 +40,8 @@ type Desired struct {
 // Release is a server version. The zero value means unknown.
 type Release struct{ Major, Minor, Patch int }
 
-// Observed is one observation of the cluster and of the group.
+// Observed is one observation of the cluster and of the group. The servers are
+// asked first and the objects are read after that. See Next.
 type Observed struct {
 	// Now must not jump. See Next.
 	Now time.Time
@@ -178,11 +179,13 @@ type Pod struct {
 	Process  Process
 	// Started and Ready are the results of the probes.
 	Started, Ready bool
-	// ReadySince is the last time when this pod became ready. It is zero if
-	// the pod never was, and it stays when the pod is not ready any more.
+	// ReadySince is the last time when this pod became ready, by the clock of
+	// its node. It is zero if the pod never was, and it stays when the pod is
+	// not ready any more.
 	ReadySince time.Time
-	// ProgressAt is the last time when the phase or the position of the
-	// server moved, or the start of the container.
+	// ProgressAt is the last time when the operator saw the phase or the
+	// position of the server move, or saw the container for the first time.
+	// It is a time of the operator's clock.
 	ProgressAt time.Time
 	Deleting   bool
 	// Evict is true if a drain wants the pod to leave and cannot make it.
@@ -319,8 +322,16 @@ type Update struct {
 	From, To string
 	// Reads is the newest log entry version that From reads.
 	Reads uint64
-	// SoakSince replaces the time of a pod that is in the future.
-	SoakSince time.Time
+	// Soak has the updated pods, by member name. The pause before the last
+	// member counts from here, because the clock of a node can be wrong.
+	Soak map[string]Soak
+}
+
+// Soak notes when the operator first saw a pod ready.
+type Soak struct {
+	PodUID     string
+	ReadySince time.Time
+	SeenAt     time.Time
 }
 
 // StepKind is a kind of step.

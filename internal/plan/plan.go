@@ -21,15 +21,23 @@ type planner struct {
 	rec   Record
 	names []string // every seen name that belongs to the operator
 	view  *view
+	// known are the last known voters if there is no view, and next are those
+	// that a change of the members makes. told is true if they come from a
+	// member and not from the record.
+	known, next map[string]string
+	told        bool
 }
 
 // Next names the next step for one observation. It does not change its
 // arguments. The caller runs the step, observes again and calls Next again.
 //
 // The caller keeps three rules that a pure function cannot keep.
-//   - Right before StepDeletePod, StepStopSet, StepTransfer and each change of
-//     the members it asks all servers again and calls Next with the fresh
-//     answers. It runs the step only if Next names the same one.
+//   - It asks the servers first and reads the objects after that, never the
+//     other way round. A server still answers while its pod is being deleted,
+//     so an older look at the pods would count a voter that is about to stop.
+//     It looks once more in this order right before StepDeletePod, StepStopSet,
+//     StepTransfer and each change of the members, and runs the step only if
+//     Next names the same one.
 //   - Every change of an object carries the version that was observed.
 //   - Observed.Now does not jump. The caller compares it with the clock of the
 //     API server and with its own steady clock. If they differ by more than
@@ -43,9 +51,11 @@ func Next(want Desired, seen Observed) Decision {
 		}
 	}
 	p.order(p.names)
-	p.view = p.lead()
+	if p.view = p.lead(); p.view == nil {
+		p.known, p.next, p.told = p.recall()
+	}
 
-	d := p.next()
+	d := p.decide()
 	d.Warnings = p.warnings()
 	if r := seen.Refusal; r.Text != "" && r.Kind == d.Step.Kind && r.Member == d.Step.Member {
 		d.Message += "; the server refused the last attempt: " + r.Text
@@ -58,7 +68,7 @@ func Next(want Desired, seen Observed) Decision {
 	return d
 }
 
-func (p *planner) next() Decision {
+func (p *planner) decide() Decision {
 	switch {
 	case !p.seen.Lease:
 		return wait(ReasonNoLease, "the operator holds no fresh lease")
@@ -164,7 +174,7 @@ func (p *planner) reads() (Decision, bool) {
 	for _, name := range p.names {
 		m := p.seen.Members[name]
 		if m.Pod != nil && m.Pod.Template.Image == p.want.Image && (m.Server != nil || !m.Pod.ReadySince.IsZero()) &&
-			(p.voter(name) || p.view == nil && p.rec.Members[name].Voter) {
+			(p.voter(name) || p.view == nil && has(p.known, name)) {
 			// A voter runs this image, so the log uses nothing that is newer.
 			return Decision{}, true
 		}
@@ -239,10 +249,8 @@ func (p *planner) members() []string {
 		return p.voters()
 	}
 	var out []string
-	for name, m := range p.rec.Members {
-		if m.Voter {
-			out = append(out, name)
-		}
+	for name := range p.known {
+		out = append(out, name)
 	}
 	p.order(out)
 	return out

@@ -158,7 +158,7 @@ func (w *world) byID(id string) *proc {
 }
 
 func (w *world) reach(a, b *proc) bool {
-	return a == b || w.nodes[a.pod.node] == nodeUp && w.nodes[b.pod.node] == nodeUp
+	return a == b || w.talks(a.pod.node) && w.talks(b.pod.node)
 }
 
 // inTouch counts the members that a leader can reach in its term.
@@ -363,7 +363,7 @@ func (w *world) talk(calm bool) {
 		}
 	}
 	w.append(l, l.disk.last.cfg, l.disk.last.version)
-	w.replicate(l, func(*proc) bool { return !calm && w.chance(15) })
+	w.replicate(l, func(*proc) bool { return !calm && w.chance(w.slow) })
 	w.advance(l)
 	if l.disk.commit != nil && l.disk.commit.cfg == l.disk.last.cfg && len(l.disk.last.cfg.incoming) > 0 &&
 		(calm || !w.long || w.chance(40)) {
@@ -411,7 +411,7 @@ func (w *world) admit(l *proc) {
 func (w *world) meet() {
 	for _, p := range w.procs() {
 		start := p.pod.template.Start
-		if p.disk.group != "" || w.nodes[p.pod.node] != nodeUp {
+		if p.disk.group != "" || !w.talks(p.pod.node) {
 			continue
 		}
 		group, all := "", true
@@ -534,7 +534,7 @@ func (p *proc) answer() *Server {
 // refusal of the server.
 func (w *world) statement(s Step) error {
 	pod := w.pods[s.Leader]
-	if pod == nil || pod.proc == nil || !w.answers(pod) {
+	if pod == nil || pod.proc == nil || !w.answers(pod) && !w.byHand {
 		return fmt.Errorf("no connection to %s", s.Leader)
 	}
 	l := pod.proc

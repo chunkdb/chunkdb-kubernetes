@@ -12,7 +12,7 @@ func (p *planner) begin() Decision {
 		return wait(ReasonOldObjects, "a restore job of an earlier resource still runs")
 	}
 	var claims, alive, grouped []string
-	gone := true
+	gone, same := true, true
 	next := 0
 	for _, name := range p.names {
 		m := p.seen.Members[name]
@@ -28,6 +28,7 @@ func (p *planner) begin() Decision {
 		gone = false
 		if m.Claim.Labels.GroupID != "" {
 			grouped = append(grouped, name)
+			same = same && m.Claim.Labels.RestoredFrom == p.want.RestoreFrom
 		}
 		if m.Claim.Labels.RetiredAt.IsZero() {
 			alive = append(alive, name)
@@ -52,9 +53,11 @@ func (p *planner) begin() Decision {
 	if gone {
 		return wait(ReasonOldObjects, "volumes of an earlier group are being deleted: %s", list(claims))
 	}
-	if p.want.RestoreFrom != "" && len(grouped) > 0 {
-		return decide(ReasonVolumesExist, "a restore makes a new group, but these claims belong to one: %s; "+
-			"use another name or delete these claims, or take restoreFrom away to go on with that group", list(grouped))
+	if p.want.RestoreFrom != "" && len(grouped) > 0 && !same {
+		// Claims of a group that began with this backup are the result of this
+		// restore, so the planner goes on with them.
+		return decide(ReasonVolumesExist, "a restore makes a new group, but these claims belong to another one: %s; "+
+			"use another name or delete these claims for the restore, or make the resource again without restoreFrom to go on with that group", list(grouped))
 	}
 	if len(alive) == 0 {
 		return decide(ReasonMajorityLost, "only volumes of former members are left; use another name or delete these claims: %s", list(claims))

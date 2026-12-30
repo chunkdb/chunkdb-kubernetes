@@ -1,6 +1,9 @@
 package plan
 
-import "slices"
+import (
+	"slices"
+	"time"
+)
 
 // choose picks the next work when none is in progress.
 func (p *planner) choose() Decision {
@@ -99,10 +102,9 @@ func (p *planner) pending() []string {
 	return out
 }
 
-// canGrow is true if one more healthy voter gives a majority.
-func (p *planner) canGrow() bool {
-	return p.able(p.voters())+1 >= majority(len(p.view.voters)+1)
-}
+// canGrow is true if the group can take one more healthy voter. A majority of
+// the present voters and the new one are a majority of the next voters.
+func (p *planner) canGrow() bool { return p.quorumWith(p.voters()) }
 
 // sweep takes away members that the group does not list and nobody needs.
 func (p *planner) sweep() (Decision, bool) {
@@ -210,7 +212,7 @@ func (p *planner) shrink() Decision {
 	}
 	slices.SortStableFunc(names, func(a, b string) int { return rank(a) - rank(b) })
 	for _, name := range names {
-		if p.quorumWith(p.voters(name)) {
+		if p.allows(p.voters(name)) {
 			return p.start(Operation{Kind: OperationShrink, Target: name})
 		}
 	}
@@ -228,7 +230,7 @@ func (p *planner) leave(op Operation) Decision {
 	if len(p.view.voters) <= p.want.Members {
 		return p.finish("%s stays", name)
 	}
-	if !p.quorumWith(p.voters(name)) {
+	if !p.allows(p.voters(name)) {
 		return p.finish("%s cannot leave now", name)
 	}
 	return p.takeOut(op)
@@ -265,14 +267,12 @@ func (p *planner) silence(name string) (Decision, bool) {
 }
 
 // handOver moves the leadership away from the target. It prefers a healthy
-// voter that already has the wanted settings.
+// voter that already has the wanted settings. A foreign member never gets the
+// leadership.
 func (p *planner) handOver(op Operation) Decision {
 	best := ""
 	better := func(a, b string) bool {
 		if x, y := p.unfit(a), p.unfit(b); x != y {
-			return y
-		}
-		if x, y := p.number(a) < 0, p.number(b) < 0; x != y {
 			return y
 		}
 		if x, y := p.outdated(a), p.outdated(b); x != y {
@@ -282,10 +282,23 @@ func (p *planner) handOver(op Operation) Decision {
 		y, _ := p.connected(b)
 		return x.Lag < y.Lag
 	}
+	foreign := ""
 	for _, name := range p.voters(op.Target) {
-		if p.healthy(name) && (best == "" || better(name, best)) {
+		switch {
+		case !p.healthy(name):
+		case p.number(name) < 0:
+			foreign = name
+		case best == "" || better(name, best):
 			best = name
 		}
+	}
+	if best == "" && p.othersUnfit(op.Target) {
+		return p.finish("nobody can take over from %s until another voter has its successor", op.Target)
+	}
+	if best == "" && foreign != "" {
+		// The operator can lose the way to the group behind a foreign leader.
+		return decide(ReasonForeignMember, "%s leads and only %s could take over, which the operator does not manage; take %s out",
+			op.Target, foreign, foreign)
 	}
 	if best == "" {
 		return p.risk("%s leads and nobody can take over", op.Target)
@@ -328,7 +341,7 @@ func (p *planner) replace(op Operation) Decision {
 	}
 	if p.voter(name) {
 		// The successor has a vote of its own, so the old one just leaves.
-		if !p.quorumWith(p.voters(old)) {
+		if !p.allows(p.voters(old)) {
 			// Another voter has failed meanwhile, and it may need a successor first.
 			return p.finish("%s cannot leave now", old)
 		}
@@ -347,7 +360,7 @@ func (p *planner) replace(op Operation) Decision {
 	case p.sole(old):
 		// Nobody else can lead, so both vote for a moment.
 		return act(p.statement(StepAddMember, name, ""), "give %s its vote", name)
-	case !p.quorumWith(append(p.voters(old), name)):
+	case !p.allows(append(p.voters(old), name)):
 		return p.risk("%s cannot take over from %s now", name, old)
 	case old == p.view.leader:
 		return p.handOver(op)
@@ -369,7 +382,7 @@ func (p *planner) renew() (Decision, bool) {
 		if m.Set == nil || m.Set.Deleting || !p.intact(name) {
 			continue
 		}
-		if m.Pod != nil && m.Pod.Evict && !m.Pod.Ready && !m.Pod.Deleting && !p.outdated(name) && p.mayStop(name) {
+		if m.Pod != nil && m.Pod.Evict && !m.Pod.Ready && !m.Pod.Deleting && !p.outdated(name) && !p.unreachable(name) && p.mayStop(name) {
 			return p.start(Operation{Kind: OperationRestart, Target: name, PodUID: m.Pod.UID}), true
 		}
 		if p.outdated(name) {
@@ -404,10 +417,8 @@ func (p *planner) renew() (Decision, bool) {
 		return 2
 	}
 	slices.SortStableFunc(names, func(a, b string) int { return rank(a) - rank(b) })
-	if len(names) == 1 && !p.down(names[0]) {
-		if d, ok := p.soak(names[0]); ok {
-			return d, true
-		}
+	if d, ok := p.soak(names[0]); ok {
+		return d, true
 	}
 	for _, name := range names {
 		if p.mayStop(name) {
@@ -417,39 +428,55 @@ func (p *planner) renew() (Decision, bool) {
 	return p.risk("no member can restart now"), true
 }
 
+// unreachable is true if the node of a member does not report. Its server can
+// still be healthy, but nobody can stop the pod and start it again.
 func (p *planner) unreachable(name string) bool {
 	pod := p.seen.Members[name].Pod
-	return pod != nil && pod.Process == ProcessUnknown && !p.healthy(name)
+	return pod != nil && pod.Process == ProcessUnknown
 }
 
-// soak holds the last member of an upgrade back for a while. A pod that says
-// it became ready in the future has a wrong clock, so its pause counts from the
-// moment when the operator saw it first.
+// soak holds a member back for a while if it is the last one of an upgrade and
+// still works. The pause counts from the moment when the operator first saw the
+// updated pods as they are now, by its own clock. A pod that starts again
+// begins it anew.
 func (p *planner) soak(last string) (Decision, bool) {
 	pod := p.seen.Members[last].Pod
-	if pod == nil || pod.Template.Image == p.want.Image || p.want.Soak <= 0 {
+	if pod == nil || pod.Template.Image == p.want.Image || p.want.Soak <= 0 || p.down(last) {
 		return Decision{}, false
 	}
+	next := Update{From: pod.Template.Image, To: p.want.Image}
+	if p.rec.Update != nil {
+		next = *p.rec.Update
+	}
+	seen := map[string]Soak{}
+	var newest time.Time
+	noted := true
 	for _, name := range p.voters(last) {
-		m := p.seen.Members[name]
-		if m.Pod == nil || m.Pod.Template.Image != p.want.Image {
+		pod := p.seen.Members[name].Pod
+		switch {
+		case pod == nil || pod.Template.Image != p.want.Image && p.unreachable(name):
 			continue
+		case pod.Template.Image != p.want.Image:
+			return Decision{}, false // It is not the last one.
 		}
-		since := m.Pod.ReadySince
-		if since.After(p.seen.Now) {
-			if p.rec.Update == nil {
-				p.rec.Update = &Update{From: pod.Template.Image, To: p.want.Image}
-			}
-			u := p.rec.Update
-			if u.SoakSince.IsZero() || u.SoakSince.After(p.seen.Now) {
-				p.soaking(p.seen.Now)
-				return p.write("the pause before %s begins", last), true
-			}
-			since = u.SoakSince
+		s, ok := next.Soak[name]
+		if !ok || s.PodUID != pod.UID || !s.ReadySince.Equal(pod.ReadySince) || s.SeenAt.After(p.seen.Now) {
+			s, noted = Soak{PodUID: pod.UID, ReadySince: pod.ReadySince, SeenAt: p.seen.Now}, false
 		}
-		if since.IsZero() || p.seen.Now.Sub(since) < p.want.Soak {
-			return wait(ReasonSoak, "%s changes last, after a pause of %s", last, p.want.Soak), true
+		seen[name] = s
+		if s.SeenAt.After(newest) {
+			newest = s.SeenAt
 		}
+	}
+	switch {
+	case len(seen) == 0:
+		return Decision{}, false
+	case !noted:
+		next.Soak = seen
+		p.rec.Update = &next
+		return p.write("the pause before %s begins", last), true
+	case p.seen.Now.Sub(newest) < p.want.Soak:
+		return wait(ReasonSoak, "%s changes last, after a pause of %s", last, p.want.Soak), true
 	}
 	return Decision{}, false
 }
@@ -488,8 +515,12 @@ func (p *planner) restart(op Operation) Decision {
 	stop := m.Pod != nil && !m.Pod.Deleting &&
 		(m.Pod.Template.Revision != use.revision || m.Pod.UID == op.PodUID)
 	if stop {
-		if !p.mayStop(name) {
+		if !p.mayStop(name) || p.unreachable(name) {
 			return p.finish("%s cannot restart now", name)
+		}
+		if _, pause := p.soak(name); pause {
+			p.rec.Update = p.seen.Record.Update
+			return p.finish("the pause before %s begins again", name)
 		}
 		if name == p.view.leader && !p.sole(name) {
 			return p.handOver(op)

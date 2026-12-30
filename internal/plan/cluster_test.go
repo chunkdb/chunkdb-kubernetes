@@ -19,7 +19,15 @@ const (
 	// nodeCut runs its servers, but nobody can reach them.
 	nodeCut
 	nodeDead
+	// nodeSilent has a kubelet that does nothing and reports nothing. Its
+	// servers work and answer.
+	nodeSilent
 )
+
+// talks is true if the servers of a node reach the others.
+func (w *world) talks(node int) bool {
+	return node >= 0 && (w.nodes[node] == nodeUp || w.nodes[node] == nodeSilent)
+}
 
 type simPod struct {
 	uid, name, claim     string
@@ -29,8 +37,12 @@ type simPod struct {
 	grace                int // rounds that the server still works after its pod was deleted
 	started, ready, hung bool
 	readySince, progress time.Time
+	readyAt              time.Duration // when it became ready, on a clock that never jumps
+	foreign              bool          // a server that a person started somewhere else
 	proc                 *proc
 }
+
+func (p *simPod) disk() *disk { return p.proc.disk }
 
 type snapshot struct {
 	want     Desired
@@ -49,24 +61,33 @@ type world struct {
 	now  time.Time
 	want Desired
 
-	exists   bool
-	rec      Record
-	versions map[string]int
-	claims   map[string]*Claim
-	sets     map[string]*Set
-	pods     map[string]*simPod
-	replace  map[string]bool
-	budget   int
-	shared   bool
-	users    bool
-	services bool
-	job      Job
-	refusal  Refusal
-	long     bool     // changes of the members take their time
-	images   []string // what people choose from
-	keepJob  int      // how often a restore job outlives its resource, in percent
-	nodes    []nodeState
-	deaf     map[string]bool // members that only the operator cannot reach
+	exists               bool
+	rec                  Record
+	versions             map[string]int
+	claims               map[string]*Claim
+	sets                 map[string]*Set
+	pods                 map[string]*simPod
+	replace              map[string]bool
+	budget               int
+	shared               bool
+	users                bool
+	services             bool
+	job                  Job
+	refusal              Refusal
+	long                 bool            // changes of the members take their time
+	images               []string        // what people choose from
+	keepJob              int             // how often a restore job outlives its resource, in percent
+	slow                 int             // how often a member misses a round, in percent
+	passed               time.Duration   // the time that really passed
+	skew                 []time.Duration // how far the clock of each node is off
+	byHand               bool            // a person runs the statement and reaches every server
+	plain                bool            // the next resource has no restoreFrom
+	guests, jumps, wipes int             // how much more often a guest or eight days come, in percent of the disturbances
+	silent               bool            // every node that fails only loses its kubelet
+	hidden               bool            // the operator has no way to foreign members
+	podsFirst            bool            // the operator reads the pods before it asks the servers
+	nodes                []nodeState
+	deaf                 map[string]bool // members that only the operator cannot reach
 
 	disks map[string]*disk
 	acked *entry
@@ -93,11 +114,14 @@ func newWorld(seed uint64, next func(Desired, Observed) Decision) *world {
 		versions: map[string]int{}, claims: map[string]*Claim{}, sets: map[string]*Set{},
 		pods: map[string]*simPod{}, replace: map[string]bool{}, deaf: map[string]bool{},
 		disks: map[string]*disk{}, served: map[string]string{}, hurt: map[string]bool{},
-		steps: map[StepKind]int{}, reasons: map[Reason]int{}, exists: true, keepJob: 50,
+		steps: map[StepKind]int{}, reasons: map[Reason]int{}, exists: true, keepJob: 50, slow: 15,
 		images: []string{"v1", "v2", "v3", "v3", "crash", "hang"},
 	}
-	w.mild, w.long = w.chance(60), w.chance(50)
+	w.mild, w.long, w.hidden = w.chance(60), w.chance(50), w.chance(70)
 	w.nodes = make([]nodeState, 5+w.rnd.IntN(5))
+	for range 20 {
+		w.skew = append(w.skew, time.Duration(w.rnd.IntN(31)-15)*minute)
+	}
 	w.want = Desired{Group: "world", Members: []int{1, 3, 3, 3, 5}[w.rnd.IntN(5)], StorageClass: "a", StorageSize: 10,
 		Soak: 10 * minute, DeleteVolumes: w.chance(20)}
 	w.setImage([]string{"v1", "v2"}[w.rnd.IntN(2)])
@@ -140,13 +164,20 @@ func (w *world) pick(names []string) string {
 
 // answers is true if the operator can talk to the server of a pod.
 func (w *world) answers(p *simPod) bool {
-	return p != nil && p.proc != nil && p.node >= 0 && w.nodes[p.node] == nodeUp && !w.deaf[p.name]
+	return p != nil && p.proc != nil && w.talks(p.node) && !w.deaf[p.name] && !(p.foreign && w.hidden)
 }
 
 // kubelets moves pods and volumes one step on.
 func (w *world) kubelets() {
 	for _, name := range sorted(w.pods) {
 		p := w.pods[name]
+		if p.foreign {
+			if p.disk().removed {
+				delete(w.pods, name)
+				delete(w.disks, p.claim)
+			}
+			continue
+		}
 		up := p.node < 0 || w.nodes[p.node] == nodeUp
 		c := w.claims[name]
 		if set := w.sets[name]; set == nil || set.Stopped {
@@ -181,7 +212,7 @@ func (w *world) kubelets() {
 	}
 	for _, name := range sorted(w.pods) {
 		p, c := w.pods[name], w.claims[name]
-		if p.deleting || c == nil || c.Lost {
+		if p.foreign || p.deleting || c == nil || c.Lost {
 			continue
 		}
 		if p.node < 0 {
@@ -227,12 +258,12 @@ func (w *world) probes() {
 	for _, name := range sorted(w.pods) {
 		p := w.pods[name]
 		ready := false
-		if p.proc != nil && w.nodes[p.node] == nodeUp && l != nil && w.reach(l, p.proc) && p.proc.disk.member() &&
+		if p.proc != nil && w.talks(p.node) && l != nil && w.reach(l, p.proc) && p.proc.disk.member() &&
 			l.disk.last.cfg.lists(p.proc.disk.id) && p.proc.leader == l.name {
 			ready = l.disk.last.at()-p.proc.disk.last.at() <= 2
 		}
 		if ready && !p.ready {
-			p.readySince, p.progress = w.now, w.now
+			p.readySince, p.progress, p.readyAt = w.now.Add(w.skew[p.node%len(w.skew)]), w.now, w.passed
 		}
 		p.started, p.ready = p.started && p.proc != nil || ready, ready
 	}
@@ -257,6 +288,12 @@ func (w *world) observe() snapshot {
 		}
 	}
 	for name := range names {
+		if p := w.pods[name]; p != nil && p.foreign {
+			if w.answers(p) {
+				o.Members[name] = Member{Server: p.proc.answer()}
+			}
+			continue
+		}
 		m := Member{Replace: w.replace[name]}
 		if c := w.claims[name]; c != nil {
 			v := *c
@@ -315,8 +352,55 @@ func (w *world) mix(from []snapshot) snapshot {
 	return out
 }
 
-// operator runs one step of the operator. The operator can stop at any
-// point, and the world can change between the observation and the action.
+// look reads everything directly, in the order that Next asks for: first the
+// answers of the servers, then the objects. It returns what the operator sees
+// and the moments between which something happened.
+func (w *world) look(calm bool) (seen snapshot, window []snapshot) {
+	first := w.observe()
+	window = []snapshot{first}
+	switch {
+	case calm:
+	case w.chance(10):
+		// A pod stops meanwhile. The operator can see this, so no excuse.
+		if name := w.pick(sorted(w.sets)); w.pods[name] != nil {
+			w.log("the pod of %s is deleted during the look", name)
+			w.stop(w.pods[name])
+			if w.chance(50) {
+				w.kubelets()
+			}
+		}
+		window = nil
+	case w.chance(10):
+		// Something else happens, such as a node that fails. Nobody can see
+		// that in time, so a step is wrong only if it was wrong before too.
+		w.disturb()
+	default:
+		window = nil
+	}
+	second := w.observe()
+	window = append(window, second)
+	answers, objects := first, second
+	if w.podsFirst {
+		answers, objects = second, first
+	}
+	seen = objects
+	members := map[string]Member{}
+	for name, m := range objects.seen.Members {
+		m.Server = answers.seen.Members[name].Server
+		if m != (Member{}) {
+			members[name] = m
+		}
+	}
+	for name, m := range answers.seen.Members {
+		if _, ok := objects.seen.Members[name]; !ok && m.Server != nil {
+			members[name] = Member{Server: m.Server}
+		}
+	}
+	seen.seen.Members, seen.seen.Direct = members, true
+	return seen, window
+}
+
+// operator runs one step of the operator, which can stop at any point.
 func (w *world) operator(calm bool) {
 	if !w.exists {
 		return
@@ -336,27 +420,24 @@ func (w *world) operator(calm bool) {
 		}
 		return
 	}
-	window := []snapshot{w.observe()}
-	if !calm && w.chance(15) {
-		w.disturb()
-		window = append(window, w.observe())
-	}
-	seen = w.mix(window)
-	seen.seen.Direct = true
+	seen, window := w.look(calm)
 	d = w.ask(seen)
 	if !d.Step.Kind.acts() {
 		return
 	}
-	w.judge(d.Step, window)
 	switch {
 	case calm:
+		w.judge(d.Step, window)
 		w.run(d.Step, seen.versions)
 	case w.chance(5):
 		w.log("the operator stops before the step")
+	case w.chance(5):
+		// The request is on its way for a while. Only what the versions, the
+		// UIDs and the server refuse can protect the group then.
+		w.disturb()
+		w.run(d.Step, seen.versions)
 	default:
-		if w.chance(10) {
-			w.disturb()
-		}
+		w.judge(d.Step, window)
 		w.run(d.Step, seen.versions)
 		if w.chance(15) {
 			w.log("the operator repeats the step")
@@ -392,7 +473,12 @@ func (w *world) run(s Step, seen map[string]int) {
 	case StepWriteRecord:
 		if fresh("resource") {
 			w.rec = *s.Record
-			if b := w.rec.Bootstrap; b != nil && b.Mode != BootstrapAdopt && len(w.disks) == 0 {
+			if b := w.rec.Bootstrap; b != nil && b.Mode != BootstrapAdopt && len(w.claims) == 0 {
+				// A foreign server of the old group is no part of the new one.
+				if g := w.pods["guest"]; g != nil {
+					delete(w.disks, g.claim)
+					delete(w.pods, "guest")
+				}
 				w.served, w.users, w.replace = map[string]string{}, false, map[string]bool{}
 				w.acked = nil
 			}
@@ -503,6 +589,13 @@ type facts struct {
 	promised         map[string]bool   // voters with a learner of the same name
 	recorded         map[string]bool   // claim UIDs in the record
 	bad              map[string]string // revision to a voter that cannot run it
+	silent           map[string]bool   // members whose kubelet does nothing
+	foreign          map[string]bool
+	image            map[string]string // the image of each pod
+	readyAt          map[string]time.Duration
+	passed, soak     time.Duration
+	wanted           string
+	tolerated        int
 	revision         map[string]string // the revision of each set
 }
 
@@ -525,7 +618,13 @@ func (w *world) config() *config {
 func (w *world) facts() facts {
 	f := facts{up: map[string]bool{}, healthy: map[string]bool{}, claim: map[string]Claim{}, identity: map[string]string{},
 		identityOf: map[string]string{}, hurt: sorted(w.hurt), budget: w.budget, groups: map[string]string{},
-		promised: map[string]bool{}, deleted: w.want.Deleted, recorded: map[string]bool{}, bad: map[string]string{}, revision: map[string]string{}}
+		promised: map[string]bool{}, deleted: w.want.Deleted, recorded: map[string]bool{}, bad: map[string]string{}, revision: map[string]string{},
+		silent: map[string]bool{}, foreign: map[string]bool{}, image: map[string]string{}, readyAt: map[string]time.Duration{},
+		passed: w.passed, soak: w.want.Soak, wanted: w.want.Image}
+	for name, p := range w.pods {
+		f.silent[name] = p.node >= 0 && w.nodes[p.node] == nodeSilent
+		f.foreign[name], f.image[name], f.readyAt[name] = p.foreign, p.template.Image, p.readyAt
+	}
 	for _, m := range w.rec.Members {
 		f.recorded[m.ClaimUID] = true
 	}
@@ -574,7 +673,7 @@ func (w *world) facts() facts {
 			f.bad[o.template.Revision] = peer.Name
 		}
 		p := w.byID(peer.Identity)
-		if p == nil || w.nodes[p.pod.node] != nodeUp || !p.disk.member() || p.pod.deleting {
+		if p == nil || !w.talks(p.pod.node) || !p.disk.member() || p.pod.deleting {
 			continue
 		}
 		if l == nil && !p.pod.started && w.now.Sub(p.pod.progress) >= patience {
@@ -583,12 +682,17 @@ func (w *world) facts() facts {
 		f.up[peer.Name] = true
 		f.healthy[peer.Name] = l != nil && (p == l || p.leader == l.name && l.disk.last.at()-p.disk.last.at() <= 1)
 	}
+	for _, name := range f.voters {
+		if f.healthy[name] {
+			f.tolerated++
+		}
+	}
+	f.tolerated -= majority(len(f.voters))
 	return f
 }
 
-// judge compares a step with the truth. The operator reads one thing after
-// another, so a step is wrong only if it is wrong in every moment of the
-// window.
+// judge compares a step with the truth at the moment when it is carried out,
+// and with the moment before if something happened that nobody could see.
 func (w *world) judge(s Step, window []snapshot) {
 	wrong := map[string]int{}
 	text := map[string]string{}
@@ -639,7 +743,13 @@ func (f facts) check(s Step) map[string]string {
 			if f.leader == s.Member {
 				out["leader"] = "it leads and did not hand over"
 			}
-			if f.up[s.Member] && f.budget < len(f.voters) {
+			managed := 0
+			for _, name := range f.voters {
+				if !f.foreign[name] {
+					managed++
+				}
+			}
+			if f.up[s.Member] && f.budget < managed {
 				out["budget"] = "a drain could stop another voter at the same time"
 			}
 			for _, other := range f.hurt {
@@ -647,6 +757,31 @@ func (f facts) check(s Step) map[string]string {
 					out["one-disruption"] = other + " is not back yet"
 				}
 			}
+		}
+	}
+	if s.Kind == StepDeletePod && voter && f.healthy[s.Member] && !f.deleted {
+		if f.silent[s.Member] {
+			out["silent-node"] = "nobody stops this pod, and the work waits for it"
+		}
+		last, updated := f.image[s.Member] != f.wanted, 0
+		early := ""
+		for _, name := range f.voters {
+			if name == s.Member || f.foreign[name] {
+				continue
+			}
+			last = last && f.image[name] == f.wanted
+			updated++
+			if f.passed-f.readyAt[name] < f.soak {
+				early = name
+			}
+		}
+		if last && updated > 0 && early != "" {
+			out["soak"] = early + " has just become ready"
+		}
+	}
+	if s.Kind == StepAddMember && !f.pending && !f.promised[s.Member] && slices.Contains(sorted(f.identity), s.Member) && !slices.Contains(f.voters, s.Member) {
+		if next := append(slices.Clone(f.voters), s.Member); count(next, f.healthy, "") < majority(len(next)) {
+			out["quorum"] = "one more voter gives no majority"
 		}
 	}
 	// The server refuses a second change of the members, and REMOVE takes a
@@ -679,6 +814,14 @@ func (f facts) check(s Step) map[string]string {
 		} else if c.Labels.RetiredAt.IsZero() {
 			out["last-copy"] = "nobody noted that the member left"
 		}
+		for name, listed := range f.identity {
+			if listed == c.Labels.Identity {
+				out["last-copy"] = "its notes say that it belongs to " + name
+			}
+		}
+		if f.tolerated < 1 {
+			out["last-copy"] = "the group tolerates no failure"
+		}
 	}
 	if s.Kind == StepApplySet && voter && f.revision[s.Member] != "" && f.revision[s.Member] != s.Template.Revision {
 		if other := f.bad[s.Template.Revision]; other != "" && other != s.Member {
@@ -695,8 +838,7 @@ func (f facts) check(s Step) map[string]string {
 
 // disturb lets one thing go wrong, or one person act.
 func (w *world) disturb() {
-	names := sorted(w.pods)
-	name := w.pick(names)
+	name := w.pick(slices.DeleteFunc(sorted(w.pods), func(name string) bool { return w.pods[name].foreign }))
 	settled := true
 	f := w.facts()
 	for _, v := range f.voters {
@@ -704,11 +846,37 @@ func (w *world) disturb() {
 	}
 	// In a mild history a failure waits until the group is whole.
 	hit := name != "" && (!w.mild || settled && len(f.voters) > 2 && len(w.hurt) == 0 && len(f.incoming) == 0)
+	if w.wipes > 0 && w.chance(w.wipes) {
+		// Somebody wipes a disk and lets the server take its own vote back.
+		if l := w.leader(); hit && w.pods[name].proc != nil && l != nil && l.name != name {
+			w.log("the disk of %s is wiped", name)
+			w.disks[w.claims[name].UID] = &disk{wiped: true}
+			w.pods[name].proc.disk = w.disks[w.claims[name].UID]
+			w.replace[name] = w.chance(50)
+			w.talk(false)
+		}
+		if f = w.facts(); f.leader != "" {
+			w.person(f)
+		}
+		return
+	}
+	if w.guests > 0 && w.chance(w.guests) {
+		w.guest()
+		return
+	}
+	if w.jumps > 0 && w.chance(w.jumps) {
+		w.now, w.passed = w.now.Add(8*24*time.Hour), w.passed+8*24*time.Hour
+		w.relabel(f)
+		return
+	}
 	switch n := w.rnd.IntN(100); {
 	case n < 8:
 		if hit {
 			if node := w.pods[name].node; node >= 0 {
-				w.nodes[node] = []nodeState{nodeCut, nodeDead}[w.rnd.IntN(2)]
+				w.nodes[node] = []nodeState{nodeCut, nodeDead, nodeSilent}[w.rnd.IntN(3)]
+				if w.silent {
+					w.nodes[node] = nodeSilent
+				}
 				w.log("node %d of %s fails (%d)", node, name, w.nodes[node])
 				w.kubelets()
 			}
@@ -791,7 +959,7 @@ func (w *world) disturb() {
 		if w.chance(30) {
 			w.now = w.now.Add(-3 * time.Hour)
 		} else {
-			w.now = w.now.Add(8 * 24 * time.Hour)
+			w.now, w.passed = w.now.Add(8*24*time.Hour), w.passed+8*24*time.Hour
 		}
 	case n < 87:
 		if l := w.leader(); l != nil {
@@ -806,10 +974,42 @@ func (w *world) disturb() {
 				w.settle(l)
 			}
 		}
+	case n < 89:
+		w.relabel(f)
+	case n < 91:
+		w.guest()
 	default:
 		w.talk(false)
 		w.probes()
 	}
+}
+
+// relabel is a person who writes the identity of a voter on the volume of a
+// former member.
+func (w *world) relabel(f facts) {
+	for _, name := range sorted(w.claims) {
+		if c := w.claims[name]; !c.Labels.RetiredAt.IsZero() && len(f.voters) > 0 {
+			c.Labels.Identity = f.identity[w.pick(f.voters)]
+			w.versions["claim/"+name]++
+			w.log("somebody writes %s on the volume of %s", c.Labels.Identity, name)
+			return
+		}
+	}
+}
+
+// guest is a person who starts a server of the group outside the cluster.
+func (w *world) guest() {
+	l := w.leader()
+	if l == nil || w.pods["guest"] != nil || len(l.disk.last.cfg.voters) < 3 {
+		return
+	}
+	w.log("somebody starts the server guest")
+	w.nodes = append(w.nodes, nodeUp)
+	p := &simPod{uid: w.id("pod"), name: "guest", node: len(w.nodes) - 1, claim: w.id("disk"), foreign: true, started: true,
+		template: Template{Image: "v3", Start: Start{Peers: []string{l.name, "guest"}}}, progress: w.now}
+	d := &disk{}
+	w.pods["guest"], w.disks[p.claim] = p, d
+	p.proc = &proc{name: "guest", pod: p, disk: d}
 }
 
 // heal repairs one failure.
@@ -847,10 +1047,17 @@ func (w *world) person(f facts) {
 			s.Kind, s.Member, s.To = StepReplaceMember, voter, ""
 		}
 	}
+	w.hand(s)
+}
+
+// hand runs a statement of a person.
+func (w *world) hand(s Step) {
 	w.log("somebody runs %s %s%s", s.Kind, s.Member, s.To)
+	w.byHand = true
 	if err := w.statement(s); err != nil {
 		w.log("refused: %v", err)
 	}
+	w.byHand = false
 }
 
 // drain asks the disruption budget as an eviction does.
@@ -883,10 +1090,20 @@ func (w *world) people() {
 	if w.job.State == JobFailed {
 		w.job = Job{}
 	}
-	if w.last.Reason == ReasonVolumesExist {
-		w.log("somebody takes restoreFrom away")
-		w.want.RestoreFrom = ""
+	if w.last.Reason == ReasonVolumesExist && !w.want.Deleted {
+		// The API server refuses a change of restoreFrom, so the resource goes.
+		w.log("somebody deletes the resource to make it without restoreFrom")
+		w.want.Deleted, w.plain = true, true
 		w.versions["resource"]++
+	}
+	if w.last.Reason == ReasonForeignMember {
+		if l := w.leader(); l != nil {
+			s := Step{Kind: StepRemoveMember, Leader: l.name, Member: "guest", Configuration: l.disk.last.cfg.index}
+			if l.name == "guest" {
+				s.Kind, s.Member, s.To = StepTransfer, "", w.pick(w.facts().voters)
+			}
+			w.hand(s)
+		}
 	}
 	if w.last.Reason == ReasonDowngradeRefused || w.last.Reason == ReasonRollbackRefused {
 		w.setImage("v3")
@@ -907,6 +1124,12 @@ func (w *world) recreate() {
 	w.exists, w.want.Deleted, w.rec = true, false, Record{}
 	w.versions["resource"]++
 	w.budget = 0
+	switch {
+	case w.plain:
+		w.want.RestoreFrom, w.plain = "", false
+	case w.chance(10):
+		w.want.RestoreFrom = "other"
+	}
 	if !w.chance(w.keepJob) {
 		w.job = Job{}
 	}
@@ -914,7 +1137,8 @@ func (w *world) recreate() {
 
 // tick lets time pass.
 func (w *world) tick(calm bool) {
-	w.now = w.now.Add(time.Duration(1+w.rnd.IntN(9)) * minute)
+	step := time.Duration(1+w.rnd.IntN(9)) * minute
+	w.now, w.passed = w.now.Add(step), w.passed+step
 	w.kubelets()
 	w.talk(calm)
 	w.probes()

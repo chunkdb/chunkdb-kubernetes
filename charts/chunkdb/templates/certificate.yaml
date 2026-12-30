@@ -1,0 +1,32 @@
+{{- if and .Values.tls.enabled .Values.tls.certManager.issuerRef.name }}
+{{- $fullname := include "chunkdb.fullname" . }}
+{{- $domain := printf "%s.svc" .Release.Namespace }}
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: {{ $fullname }}
+  labels:
+    {{- include "chunkdb.labels" . | nindent 4 }}
+spec:
+  secretName: {{ include "chunkdb.tlsSecret" . }}
+  duration: {{ .Values.tls.certManager.duration }}
+  renewBefore: {{ .Values.tls.certManager.renewBefore }}
+  issuerRef:
+    {{- toYaml .Values.tls.certManager.issuerRef | nindent 4 }}
+  privateKey:
+    algorithm: ECDSA
+    size: 256
+    rotationPolicy: Always
+  usages: [digital signature, server auth]
+  dnsNames:
+    - {{ $fullname }}
+    - {{ $fullname }}.{{ $domain }}
+    - {{ $fullname }}.{{ $domain }}.{{ .Values.tls.clusterDomain }}
+    - {{ $fullname }}-0.{{ include "chunkdb.membersService" . }}.{{ $domain }}
+    - {{ $fullname }}-0.{{ include "chunkdb.membersService" . }}.{{ $domain }}.{{ .Values.tls.clusterDomain }}
+    # For kubectl port-forward.
+    - localhost
+    {{- range .Values.tls.dnsNames }}
+    - {{ . | quote }}
+    {{- end }}
+{{- end }}

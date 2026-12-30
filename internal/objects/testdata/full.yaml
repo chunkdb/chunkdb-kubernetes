@@ -1,0 +1,48 @@
+apiVersion: chunkdb.eventvoid.dev/v1beta1
+kind: ChunkdbGroup
+metadata:
+  name: world
+  namespace: maps
+  uid: 7d4c1a52-6a3e-4a57-9a53-0f0a4d1b7c11
+spec:
+  members: 5
+  image: ghcr.io/chunkdb/chunkdb:2.0.0
+  storage: {size: 1Ti, className: fast, accessMode: ReadWriteOncePod}
+  volumes: {onDelete: Delete}
+  tls:
+    issuerRef: {name: ca, kind: ClusterIssuer, group: cert-manager.io}
+    dnsNames: [db.example.com]
+  endpointTemplate: "{member}.world.example.com:5000"
+  flags:
+    workers: "16"
+    background-maintenance: ""
+    replication-quorum-timeout-ms: "8000"
+  resources:
+    requests: {cpu: "2", memory: 8Gi}
+    limits: {memory: 8Gi}
+  placement:
+    hosts: Prefer
+    zones: Require
+    nodeSelector: {disk: ssd}
+    tolerations: [{key: database, operator: Exists, effect: NoSchedule}]
+  podTemplate:
+    labels: {team: maps}
+    annotations: {example.com/note: hello}
+    priorityClassName: database
+    imagePullSecrets: [{name: registry}]
+    volumes: [{name: audit, emptyDir: {}}]
+    volumeMounts: [{name: audit, mountPath: /audit}]
+  adminSecretName: people
+  networkPolicy:
+    enabled: true
+    clients: [{ipBlock: {cidr: 192.0.2.0/24}}]
+    monitoring: [{namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: monitoring}}}]
+  monitoring:
+    exporter: true
+    podMonitor: true
+    podMonitorLabels: {release: prometheus}
+  backup:
+    schedule: "0 3 * * *"
+    destination: {claimName: backups}
+    retention: {keep: 7}
+  update: {soak: 30m}

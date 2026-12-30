@@ -20,7 +20,7 @@ import (
 func recordOf(s v1beta1.ChunkdbGroupStatus) plan.Record {
 	rec := plan.Record{
 		GroupID: s.GroupID, Configuration: uint64(s.ConfigurationIndex), LogVersion: uint64(s.LogVersion),
-		Release: releaseOf(s.Release), NextMember: int(s.NextMember),
+		LogFeatures: uint64(s.LogFeatures), Release: releaseOf(s.Release), NextMember: int(s.NextMember),
 	}
 	for _, m := range s.Members {
 		if rec.Members == nil {
@@ -40,7 +40,7 @@ func recordOf(s v1beta1.ChunkdbGroupStatus) plan.Record {
 			PodUID: string(o.PodUID), Since: o.Since.UTC()}
 	}
 	if u := s.Update; u != nil {
-		rec.Update = &plan.Update{From: u.From, To: u.To, Reads: uint64(u.Reads)}
+		rec.Update = &plan.Update{From: u.From, To: u.To, Reads: uint64(u.Reads), Knows: uint64(u.Knows)}
 		for _, n := range u.Soak {
 			if rec.Update.Soak == nil {
 				rec.Update.Soak = map[string]plan.Soak{}
@@ -58,6 +58,7 @@ func recordOf(s v1beta1.ChunkdbGroupStatus) plan.Record {
 // note writes the record to a status and leaves the rest of the status alone.
 func note(s *v1beta1.ChunkdbGroupStatus, rec plan.Record) {
 	s.GroupID, s.ConfigurationIndex, s.LogVersion = rec.GroupID, int64(rec.Configuration), int64(rec.LogVersion)
+	s.LogFeatures = int64(rec.LogFeatures)
 	s.Release, s.NextMember = releaseText(rec.Release), int32(rec.NextMember)
 	s.Members, s.Bootstrap, s.Operation, s.Update = nil, nil, nil, nil
 	for _, name := range slices.SortedFunc(maps.Keys(rec.Members), byNumber) {
@@ -77,7 +78,7 @@ func note(s *v1beta1.ChunkdbGroupStatus, rec plan.Record) {
 			PodUID: types.UID(o.PodUID), Since: metav1.NewTime(o.Since)}
 	}
 	if u := rec.Update; u != nil {
-		s.Update = &v1beta1.UpdateStatus{From: u.From, To: u.To, Reads: int64(u.Reads)}
+		s.Update = &v1beta1.UpdateStatus{From: u.From, To: u.To, Reads: int64(u.Reads), Knows: int64(u.Knows)}
 		for _, name := range slices.SortedFunc(maps.Keys(u.Soak), byNumber) {
 			n := u.Soak[name]
 			soak := v1beta1.SoakStatus{Member: name, PodUID: types.UID(n.PodUID), SeenAt: metav1.NewTime(n.SeenAt)}

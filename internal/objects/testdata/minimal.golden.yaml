@@ -278,6 +278,8 @@ status: {}
 apiVersion: apps/v1
 kind: StatefulSet
 metadata:
+  annotations:
+    chunkdb.eventvoid.dev/template: a0f6fede421341b8
   labels:
     app.kubernetes.io/instance: world
     app.kubernetes.io/managed-by: chunkdb-operator
@@ -304,7 +306,8 @@ spec:
   template:
     metadata:
       annotations:
-        chunkdb.eventvoid.dev/template-hash: a0f6fede421341b8
+        chunkdb.eventvoid.dev/image: ghcr.io/chunkdb/chunkdb:2.0.0
+        chunkdb.eventvoid.dev/template-hash: b83172bd2595a250
       labels:
         app.kubernetes.io/instance: world
         app.kubernetes.io/managed-by: chunkdb-operator
@@ -488,6 +491,8 @@ status: {}
 apiVersion: apps/v1
 kind: StatefulSet
 metadata:
+  annotations:
+    chunkdb.eventvoid.dev/template: c7dd73c1ba5d5053
   labels:
     app.kubernetes.io/instance: world
     app.kubernetes.io/managed-by: chunkdb-operator
@@ -514,7 +519,8 @@ spec:
   template:
     metadata:
       annotations:
-        chunkdb.eventvoid.dev/template-hash: 0d02515b9fa10df7
+        chunkdb.eventvoid.dev/image: example/older
+        chunkdb.eventvoid.dev/template-hash: 0b45647b7baaf5bf
       labels:
         app.kubernetes.io/instance: world
         app.kubernetes.io/managed-by: chunkdb-operator

@@ -31,6 +31,11 @@ certManager:
 podMonitors:
   enabled: true
 
+# Gives the operator the right to read all nodes, in a ClusterRole of its own. Then it helps a drain that hangs, because a
+# member on that node has not moved for 30 minutes, and it sees at once when a node is lost.
+nodes:
+  read: false
+
 serviceAccount:
   create: true
   # Default: the name of the objects if create is true, else "default".

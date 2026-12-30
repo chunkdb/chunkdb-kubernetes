@@ -13,6 +13,8 @@ import (
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 
+	"github.com/chunkdb/chunkdb-go/v2"
+
 	"github.com/chunkdb/chunkdb-kubernetes/internal/objects"
 	"github.com/chunkdb/chunkdb-kubernetes/internal/plan"
 	"github.com/chunkdb/chunkdb-kubernetes/internal/server"
@@ -28,6 +30,8 @@ type Servers interface {
 	Certificate(ctx context.Context, member server.Target) (*x509.Certificate, error)
 	// CreateUsers makes them on the leader.
 	CreateUsers(ctx context.Context, leader server.Reading, passwords server.Passwords) server.Result
+	// ReloadTLS makes a member read its certificate again.
+	ReloadTLS(ctx context.Context, member server.Reading) server.Result
 	// Change runs a step of the planner on the leader of the reading that the planner decided with.
 	Change(ctx context.Context, leader server.Reading, step plan.Step) server.Result
 }
@@ -74,6 +78,10 @@ type memory struct {
 	// signs are what the operator saw of the pods over time.
 	signs map[types.UID]signs
 	shown map[types.UID]shown
+	// waits has the pods whose volume has to be mounted anew after it has grown, and since when.
+	waits map[types.UID]time.Time
+	// sizes has the claims that did not get their new size.
+	sizes map[types.UID]refusedSize
 	// last is the step before, and repeats how often it came in a row.
 	last    string
 	repeats int
@@ -103,7 +111,7 @@ func (m *memory) restart(epoch int64) {
 	}
 	fresh := newMemory(m.uid)
 	m.epoch, m.sharedAt, m.certificateAt = epoch, time.Time{}, time.Time{}
-	m.moves, m.signs, m.shown, m.failures, m.written = fresh.moves, fresh.signs, fresh.shown, fresh.failures, fresh.written
+	m.moves, m.signs, m.shown, m.failures, m.written, m.waits = fresh.moves, fresh.signs, fresh.shown, fresh.failures, fresh.written, fresh.waits
 }
 
 // signs of one pod, by the clock of the operator.
@@ -113,6 +121,14 @@ type signs struct {
 	wrote    time.Time // when the operator last saw this change
 	deleting time.Time // since when it is being deleted
 	full     time.Time // when a silent server last got the whole time for an answer
+}
+
+// refusedSize is the answer of the API server to a claim that should grow.
+type refusedSize struct {
+	size  int64
+	at    time.Time
+	why   string
+	never bool // the storage cannot do it
 }
 
 // shown is the certificate that a server showed last.
@@ -128,11 +144,31 @@ type writing struct {
 
 func newMemory(uid types.UID) *memory {
 	return &memory{uid: uid, moves: map[types.UID]move{}, failures: map[string]*failed{}, written: map[string]writing{}, told: map[string]string{},
-		none: map[schema.GroupVersionKind]bool{}, signs: map[types.UID]signs{}, shown: map[types.UID]shown{}}
+		none: map[schema.GroupVersionKind]bool{}, signs: map[types.UID]signs{}, shown: map[types.UID]shown{},
+		waits: map[types.UID]time.Time{}, sizes: map[types.UID]refusedSize{}}
 }
 
-// progress is the last time when the operator saw a pod or its server move.
-func (m *memory) progress(pod *corev1.Pod, r server.Reading, now time.Time) time.Time {
+// progress is the last time when the operator saw a pod or its server move. A server that copies the directory of the
+// leader tells by itself since when nothing came, also over failed tries and for an operator that has just started.
+//
+// The time is never before the server fell silent. A server that had nothing to do stands still since then, not longer.
+func (m *memory) progress(pod *corev1.Pod, r server.Reading, copied *chunkdb.ReplicationCopy, silent, now time.Time) time.Time {
+	at := m.moved(pod, r, copied, now)
+	if silent.After(at) {
+		return silent
+	}
+	return at
+}
+
+func (m *memory) moved(pod *corev1.Pod, r server.Reading, copied *chunkdb.ReplicationCopy, now time.Time) time.Time {
+	if copied != nil {
+		at := now.Add(-copied.Idle).Truncate(time.Second)
+		if (copied.State == "preparing" || copied.State == "installing") && copied.Idle < quietCopy && r.Server != nil {
+			at = now // The leader or the member works, and nobody can see how far it is. The member itself says so.
+		}
+		m.moves[pod.UID] = move{"copy", at}
+		return at
+	}
 	mark := string(pod.Status.Phase)
 	for _, status := range pod.Status.ContainerStatuses {
 		if status.Name == objects.ServerContainer {
@@ -150,10 +186,41 @@ func (m *memory) progress(pod *corev1.Pod, r server.Reading, now time.Time) time
 	return last.at
 }
 
+// quietCopy is how long the leader may prepare its own copy, or a member may switch to a new one, before the operator
+// calls it a standstill. Both take a time that depends on the size of the data and show no progress.
+const quietCopy = 4 * time.Hour
+
+// copyText says how far a copy is. The share has steps of ten percent, or the status would change at each look.
+func copyText(c *chunkdb.ReplicationCopy) string {
+	if c == nil {
+		return ""
+	}
+	text := ""
+	switch c.State {
+	case "preparing":
+		text = "the leader prepares it"
+	case "installing":
+		text = "all of it is here, and the server switches to it"
+	case "waiting":
+		text = "it waits for the next try"
+	default:
+		text = "it has begun"
+		if c.TotalBytes != nil && *c.TotalBytes > 0 {
+			text = fmt.Sprintf("about %d%% is here", min(c.Bytes, *c.TotalBytes)*10 / *c.TotalBytes * 10)
+		}
+	}
+	if c.FailedTries > 0 {
+		text += fmt.Sprintf(", after %d failed tries; the log of the server has the cause", c.FailedTries)
+	}
+	return text
+}
+
 func (m *memory) forget(present map[types.UID]bool) {
 	maps.DeleteFunc(m.moves, func(uid types.UID, _ move) bool { return !present[uid] })
 	maps.DeleteFunc(m.signs, func(uid types.UID, _ signs) bool { return !present[uid] })
 	maps.DeleteFunc(m.shown, func(uid types.UID, _ shown) bool { return !present[uid] })
+	maps.DeleteFunc(m.waits, func(uid types.UID, _ time.Time) bool { return !present[uid] })
+	maps.DeleteFunc(m.sizes, func(uid types.UID, _ refusedSize) bool { return !present[uid] })
 }
 
 // watch notes whether a pod answers and whether it is being deleted.
@@ -241,6 +308,7 @@ func (m *memory) doubt(readings map[string]server.Reading, now time.Time) {
 // attempt runs something whose failure costs a request each time. After a refusal it does not run again for a while and
 // gives the same problem meanwhile. What only waits for something else runs at every turn.
 func (m *memory) attempt(what string, now time.Time, run func() error) error {
+	maps.DeleteFunc(m.failures, func(_ string, f *failed) bool { return now.Sub(f.until) > 10*longest })
 	last := m.failures[what]
 	if last != nil && now.Before(last.until) {
 		return last.stop

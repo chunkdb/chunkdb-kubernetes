@@ -342,6 +342,16 @@ var faults = []planted{
 			}
 		}))
 	}, nil},
+	{"upgrades the only member as soon as it is silent", "unannounced", func(want Desired, seen Observed) Decision {
+		d := Next(want, seen)
+		m := seen.Members["world-0"]
+		if d.Reason != ReasonNoLeader || m.Set == nil || m.Pod == nil || m.Set.Template.Revision == want.Revision {
+			return d
+		}
+		t := m.Set.Template
+		t.Image, t.Revision = want.Image, want.Revision
+		return act(Step{Kind: StepApplySet, Member: "world-0", Template: &t}, "write the new settings")
+	}, func(w *world) { w.want.Members, w.want.RestoreFrom, w.mild = 1, "", false }},
 	{"gives the new image to a stopped member without a leader", "spread", func(want Desired, seen Observed) Decision {
 		d := Next(want, seen)
 		return spread(want, seen, d, ReasonNoLeader)
@@ -469,6 +479,11 @@ func TestPlantedFaults(t *testing.T) {
 						}
 						found++
 					case "progress", "told":
+					case "unannounced":
+						// Bad settings that spread come without a record too.
+						if fault.check != "spread" {
+							other[v.check] = fmt.Sprintf("seed %d: %s", seed, v.text)
+						}
 					default:
 						other[v.check] = fmt.Sprintf("seed %d: %s", seed, v.text)
 					}

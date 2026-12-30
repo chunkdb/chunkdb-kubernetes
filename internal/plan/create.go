@@ -192,7 +192,7 @@ func (p *planner) claim(name string) (Decision, bool) {
 		return Decision{}, false
 	case c == nil:
 		return act(Step{Kind: StepCreateClaim, Member: name, Claim: &Claim{
-			Class: p.want.StorageClass, Size: p.want.StorageSize,
+			Class: p.want.StorageClass, Size: p.fits(),
 			Labels: Labels{NextMember: p.rec.NextMember, RestoredFrom: p.want.RestoreFrom},
 		}}, "make the volume of %s", name), true
 	case c.Deleting:
@@ -200,6 +200,22 @@ func (p *planner) claim(name string) (Decision, bool) {
 	}
 	p.member(name, func(m *MemberRecord) { m.ClaimUID = c.UID })
 	return p.write("note the volume of %s", name), true
+}
+
+// fits is the size of a new volume. It is the wanted one, unless the API server
+// refuses this size to a voter. Then a successor gets the size of the others and
+// grows together with them.
+func (p *planner) fits() int64 {
+	size, refused := int64(0), false
+	for _, name := range p.members() {
+		if c := p.seen.Members[name].Claim; c != nil {
+			size, refused = max(size, c.Size), refused || c.Refused != ""
+		}
+	}
+	if refused && size > 0 {
+		return min(size, p.want.StorageSize)
+	}
+	return p.want.StorageSize
 }
 
 // restore fills the founder's volume. No server has ever started on it. Only

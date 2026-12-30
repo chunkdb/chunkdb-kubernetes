@@ -86,6 +86,15 @@ type entry struct {
 	index, term uint64
 	cfg         *config
 	version     uint64
+	features    uint64
+}
+
+// uses has the feature bits up to this entry.
+func (e *entry) uses() uint64 {
+	if e == nil {
+		return 0
+	}
+	return e.features
 }
 
 func (e *entry) at() uint64 {
@@ -225,7 +234,7 @@ func (w *world) elect(c *proc) bool {
 
 func (w *world) append(l *proc, cfg *config, version uint64) {
 	d := l.disk
-	d.last = &entry{prev: d.last, index: d.last.at() + 1, term: d.term, cfg: cfg, version: version}
+	d.last = &entry{prev: d.last, index: d.last.at() + 1, term: d.term, cfg: cfg, version: version, features: d.last.uses()}
 	if cfg.index == 0 {
 		cfg.index = d.last.index
 	}
@@ -538,7 +547,7 @@ func between(before, after *config, state ChangeState) Change {
 // answer is the reply to SHOW REPLICATION GROUP.
 func (p *proc) answer() *Server {
 	d, image := p.disk, images[p.pod.template.Image]
-	s := &Server{State: ServerWaiting, Reason: "peer_unreachable", Release: image.release, EntryVersion: image.reads}
+	s := &Server{State: ServerWaiting, Reason: "peer_unreachable", Release: image.release, EntryVersion: image.reads, KnownFeatures: image.knows}
 	switch {
 	case d.group == "":
 		return s
@@ -556,7 +565,7 @@ func (p *proc) answer() *Server {
 		return s
 	}
 	cfg := d.commit.cfg
-	s.Configuration, s.LogVersion = cfg.index, d.commit.version
+	s.Configuration, s.LogVersion, s.LogFeatures = cfg.index, d.commit.version, d.commit.features
 	s.Voters, s.Incoming, s.Learners = cfg.voters, cfg.incoming, cfg.learners
 	if p.leads {
 		s.Changes = d.changes()
@@ -705,15 +714,16 @@ func (w *world) replaceInPlace(l *proc, old Peer) error {
 type image struct {
 	release Release
 	reads   uint64
+	knows   uint64 // feature bits
 	broken  string // "crash" or "hang"
 }
 
 var images = map[string]image{
 	"v1":    {release: Release{2, 0, 0}, reads: 1},
-	"v2":    {release: Release{2, 1, 0}, reads: 2},
-	"v3":    {release: Release{2, 2, 0}, reads: 2},
-	"crash": {release: Release{2, 2, 0}, reads: 2, broken: "crash"},
-	"hang":  {release: Release{2, 2, 0}, reads: 2, broken: "hang"},
+	"v2":    {release: Release{2, 1, 0}, reads: 2, knows: 1},
+	"v3":    {release: Release{2, 2, 0}, reads: 2, knows: 1},
+	"crash": {release: Release{2, 2, 0}, reads: 2, knows: 1, broken: "crash"},
+	"hang":  {release: Release{2, 2, 0}, reads: 2, knows: 1, broken: "hang"},
 }
 
 const minute = time.Minute

@@ -121,6 +121,9 @@ func (s *Simulation) HasUsers() bool { return s.w.users }
 // Judge compares a step with the truth at the moment when it is carried out.
 func (s *Simulation) Judge(step Step) {
 	f := s.w.facts()
+	if step.Kind == StepDeletePod && slices.Contains(f.voters, step.Member) {
+		defer func() { s.w.hurt[step.Member] = true }()
+	}
 	for check, why := range f.check(step) {
 		s.w.fail(check, "%s %s: %s", step.Kind, step.Member, why)
 	}
@@ -135,6 +138,20 @@ func (s *Simulation) Break(member, how string) {
 
 // Heal brings all nodes back.
 func (s *Simulation) Heal() { clear(s.w.nodes) }
+
+// Whole is true if every voter takes part.
+func (s *Simulation) Whole() bool {
+	f := s.w.facts()
+	for _, name := range f.voters {
+		if !f.healthy[name] {
+			return false
+		}
+	}
+	return len(f.incoming) == 0 && len(s.w.hurt) == 0
+}
+
+// Voters are the members with a vote, in the order of their numbers.
+func (s *Simulation) Voters() []string { return slices.Sorted(slices.Values(s.w.facts().voters)) }
 
 // Leader is the member that leads, or empty.
 func (s *Simulation) Leader() string {
@@ -172,3 +189,24 @@ func (s *Simulation) Violations() []string {
 
 // Trace tells what happened.
 func (s *Simulation) Trace() string { return s.w.dump() }
+
+// Hang lets the server of a member stand still until its pod is replaced.
+func (s *Simulation) Hang(member string) {
+	if p := s.w.pods[member]; p != nil {
+		p.proc, p.hung = nil, true
+	}
+}
+
+// UseNewLog lets the group write something that only newer images can read: a new kind of entry, or a feature.
+func (s *Simulation) UseNewLog(feature bool) {
+	l := s.w.leader()
+	version := l.disk.last.version
+	if !feature {
+		version++
+	}
+	s.w.append(l, l.disk.last.cfg, version)
+	if feature {
+		l.disk.last.features |= 1
+	}
+	s.w.settle(l)
+}

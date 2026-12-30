@@ -115,8 +115,12 @@ type Claim struct {
 	Class    string
 	Size     int64
 	// Fixed is true if the storage cannot grow.
-	Fixed  bool
-	Labels Labels
+	Fixed bool
+	// Refused is why the API server does not let the claim grow now, for
+	// example a quota. A new claim of the wanted size would get the same
+	// answer.
+	Refused string
+	Labels  Labels
 }
 
 // Labels are the notes on a claim. They outlive the resource.
@@ -188,8 +192,15 @@ type Pod struct {
 	// It is a time of the operator's clock.
 	ProgressAt time.Time
 	Deleting   bool
+	// Copy says how far the server is with its copy of the data, or is empty.
+	Copy string
+	// NoNode is why no node takes the pod, or empty.
+	NoNode string
 	// Evict is true if a drain wants the pod to leave and cannot make it.
 	Evict bool
+	// Renew is true if the pod has to start again although its settings are
+	// right, for example because its server does not take a new certificate.
+	Renew bool
 }
 
 // ServerState is the state of a server in SHOW REPLICATION GROUP.
@@ -237,6 +248,9 @@ type Server struct {
 	// EntryVersion is the newest log entry version that the binary reads.
 	// LogVersion is the newest one that the log uses. Zero means unknown.
 	EntryVersion, LogVersion uint64
+	// KnownFeatures has the feature bits that the binary knows, and
+	// LogFeatures those that the log and the directory use.
+	KnownFeatures, LogFeatures uint64
 }
 
 // ChangeState says how far a change of the members is.
@@ -286,6 +300,7 @@ type Record struct {
 	GroupID       string
 	Configuration uint64
 	LogVersion    uint64
+	LogFeatures   uint64
 	// Release is the newest version that the voters ran.
 	Release Release
 	// NextMember is the lowest number that no member had so far.
@@ -352,6 +367,8 @@ type Update struct {
 	From, To string
 	// Reads is the newest log entry version that From reads.
 	Reads uint64
+	// Knows has the feature bits that From knows.
+	Knows uint64
 	// Soak has the updated pods, by member name. The pause before the last
 	// member counts from here, because the clock of a node can be wrong.
 	Soak map[string]Soak
@@ -472,6 +489,7 @@ const (
 	ReasonOldObjects   Reason = "OldObjects"
 	ReasonRestoring    Reason = "Restoring"
 	ReasonStarting     Reason = "Starting"
+	ReasonNoNode       Reason = "NoNode"
 	ReasonJoining      Reason = "Joining"
 	ReasonStopping     Reason = "Stopping"
 	ReasonNoLeader     Reason = "NoLeader"
@@ -482,10 +500,12 @@ const (
 	ReasonStalled      Reason = "Stalled"
 
 	// Only in warnings.
-	ReasonVolumeLost    Reason = "VolumeLost"
-	ReasonVolumeEmpty   Reason = "VolumeEmpty"
-	ReasonVolumeFixed   Reason = "VolumeCannotGrow"
-	ReasonVolumeKept    Reason = "VolumeKept"
+	ReasonVolumeLost  Reason = "VolumeLost"
+	ReasonVolumeEmpty Reason = "VolumeEmpty"
+	ReasonVolumeFixed Reason = "VolumeCannotGrow"
+	ReasonVolumeKept  Reason = "VolumeKept"
+	// ReasonPodKept is for a member that has left and whose node does not report.
+	ReasonPodKept       Reason = "PodKept"
 	ReasonForeignMember Reason = "ForeignMember"
 	ReasonNodeUnknown   Reason = "NodeUnknown"
 )

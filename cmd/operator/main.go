@@ -30,7 +30,7 @@ func main() {
 
 // settings are the flags. They hold nothing secret.
 type settings struct {
-	elect             bool
+	elect, nodes      bool
 	domain, spaces    string
 	health, metrics   string
 	namespace, labels string
@@ -40,6 +40,7 @@ func parse(args []string) (settings, error) {
 	var s settings
 	flags := flag.NewFlagSet("chunkdb-operator", flag.ContinueOnError)
 	flags.BoolVar(&s.elect, "leader-elect", false, "work only while this replica holds the lease")
+	flags.BoolVar(&s.nodes, "read-nodes", false, "read the nodes of members that are not ready, which needs the right to get nodes")
 	flags.StringVar(&s.domain, "cluster-domain", "cluster.local", "the domain of the cluster, for the names in certificates")
 	flags.StringVar(&s.spaces, "watch-namespaces", "", "the namespaces whose groups the operator runs, with commas; empty for all")
 	flags.StringVar(&s.health, "health-probe-bind-address", ":8081", "the address of /healthz and /readyz")
@@ -105,7 +106,7 @@ func run(args []string) error {
 	}
 	reconciler := &controller.Reconciler{
 		Client: manager.GetClient(), Direct: manager.GetAPIReader(), Events: manager.GetEventRecorder("chunkdb-operator"),
-		Clock: clock, Connect: controller.Connect, Random: rand.Reader,
+		Clock: clock, Connect: controller.Connect, Random: rand.Reader, ReadNodes: s.nodes,
 		Operator: objects.Operator{Namespace: s.namespace, PodLabels: pods, ClusterDomain: s.domain},
 	}
 	if err := reconciler.Watch(manager); err != nil {

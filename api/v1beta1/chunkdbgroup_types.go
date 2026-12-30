@@ -137,7 +137,8 @@ type ChunkdbGroupSpec struct {
 	// +optional
 	Update Update `json:"update,omitempty"`
 
-	// Paused stops all changes. The operator only reports.
+	// Paused stops all changes of the members and their objects. The operator reports, and the Services still follow the
+	// leader.
 	// +optional
 	Paused bool `json:"paused,omitempty"`
 }
@@ -516,6 +517,10 @@ type ChunkdbGroupStatus struct {
 	// +optional
 	LogVersion int64 `json:"logVersion,omitempty"`
 
+	// LogFeatures has the feature bits that the log and the directories of the group use.
+	// +optional
+	LogFeatures int64 `json:"logFeatures,omitempty"`
+
 	// Release is the newest server version that the voters ran.
 	// +optional
 	Release string `json:"release,omitempty"`
@@ -559,7 +564,7 @@ type MemberStatus struct {
 	Voter bool `json:"voter,omitempty"`
 	// +optional
 	Endpoint string `json:"endpoint,omitempty"`
-	// Role as the server reports it.
+	// Role as the server reports it, or "left" after the member has left the group. Its volume stays for seven days then.
 	// +optional
 	Role string `json:"role,omitempty"`
 	// +optional
@@ -618,11 +623,15 @@ type UpdateStatus struct {
 	// +listType=set
 	// +optional
 	Done []string `json:"done,omitempty"`
+	// RollbackPossible is true while the old version can still read the log, or while a member runs it.
 	// +optional
 	RollbackPossible bool `json:"rollbackPossible,omitempty"`
 	// Reads is the newest version of a log entry that the old version can read.
 	// +optional
 	Reads int64 `json:"reads,omitempty"`
+	// Knows has the feature bits that the old version knows.
+	// +optional
+	Knows int64 `json:"knows,omitempty"`
 	// Soak has the updated pods. The pause before the last member counts from here.
 	// +listType=map
 	// +listMapKey=member

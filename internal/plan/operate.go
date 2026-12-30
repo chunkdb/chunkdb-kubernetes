@@ -424,7 +424,7 @@ func (p *planner) renew() (Decision, bool) {
 		if m.Pod != nil && m.Pod.Evict && !m.Pod.Ready && !m.Pod.Deleting && !p.outdated(name) && !p.unreachable(name) && p.mayStop(name) {
 			return p.start(Operation{Kind: OperationRestart, Target: name, PodUID: m.Pod.UID}), true
 		}
-		if p.outdated(name) {
+		if p.outdated(name) || p.renews(name) {
 			names = append(names, name)
 		}
 	}
@@ -434,7 +434,9 @@ func (p *planner) renew() (Decision, bool) {
 	if d, ok := p.reads(); !ok {
 		return d, true
 	}
-	if bad := p.failing(""); bad != "" {
+	if bad := p.failing(""); bad != "" && p.renews(bad) {
+		names = []string{bad} // Its own restart is what it waits for.
+	} else if bad != "" {
 		return wait(ReasonMemberAway, "%s has the new settings and does not take part, so nobody else changes", bad), true
 	}
 	// A pod on a node that does not report cannot stop, so its turn comes when
@@ -461,13 +463,24 @@ func (p *planner) renew() (Decision, bool) {
 	}
 	for _, name := range names {
 		if p.mayStop(name) && !p.bound(name) {
-			return p.start(Operation{Kind: OperationRestart, Target: name}), true
+			op := Operation{Kind: OperationRestart, Target: name}
+			if !p.outdated(name) {
+				op.PodUID = p.seen.Members[name].Pod.UID
+			}
+			return p.start(op), true
 		}
 	}
 	if l := p.view.leader; p.bound(l) && len(names) == 1 && names[0] == l {
 		return p.noHeir(l), true
 	}
 	return p.risk("no member can restart now"), true
+}
+
+// renews is true if the pod of a member has to start again although its
+// settings are right.
+func (p *planner) renews(name string) bool {
+	pod := p.seen.Members[name].Pod
+	return pod != nil && pod.Renew && !pod.Deleting
 }
 
 // unreachable is true if the node of a member does not report. Its server can
@@ -485,6 +498,9 @@ func (p *planner) soak(last string) (Decision, bool) {
 	pod := p.seen.Members[last].Pod
 	if pod == nil || pod.Template.Image == p.want.Image || p.want.Soak <= 0 || p.down(last) {
 		return Decision{}, false
+	}
+	if u := p.rec.Update; u != nil && u.From == p.want.Image {
+		return Decision{}, false // The way back to an image that the others know well needs no trial.
 	}
 	next := Update{From: pod.Template.Image, To: p.want.Image}
 	if p.rec.Update != nil {
@@ -588,6 +604,9 @@ func (p *planner) restart(op Operation) Decision {
 	switch {
 	case m.Pod == nil:
 		d.Stalled = p.overdue(op.Since)
+	case m.Pod.NoNode != "":
+		d = wait(ReasonNoNode, "no node takes the pod of %s: %s", name, m.Pod.NoNode)
+		d.Stalled = p.overdue(op.Since) && p.overdue(m.Pod.ProgressAt)
 	case m.Pod.Deleting:
 		d = wait(ReasonStopping, "the old pod of %s stops", name)
 		d.Stalled = p.overdue(op.Since)
@@ -608,14 +627,24 @@ func (p *planner) othersUnfit(name string) bool {
 	return slices.ContainsFunc(p.voters(name), p.unfit)
 }
 
-// tidy does small work that disturbs nobody.
-func (p *planner) tidy() (Decision, bool) {
+// enlarge raises the size of a volume. It disturbs nobody and comes before every
+// other work, because a full volume can be what that work waits for.
+func (p *planner) enlarge() (Decision, bool) {
 	for _, name := range p.names {
 		c := p.seen.Members[name].Claim
-		if c != nil && p.voter(name) && p.intact(name) && c.Size < p.want.StorageSize && !c.Fixed {
+		// A successor got the size that it can have, and grows as soon as it has a vote.
+		votes := p.voter(name) || p.view == nil && has(p.known, name)
+		if c != nil && votes && p.intact(name) && c.Size < p.want.StorageSize && !c.Fixed && c.Refused == "" {
 			return act(Step{Kind: StepResizeClaim, Member: name, UID: c.UID, Claim: &Claim{Size: p.want.StorageSize}},
 				"raise the volume size of %s", name), true
 		}
+	}
+	return Decision{}, false
+}
+
+// tidy does small work that disturbs nobody.
+func (p *planner) tidy() (Decision, bool) {
+	for _, name := range p.names {
 		if d, ok := p.label(name); ok {
 			return d, true
 		}

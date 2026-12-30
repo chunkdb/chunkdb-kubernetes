@@ -393,6 +393,21 @@ func TestOperatorRights(t *testing.T) {
 	}
 	check(one[*rbacv1.ClusterRole](t, render(t, "chunkdb-operator", "")).Rules)
 
+	// Nodes are in a role of their own, and only if the user wants it.
+	nodes := 0
+	for _, object := range render(t, "chunkdb-operator", "watchNamespaces: [tiles]\nnodes: {read: true}") {
+		role, ok := object.value.(*rbacv1.ClusterRole)
+		if !ok {
+			continue
+		}
+		if nodes++; len(role.Rules) != 1 || !slices.Equal(role.Rules[0].Resources, []string{"nodes"}) || !slices.Equal(role.Rules[0].Verbs, []string{"get"}) {
+			t.Errorf("the role %s has the rules %+v", role.Name, role.Rules)
+		}
+	}
+	if nodes != 1 {
+		t.Errorf("%d roles for nodes", nodes)
+	}
+
 	for _, object := range render(t, "chunkdb-operator", "watchNamespaces: [tiles]") {
 		if strings.HasPrefix(object.kind, "ClusterRole") {
 			t.Errorf("%s %s beside watchNamespaces", object.kind, object.name)

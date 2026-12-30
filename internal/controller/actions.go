@@ -2,8 +2,12 @@ package controller
 
 import (
 	"context"
+	"errors"
+	"strings"
 
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 
@@ -32,40 +36,26 @@ var actions = map[plan.StepKind]action{
 	plan.StepCreateUsers:     createUsers,
 	plan.StepOpenServices:    openServices,
 	plan.StepAddMember:       changeMembers,
+	plan.StepRemoveMember:    changeMembers,
+	plan.StepReplaceMember:   changeMembers,
+	plan.StepTransfer:        changeMembers,
+	plan.StepDeletePod:       deletePod,
+	plan.StepResizeClaim:     resizeClaim,
 	plan.StepStopSet:         stopSet,
 	plan.StepDeleteSet:       deleteSet,
 	plan.StepDeleteClaim:     deleteClaim,
 	plan.StepRemoveFinalizer: removeFinalizer,
 }
 
-// operations has every operation whose steps are all built. The operator does not begin another one, because it would
-// stop in the middle.
-var operations = map[plan.OperationKind]bool{}
-
 // unbuilt says for people what a step does that has no action yet.
 var unbuilt = map[plan.StepKind]string{
-	plan.StepResizeClaim:   "raise the size of a volume",
-	plan.StepRunRestore:    "restore a backup",
-	plan.StepDeletePod:     "restart a member",
-	plan.StepTransfer:      "hand over the leadership",
-	plan.StepRemoveMember:  "remove a member",
-	plan.StepReplaceMember: "replace a member",
-}
-
-var unbuiltOperations = map[plan.OperationKind]string{
-	plan.OperationGrow:    "add a member to a complete group",
-	plan.OperationShrink:  "remove a member",
-	plan.OperationReplace: "replace a member",
-	plan.OperationRestart: "restart or upgrade a member",
+	plan.StepRunRestore: "restore a backup",
 }
 
 // carryOut runs the step of a decision.
 func (w *work) carryOut(ctx context.Context, l *look, d plan.Decision) error {
 	s := d.Step
 	if s.Kind == plan.StepWriteRecord {
-		if op := s.Record.Operation; op != nil && !operations[op.Kind] && l.seen.Record.Operation == nil {
-			return trouble(reasonNotBuilt, "this version of the operator cannot %s, so it does not begin: %s", unbuiltOperations[op.Kind], d.Message)
-		}
 		if b := s.Record.Bootstrap; b != nil && b.Mode == plan.BootstrapRestore && l.seen.Record.Bootstrap == nil {
 			return trouble(reasonNotBuilt, "this version of the operator cannot %s, so it does not begin", unbuilt[plan.StepRunRestore])
 		}
@@ -83,7 +73,11 @@ func (w *work) carryOut(ctx context.Context, l *look, d plan.Decision) error {
 }
 
 func createClaim(ctx context.Context, w *work, l *look, s plan.Step) error {
-	return w.create(ctx, objects.Claim(l.group, s.Member, ownerOf(s.Claim.Labels)))
+	claim := objects.Claim(l.group, s.Member, ownerOf(s.Claim.Labels))
+	if s.Claim.Size != l.want.StorageSize {
+		claim.Spec.Resources.Requests[corev1.ResourceStorage] = *resource.NewQuantity(s.Claim.Size, resource.BinarySI)
+	}
+	return w.create(ctx, claim)
 }
 
 func ownerOf(l plan.Labels) objects.ClaimOwner {
@@ -106,6 +100,31 @@ func labelClaim(ctx context.Context, w *work, l *look, s plan.Step) error {
 	}
 	ownerOf(*s.Labels).Annotate(claim)
 	return failure("change", claim, w.Client.Update(ctx, claim))
+}
+
+// resizeClaim raises the size of a volume. Some storage cannot do that, and a quota can stand against it. Then the
+// operator remembers the answer for this size and goes on with other work. The planner names the volume in a warning.
+func resizeClaim(ctx context.Context, w *work, l *look, s plan.Step) error {
+	claim, err := l.claim(s)
+	if err != nil {
+		return err
+	}
+	return w.resize(ctx, l, claim)
+}
+
+func (w *work) resize(ctx context.Context, l *look, claim *corev1.PersistentVolumeClaim) error {
+	claim.Spec.Resources.Requests[corev1.ResourceStorage] = l.group.Spec.Storage.Size
+	err := w.Client.Update(ctx, claim)
+	if err != nil && !errors.Is(failure("resize", claim, err), errStale) && apierrors.ReasonForError(err) != "" {
+		// Any refusal, also one of a webhook that is broken. No other work waits for it.
+		text := err.Error()
+		w.memory.sizes[claim.UID] = refusedSize{size: l.want.StorageSize, at: l.seen.Now, why: short(text),
+			// This is the answer of Kubernetes for a storage class without allowVolumeExpansion.
+			never: strings.Contains(text, "must support resize")}
+		return nil
+	}
+	delete(w.memory.sizes, claim.UID)
+	return failure("resize", claim, err)
 }
 
 func deleteClaim(ctx context.Context, w *work, l *look, s plan.Step) error {
@@ -155,6 +174,12 @@ func applySet(ctx context.Context, w *work, l *look, s plan.Step) error {
 	}
 	changed := present.DeepCopy()
 	changed.Labels, changed.Spec.Template, changed.Spec.Replicas = wanted.Labels, wanted.Spec.Template, wanted.Spec.Replicas
+	if made := wanted.Annotations[objects.TemplateAnnotation]; made != "" {
+		if changed.Annotations == nil {
+			changed.Annotations = map[string]string{}
+		}
+		changed.Annotations[objects.TemplateAnnotation] = made
+	}
 	return failure("change", changed, w.Client.Update(ctx, changed))
 }
 
@@ -175,6 +200,16 @@ func deleteSet(ctx context.Context, w *work, l *look, s plan.Step) error {
 		return errStale
 	}
 	return w.delete(ctx, set)
+}
+
+// deletePod lets the StatefulSet start a member with its present template. Only a kubelet ends the pod, so it stays
+// while its node does not report. The operator never forces it, because the server may still run.
+func deletePod(ctx context.Context, w *work, l *look, s plan.Step) error {
+	pod := l.pods[s.Member]
+	if pod == nil || string(pod.UID) != s.UID {
+		return errStale
+	}
+	return w.delete(ctx, pod)
 }
 
 func setBudget(ctx context.Context, w *work, l *look, s plan.Step) error {

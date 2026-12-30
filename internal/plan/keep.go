@@ -64,6 +64,9 @@ func (p *planner) keep() Decision {
 	if !p.seen.Services {
 		return act(Step{Kind: StepOpenServices}, "open the group for clients")
 	}
+	if d, ok := p.enlarge(); ok {
+		return d
+	}
 	if p.rec.Operation != nil {
 		return p.operate()
 	}
@@ -98,6 +101,7 @@ func (p *planner) sync() bool {
 	v, old := p.view, p.rec
 	rec := old
 	rec.LogVersion = max(rec.LogVersion, v.answer.LogVersion)
+	rec.LogFeatures |= v.answer.LogFeatures
 	rec.Members = maps.Clone(rec.Members)
 	if rec.Members == nil {
 		rec.Members = map[string]MemberRecord{}
@@ -152,7 +156,7 @@ func (p *planner) sync() bool {
 		}
 	}
 	p.rec = rec
-	return rec.Configuration != old.Configuration || rec.LogVersion != old.LogVersion ||
+	return rec.Configuration != old.Configuration || rec.LogVersion != old.LogVersion || rec.LogFeatures != old.LogFeatures ||
 		rec.Release != old.Release ||
 		rec.NextMember != old.NextMember || !maps.Equal(rec.Members, old.Members)
 }
@@ -354,6 +358,9 @@ func (p *planner) budget() int {
 // leaderless does what is safe without a confirmed leader: it starts what is
 // missing and repairs what does not run.
 func (p *planner) leaderless() Decision {
+	if d, ok := p.enlarge(); ok {
+		return d // Full volumes can be the reason.
+	}
 	if d, ok := p.revive(); ok {
 		return d
 	}
@@ -429,21 +436,38 @@ func (p *planner) hollow() bool {
 }
 
 // repair gives the wanted settings to a server that does nothing for the
-// group. It is no operation, because nothing stops that was running. But a
-// container that stopped for a moment comes back by itself, and the wanted
-// image can be worse than the old one. So only three kinds of members change:
-// the target of a restart in progress, the only voter, and one whose pod never
-// was ready and has not moved for a long time. The last kind changes one after
-// another, and not while another member fails with the wanted settings.
+// group. A container that stopped for a moment comes back by itself, and the
+// wanted image can be worse than the old one. So only two kinds of members
+// change: the target of a restart in progress, and one whose pod never was
+// ready and has not moved for a long time. The last kind is no operation,
+// because nothing stops that has worked. It changes one after another, and not
+// while another member fails with the wanted settings. The only voter can have
+// worked before and be down for good, for example with an image that the new
+// one shall repair. Nobody else confirms a leader then, so its restart begins
+// here, as an operation like every other one.
 func (p *planner) repair() (Decision, bool) {
 	for _, name := range p.names {
 		m, op := p.seen.Members[name], p.rec.Operation
 		if m.Set == nil || m.Set.Deleting || m.Set.Stopped || !p.intact(name) || p.left(name) ||
-			!p.outdated(name) || !p.down(name) && !p.sole(name) || p.unreachable(name) {
+			!p.outdated(name) || p.unreachable(name) {
 			continue
 		}
-		if turn := op != nil && op.Kind == OperationRestart && op.Target == name || p.sole(name); !turn &&
-			(m.Pod == nil || !m.Pod.ReadySince.IsZero() || !p.overdue(m.Pod.ProgressAt) || p.failing(name) != "") {
+		turn := op != nil && op.Kind == OperationRestart && op.Target == name
+		worked := m.Pod != nil && !m.Pod.ReadySince.IsZero()
+		if p.sole(name) && worked && !turn {
+			if op != nil || m.Server != nil || !p.overdue(m.Pod.ProgressAt) {
+				continue
+			}
+			if d, ok := p.reads(); !ok {
+				return d, true
+			}
+			return p.start(Operation{Kind: OperationRestart, Target: name}), true
+		}
+		if !p.down(name) && !(turn && p.sole(name)) {
+			continue
+		}
+		if !turn &&
+			(m.Pod == nil || worked || !p.overdue(m.Pod.ProgressAt) || p.failing(name) != "") {
 			continue
 		}
 		if d, ok := p.reads(); !ok {
@@ -496,6 +520,9 @@ func (p *planner) start(op Operation) Decision {
 		p.noteUpdate(op.Target)
 	}
 	p.operation(&op)
+	if op.Kind == OperationRestart && p.sole(op.Target) {
+		return p.write("begin %s of %s; it is the only member, so nobody can read or write until it is back", op.Kind, op.Target)
+	}
 	return p.write("begin %s of %s", op.Kind, op.Target)
 }
 
@@ -521,7 +548,7 @@ func (p *planner) noteUpdate(target string) {
 		}
 		// The oldest image that still runs is the one to go back to.
 		if next.Reads == 0 || m.Server.EntryVersion < next.Reads {
-			next.From, next.Reads = m.Pod.Template.Image, m.Server.EntryVersion
+			next.From, next.Reads, next.Knows = m.Pod.Template.Image, m.Server.EntryVersion, m.Server.KnownFeatures
 		}
 	}
 	p.rec.Update = &next
@@ -551,7 +578,10 @@ func (p *planner) bring(name string, learner bool) (d Decision, ready bool) {
 	if !ok {
 		return no, false
 	}
-	if m.Set == nil || m.Set.Stopped || !p.proven(m.Set.Template.Revision, use) || !p.reaches(name, m.Set.Template.Start) {
+	// Settings that work for a voter do not have to work here: the log can have
+	// moved on since that voter started.
+	stuck := m.Pod != nil && m.Pod.ReadySince.IsZero() && m.Server == nil && p.overdue(m.Pod.ProgressAt) && m.Set != nil && m.Set.Template.Revision != use.revision
+	if m.Set == nil || m.Set.Stopped || stuck || !p.proven(m.Set.Template.Revision, use) || !p.reaches(name, m.Set.Template.Start) {
 		return p.apply(name, use, learner, "start %s", name), false
 	}
 	switch {
@@ -561,8 +591,13 @@ func (p *planner) bring(name string, learner bool) (d Decision, ready bool) {
 		d = wait(ReasonStopping, "the old pod of %s stops", name)
 	case m.Pod.Template.Revision != m.Set.Template.Revision || !p.reaches(name, m.Pod.Template.Start):
 		return act(Step{Kind: StepDeletePod, Member: name, UID: m.Pod.UID}, "start %s with its new settings", name), false
+	case m.Pod.NoNode != "":
+		d = wait(ReasonNoNode, "no node takes the pod of %s: %s", name, m.Pod.NoNode)
 	case p.learner(name):
 		d = wait(ReasonJoining, "%s copies the data", name)
+		if m.Pod.Copy != "" {
+			d.Message += ": " + m.Pod.Copy
+		}
 	case m.Server != nil:
 		d = wait(ReasonJoining, "%s asks the group for a place: %s", name, m.Server.why())
 	default:

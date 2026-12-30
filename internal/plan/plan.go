@@ -167,35 +167,88 @@ func (p *planner) take() string {
 	return name
 }
 
-// reads is true if servers with the wanted image can open the log. If not,
-// the decision says why.
-func (p *planner) reads() (Decision, bool) {
-	newest, logVersion := p.rec.Release, p.rec.LogVersion
-	for _, name := range p.names {
-		m := p.seen.Members[name]
-		if m.Pod != nil && m.Pod.Template.Image == p.want.Image && (m.Server != nil || !m.Pod.ReadySince.IsZero()) &&
-			(p.voter(name) || p.view == nil && has(p.known, name)) {
-			// A voter runs this image, so the log uses nothing that is newer.
-			return Decision{}, true
-		}
-		if m.Server != nil {
-			logVersion = max(logVersion, m.Server.LogVersion)
-			if newest.older(m.Server.Release) {
-				newest = m.Server.Release
-			}
+// able is what an image can read: the newest version of a log entry and the
+// feature bits. It is false if nobody knows. A server that runs the image tells
+// it, and the record remembers it of the old image of an upgrade.
+func able(o Observed, image string) (reads, knows uint64, known bool) {
+	for _, m := range o.Members {
+		if m.Pod != nil && m.Pod.Template.Image == image && m.Server != nil && m.Server.EntryVersion != 0 {
+			return m.Server.EntryVersion, m.Server.KnownFeatures, true
 		}
 	}
-	if u := p.rec.Update; u != nil && u.From == p.want.Image {
-		if logVersion != 0 && logVersion <= u.Reads {
+	if u := o.Record.Update; u != nil && u.From == image && u.Reads != 0 {
+		return u.Reads, u.Knows, true
+	}
+	return 0, 0, false
+}
+
+// uses is what the log and the directories of the group need. The version is
+// zero if no server ever told it.
+func uses(o Observed) (version, features uint64) {
+	version, features = o.Record.LogVersion, o.Record.LogFeatures
+	for _, m := range o.Members {
+		if m.Server != nil {
+			version, features = max(version, m.Server.LogVersion), features|m.Server.LogFeatures
+		}
+	}
+	return version, features
+}
+
+// ran is true if a voter runs an image or was ready with it.
+func ran(o Observed, image string, voter func(string) bool) bool {
+	for name, m := range o.Members {
+		if m.Pod != nil && m.Pod.Template.Image == image && (m.Server != nil || !m.Pod.ReadySince.IsZero()) && voter(name) {
+			return true
+		}
+	}
+	return false
+}
+
+// reads is true if servers with the wanted image can open the log. If not,
+// the decision says why. What the servers report counts first. A voter with this
+// image proves nothing beside it: the log can have got something new while that
+// voter was stopped, and then it cannot start again.
+func (p *planner) reads() (Decision, bool) {
+	image := p.want.Image
+	version, features := uses(p.seen)
+	if reads, knows, known := able(p.seen, image); known && version != 0 {
+		if version <= reads && features&^knows == 0 {
 			return Decision{}, true
 		}
-		return decide(ReasonRollbackRefused, "no voter runs %s any more, and the log may use entries that it cannot read; set a newer image", u.From), false
+		return decide(ReasonRollbackRefused, "the log uses entries or features that %s does not know; set a newer image", image), false
+	}
+	if ran(p.seen, image, func(name string) bool { return p.voter(name) || p.view == nil && has(p.known, name) }) {
+		return Decision{}, true
+	}
+	if u := p.rec.Update; u != nil && u.From == image {
+		return decide(ReasonRollbackRefused, "no voter runs %s any more, and nobody knows whether it can read the log; set a newer image", image), false
+	}
+	newest := p.rec.Release
+	for _, m := range p.seen.Members {
+		if m.Server != nil && newest.older(m.Server.Release) {
+			newest = m.Server.Release
+		}
 	}
 	if p.want.Release != (Release{}) && p.want.Release.older(newest) {
 		return decide(ReasonDowngradeRefused, "the group runs %d.%d, and %d.%d is older; set a newer image",
 			newest.Major, newest.Minor, p.want.Release.Major, p.want.Release.Minor), false
 	}
 	return Decision{}, true
+}
+
+// CanReturn is true if an upgrade can still go back to its old image. What the
+// servers report counts. Only if they tell nothing, a voter that still runs the
+// old image does.
+func CanReturn(o Observed) bool {
+	u := o.Record.Update
+	if u == nil {
+		return false
+	}
+	version, features := uses(o)
+	if reads, knows, known := able(o, u.From); known && version != 0 {
+		return version <= reads && features&^knows == 0
+	}
+	return ran(o, u.From, func(name string) bool { return o.Record.Members[name].Voter })
 }
 
 // older compares the major and the minor number.
@@ -210,7 +263,9 @@ func (p *planner) warnings() []Warning {
 	}
 	for _, name := range p.names {
 		m := p.seen.Members[name]
-		if p.unreachable(name) {
+		if p.unreachable(name) && p.left(name) {
+			add(ReasonPodKept, name, "the member has left, but its pod stays until its node reports; delete the node if it does not come back")
+		} else if p.unreachable(name) {
 			text := "the node does not report; ask for a replacement if it does not come back"
 			if m.Pod.Deleting {
 				text = "the node does not report, so nobody stops the pod; ask for a replacement if it does not come back"
@@ -218,8 +273,13 @@ func (p *planner) warnings() []Warning {
 			add(ReasonNodeUnknown, name, "%s", text)
 		}
 		if c := m.Claim; c != nil {
-			if c.Fixed && c.Size < p.want.StorageSize && c.Labels.RetiredAt.IsZero() {
-				add(ReasonVolumeFixed, name, "the storage cannot grow, so the volume keeps its size")
+			if c.Size < p.want.StorageSize && c.Labels.RetiredAt.IsZero() {
+				switch {
+				case c.Fixed:
+					add(ReasonVolumeFixed, name, "the storage cannot grow, so the volume keeps its size")
+				case c.Refused != "":
+					add(ReasonVolumeFixed, name, "the volume keeps its size for now: %s", c.Refused)
+				}
 			}
 			if p.want.Deleted && p.want.DeleteVolumes && !p.owns(name) {
 				add(ReasonVolumeKept, name, "the claim is not of this group, so it stays; delete it by hand if nobody needs it")
@@ -247,6 +307,8 @@ func (p *planner) warnings() []Warning {
 			add(ReasonVolumeEmpty, name, "the server runs on an empty volume; ask for a replacement if the old one is lost")
 		case p.unreachable(name):
 			// It is in the list already.
+		case m.Pod != nil && m.Pod.NoNode != "":
+			add(ReasonMemberAway, name, "no node takes its pod: %s", m.Pod.NoNode)
 		default:
 			add(ReasonMemberAway, name, "the member does not take part")
 		}

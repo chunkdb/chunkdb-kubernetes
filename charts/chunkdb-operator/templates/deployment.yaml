@@ -53,6 +53,9 @@ spec:
             {{- with .Values.watchNamespaces }}
             - --watch-namespaces={{ join "," . }}
             {{- end }}
+            {{- if (.Values.nodes).read }}
+            - --read-nodes
+            {{- end }}
             - --health-probe-bind-address=:8081
             - --metrics-bind-address=:8080
           env:

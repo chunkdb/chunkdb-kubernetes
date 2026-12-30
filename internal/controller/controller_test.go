@@ -11,6 +11,8 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
+	"github.com/chunkdb/chunkdb-go/v2"
+
 	"github.com/chunkdb/chunkdb-kubernetes/api/v1beta1"
 	"github.com/chunkdb/chunkdb-kubernetes/internal/objects"
 	"github.com/chunkdb/chunkdb-kubernetes/internal/plan"
@@ -158,23 +160,27 @@ func TestProcess(t *testing.T) {
 		pod  *corev1.Pod
 		seen signs
 		want plan.Process
+		node nodeWord
 	}{
-		"runs":                    {pod(yes, yes, running), signs{}, plan.ProcessRunning},
-		"starts":                  {pod(no, no, running), ago(time.Hour, 0), plan.ProcessRunning},
-		"has just crashed":        {pod(no, no, waiting), ago(time.Minute, 0), plan.ProcessRunning},
-		"crashes again and again": {pod(no, no, waiting), signs{silent: now.Add(-time.Hour), wrote: now.Add(-5 * time.Minute)}, plan.ProcessStopped},
-		"crashed, and the kubelet says nothing any more": {pod(no, no, waiting), signs{silent: now.Add(-time.Hour), wrote: now.Add(-7 * time.Minute)}, plan.ProcessRunning},
-		"the last word is from before the silence":       {pod(no, no, waiting), signs{silent: now.Add(-time.Minute), wrote: now.Add(-2 * time.Minute)}, plan.ProcessRunning},
-		"has no node":                 {pod(no, no, waiting, func(p *corev1.Pod) { p.Spec.NodeName = "" }), ago(time.Second, 0), plan.ProcessStopped},
-		"has ended":                   {pod(no, no, waiting, func(p *corev1.Pod) { p.Status.Phase = corev1.PodFailed }), ago(time.Second, 0), plan.ProcessStopped},
-		"was ready, the node is lost": {pod(no, yes, running), ago(time.Minute, 0), plan.ProcessUnknown},
-		"stops":                       {pod(yes, yes, running, deleted), ago(0, 2*time.Minute), plan.ProcessRunning},
-		"nobody confirms the stop":    {pod(no, no, running, deleted), ago(0, 4*time.Minute), plan.ProcessUnknown},
+		"runs":                    {pod(yes, yes, running), signs{}, plan.ProcessRunning, nodeWord{}},
+		"starts":                  {pod(no, no, running), ago(time.Hour, 0), plan.ProcessRunning, nodeWord{}},
+		"has just crashed":        {pod(no, no, waiting), ago(time.Minute, 0), plan.ProcessRunning, nodeWord{}},
+		"crashes again and again": {pod(no, no, waiting), signs{silent: now.Add(-time.Hour), wrote: now.Add(-5 * time.Minute)}, plan.ProcessStopped, nodeWord{}},
+		"crashed, and the kubelet says nothing any more": {pod(no, no, waiting), signs{silent: now.Add(-time.Hour), wrote: now.Add(-7 * time.Minute)}, plan.ProcessRunning, nodeWord{}},
+		"the last word is from before the silence":       {pod(no, no, waiting), signs{silent: now.Add(-time.Minute), wrote: now.Add(-2 * time.Minute)}, plan.ProcessRunning, nodeWord{}},
+		"crashed, and the node reports":                  {pod(no, no, waiting), signs{}, plan.ProcessStopped, nodeWord{known: true, reports: true}},
+		"crashed, and the node is lost":                  {pod(no, no, waiting), signs{}, plan.ProcessUnknown, nodeWord{known: true}},
+		"a long stop, and the node reports":              {pod(no, no, running, deleted), ago(0, time.Hour), plan.ProcessRunning, nodeWord{known: true, reports: true}},
+		"has no node":                                    {pod(no, no, waiting, func(p *corev1.Pod) { p.Spec.NodeName = "" }), ago(time.Second, 0), plan.ProcessStopped, nodeWord{}},
+		"has ended":                                      {pod(no, no, waiting, func(p *corev1.Pod) { p.Status.Phase = corev1.PodFailed }), ago(time.Second, 0), plan.ProcessStopped, nodeWord{}},
+		"was ready, the node is lost":                    {pod(no, yes, running), ago(time.Minute, 0), plan.ProcessUnknown, nodeWord{}},
+		"stops":                                          {pod(yes, yes, running, deleted), ago(0, 2*time.Minute), plan.ProcessRunning, nodeWord{}},
+		"nobody confirms the stop":                       {pod(no, no, running, deleted), ago(0, 4*time.Minute), plan.ProcessUnknown, nodeWord{}},
 		"evicted from a node that is lost": {pod(no, no, waiting, deleted, func(p *corev1.Pod) {
 			p.Status.Conditions = append(p.Status.Conditions, corev1.PodCondition{Type: corev1.DisruptionTarget, Status: yes, Reason: "DeletionByTaintManager"})
-		}), ago(6*time.Minute, time.Second), plan.ProcessUnknown},
+		}), ago(6*time.Minute, time.Second), plan.ProcessUnknown, nodeWord{}},
 	} {
-		if got := processOf(test.pod, test.seen, now); got != test.want {
+		if got := processOf(test.pod, test.node, test.seen, now); got != test.want {
 			t.Errorf("%s: %q, want %q", name, got, test.want)
 		}
 	}
@@ -226,7 +232,7 @@ func TestWordOfTheKubelet(t *testing.T) {
 func TestCorrectedClockForgets(t *testing.T) {
 	m, now, pod := newMemory("a"), time.Now(), &corev1.Pod{ObjectMeta: metav1.ObjectMeta{UID: "p"}}
 	m.watch(pod, false, now)
-	m.progress(pod, server.Reading{}, now)
+	m.progress(pod, server.Reading{}, nil, time.Time{}, now)
 	m.sharedAt, m.users = now, true
 	if m.restart(0); len(m.signs) != 1 || len(m.moves) != 1 {
 		t.Error("nothing was corrected")
@@ -325,5 +331,52 @@ func TestRepeatedSteps(t *testing.T) {
 	}
 	if m.again("CreateUsers") || m.again("SetBudget") {
 		t.Error("another step gets the pause too")
+	}
+}
+
+func TestProgressOfACopy(t *testing.T) {
+	total := uint64(1000)
+	now, pod := time.Date(2027, 1, 1, 0, 0, 0, 0, time.UTC), &corev1.Pod{ObjectMeta: metav1.ObjectMeta{UID: "p"}}
+	for _, test := range []struct {
+		copy chunkdb.ReplicationCopy
+		ago  time.Duration
+		text string
+	}{
+		{chunkdb.ReplicationCopy{State: "copying", Bytes: 459, TotalBytes: &total, Idle: 3 * time.Second}, 3 * time.Second, "about 40% is here"},
+		{chunkdb.ReplicationCopy{State: "waiting", FailedTries: 3, Idle: time.Hour}, time.Hour, "after 3 failed tries"},
+		{chunkdb.ReplicationCopy{State: "preparing", Idle: time.Hour}, 0, "the leader prepares it"},
+		{chunkdb.ReplicationCopy{State: "preparing", Idle: 5 * time.Hour}, 5 * time.Hour, "the leader prepares it"},
+		{chunkdb.ReplicationCopy{State: "something new", Idle: time.Minute}, time.Minute, "it has begun"},
+	} {
+		// An operator that has just started knows it too.
+		if got := newMemory("a").progress(pod, server.Reading{Server: &plan.Server{}}, &test.copy, time.Time{}, now); !got.Equal(now.Add(-test.ago)) {
+			t.Errorf("%+v: moved at %s", test.copy, got)
+		}
+		if got := copyText(&test.copy); !strings.Contains(got, test.text) {
+			t.Errorf("%+v: %q", test.copy, got)
+		}
+	}
+	if copyText(nil) != "" {
+		t.Error("no copy has a text")
+	}
+}
+
+// A member that had nothing to do for hours stands still only since it fell silent. The word of the leader that a member
+// installs its copy counts only while the member answers.
+func TestStandstillBeginsWithTheSilence(t *testing.T) {
+	m, begin, pod := newMemory("a"), time.Date(2027, 1, 1, 0, 0, 0, 0, time.UTC), &corev1.Pod{ObjectMeta: metav1.ObjectMeta{UID: "p"}}
+	silent := server.Reading{Err: &server.Error{Member: "a"}}
+	m.progress(pod, server.Reading{}, nil, time.Time{}, begin)
+	later := begin.Add(3 * time.Hour)
+	if got := m.progress(pod, silent, nil, later.Add(-time.Minute), later); !got.Equal(later.Add(-time.Minute)) {
+		t.Errorf("an idle member stands still since %s", got)
+	}
+	installing := &chunkdb.ReplicationCopy{State: "installing", Idle: time.Hour}
+	if got := m.progress(pod, silent, installing, begin, later); !got.Equal(later.Add(-time.Hour)) {
+		t.Errorf("a member that is gone moved at %s", got)
+	}
+	m.progress(pod, server.Reading{Server: &plan.Server{}}, installing, time.Time{}, later)
+	if got := m.progress(pod, silent, nil, begin, later.Add(time.Minute)); got.Before(later) {
+		t.Errorf("the end of the copy is forgotten: %s", got)
 	}
 }

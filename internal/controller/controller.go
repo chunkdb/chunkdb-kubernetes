@@ -92,6 +92,7 @@ func (r *Reconciler) Reconcile(ctx context.Context, request ctrl.Request) (ctrl.
 	}
 	m.turn.Lock()
 	defer m.turn.Unlock()
+	m.restart(r.Clock.corrected.Load())
 
 	w := &work{Reconciler: r, key: request.NamespacedName, memory: m, known: group}
 	pause, err := w.run(ctx)

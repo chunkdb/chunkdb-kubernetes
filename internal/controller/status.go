@@ -192,6 +192,9 @@ func (w *work) certificateCondition(l *look, set func(kind string, on bool, reas
 	case len(missing) > 0:
 		set(kind, false, reasonNames, "the certificate does not have these names: "+strings.Join(missing, ", ")+"; "+wayOut(l.group))
 	default:
+		if len(certificatesOf(s.bundle)) > len(certificatesOf(s.ca)) {
+			ends += fmt.Sprintf("; the ConfigMap %s has an earlier CA too, until you delete it and the operator makes it again", objects.CAConfigMap(l.group.Name))
+		}
 		set(kind, true, "Valid", ends)
 	}
 }

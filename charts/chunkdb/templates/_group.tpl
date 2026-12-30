@@ -4,7 +4,7 @@
 
 {{/* The number of servers. */}}
 {{- define "chunkdb.members" -}}
-{{- ternary .Values.group.members 1 .Values.group.enabled | int -}}
+{{- if (.Values.group).enabled }}{{ int .Values.group.members }}{{ else }}1{{ end -}}
 {{- end -}}
 
 {{- define "chunkdb.membersDomain" -}}
@@ -24,9 +24,12 @@ Then the servers still keep the group safe: they create no group beside another 
 {{- define "chunkdb.validate" -}}
 {{- $root := . -}}
 {{- $fullname := include "chunkdb.fullname" . -}}
-{{- $group := .Values.group -}}
+{{- $group := .Values.group | default dict -}}
 {{- $flags := .Values.flags | default dict -}}
 {{- if $group.enabled -}}
+{{- if not (and $group.members $group.peerSecret $group.probe) -}}
+{{- fail "the release has no default values for group, because an older chart made it: use helm upgrade --reset-then-reuse-values" -}}
+{{- end -}}
 {{- /* A list from a cluster is never empty, also if it has no items. */ -}}
 {{- if and (not (and .Values.auth.existingSecret $group.peerSecret.existingSecret)) (not (lookup "apps/v1" "StatefulSet" .Release.Namespace "")) -}}
 {{- fail "The chart is rendered without access to the cluster, so each time it would make a new peer secret and a new password, and members with different secrets lose each other. Set group.peerSecret.existingSecret and auth.existingSecret to Secrets of yours. To look at the objects of the chart with access to the cluster, use --dry-run=server." -}}
@@ -74,7 +77,7 @@ Then the servers still keep the group safe: they create no group beside another 
 {{- fail (printf "%s is a standalone server, and an upgrade cannot turn it into a group. The guide has the steps: docs/GROUP.md" $fullname) -}}
 {{- end -}}
 {{- if and $old (not $group.enabled) -}}
-{{- fail (printf "%s is a group, and nothing turns it back into a standalone server. Set group.enabled, for example with --reuse-values." $fullname) -}}
+{{- fail (printf "%s is a group, and nothing turns it back into a standalone server. Set group.enabled, for example with --reset-then-reuse-values." $fullname) -}}
 {{- end -}}
 {{- if $old -}}
 {{- if lt (int $group.members) (int $old) -}}
@@ -84,7 +87,7 @@ Then the servers still keep the group safe: they create no group beside another 
 {{- fail "set group.id before you raise group.members, so that the new servers can only join this group" -}}
 {{- end -}}
 {{- if and $id (not $group.id) -}}
-{{- fail (printf "group.id is %s and cannot go. Set it, for example with --reuse-values." $id) -}}
+{{- fail (printf "group.id is %s and cannot go. Set it, for example with --reset-then-reuse-values." $id) -}}
 {{- end -}}
 {{- if and $id (ne $id $group.id) (ne $id $group.replacesID) -}}
 {{- fail (printf "group.id is %s and cannot change. If it was wrong, name it in group.replacesID." $id) -}}
@@ -158,7 +161,7 @@ Then the servers still keep the group safe: they create no group beside another 
 
 {{- define "chunkdb.affinity" -}}
 {{- $affinity := deepCopy (.Values.affinity | default dict) -}}
-{{- if and .Values.group.enabled (not (hasKey $affinity "podAntiAffinity")) -}}
+{{- if and (.Values.group).enabled (not (hasKey $affinity "podAntiAffinity")) -}}
 {{- $term := dict "topologyKey" "kubernetes.io/hostname" "labelSelector" (dict "matchLabels" (include "chunkdb.selectorLabels" . | fromYaml)) -}}
 {{- if eq .Values.group.hosts "Require" -}}
 {{- $_ := set $affinity "podAntiAffinity" (dict "requiredDuringSchedulingIgnoredDuringExecution" (list $term)) -}}
@@ -208,11 +211,24 @@ WARNING: the Service is open to the outside, but a client there cannot follow th
 
 NOW SET group.id. Use the group_id that the last command prints. Until then, a group that loses all its volumes starts again as a new, empty one:
 
-  helm -n {{ $namespace }} upgrade {{ .Release.Name }} CHART --reuse-values --set group.id=GROUP_ID
+  helm -n {{ $namespace }} upgrade {{ .Release.Name }} CHART --reset-then-reuse-values --set group.id=GROUP_ID
   scripts/restart-group.sh {{ $namespace }} {{ $fullname }}
 {{- end }}
 
 Never scale the StatefulSet. The guide docs/GROUP.md says how to upgrade, grow and replace a lost volume.
 
 helm uninstall keeps the volume claims data-{{ $fullname }}-N and the Secrets that the chart made. A new install with the same name and values uses them again.
+{{- end -}}
+
+{{/* Where a job finds the server: for a group all members, because any of them can be away. */}}
+{{- define "chunkdb.addresses" -}}
+{{- if (.Values.group).enabled -}}
+{{- $addresses := list -}}
+{{- range $number := until (int .Values.group.members) -}}
+{{- $addresses = append $addresses (printf "%s-%d.%s:4242" (include "chunkdb.fullname" $) $number (include "chunkdb.membersDomain" $)) -}}
+{{- end -}}
+{{- join "," $addresses -}}
+{{- else -}}
+{{- include "chunkdb.podAddress" . -}}
+{{- end -}}
 {{- end -}}

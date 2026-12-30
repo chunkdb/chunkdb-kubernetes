@@ -32,6 +32,35 @@ app.kubernetes.io/managed-by: {{ .Release.Service }}
 {{- end -}}
 {{- end -}}
 
+{{- define "chunkdb.backupImage" -}}
+{{- if .Values.backup.image.digest -}}
+{{ .Values.backup.image.repository }}@{{ .Values.backup.image.digest }}
+{{- else -}}
+{{ .Values.backup.image.repository }}:{{ .Values.backup.image.tag | default .Chart.Version }}
+{{- end -}}
+{{- end -}}
+
+{{/* The network policy lets these pods in. They must not have the labels of the server, or the Services would choose them. */}}
+{{- define "chunkdb.backupPodLabels" -}}
+chunkdb.eventvoid.dev/backup-of: {{ include "chunkdb.fullname" . }}
+{{- end -}}
+
+{{/* A CronJob has a shorter name than other objects. The hash keeps two names apart that differ only in the part that is cut. */}}
+{{- define "chunkdb.backupName" -}}
+{{- $fullname := include "chunkdb.fullname" . -}}
+{{- if gt (len $fullname) 45 -}}
+{{- printf "%s-%s-backup" ($fullname | trunc 36 | trimSuffix "-") ($fullname | sha256sum | trunc 8) -}}
+{{- else -}}
+{{- $fullname }}-backup
+{{- end -}}
+{{- end -}}
+
+{{/* The name in the certificate. It also reaches a server that is not ready. */}}
+{{- define "chunkdb.podAddress" -}}
+{{- $fullname := include "chunkdb.fullname" . -}}
+{{ $fullname }}-0.{{ include "chunkdb.membersService" . }}.{{ .Release.Namespace }}.svc:4242
+{{- end -}}
+
 {{- define "chunkdb.membersService" -}}
 {{ include "chunkdb.fullname" . }}-members
 {{- end -}}
@@ -78,7 +107,7 @@ app.kubernetes.io/managed-by: {{ .Release.Service }}
 - --tls-key
 - /run/chunkdb/tls/tls.key
 {{- end }}
-{{- if .Values.group.enabled }}
+{{- if (.Values.group).enabled }}
 {{ include "chunkdb.groupArgs" . }}
 {{- end }}
 {{- range $name, $value := .Values.flags }}

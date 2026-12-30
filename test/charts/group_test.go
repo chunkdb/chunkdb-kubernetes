@@ -13,7 +13,9 @@ import (
 	"testing"
 
 	appsv1 "k8s.io/api/apps/v1"
+	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
+	networkingv1 "k8s.io/api/networking/v1"
 	policyv1 "k8s.io/api/policy/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 )
@@ -82,6 +84,31 @@ func TestGroupID(t *testing.T) {
 	known := args(ownSecrets + "  id: " + groupID)
 	if slices.Contains(known, "--replication-create") || flagValue(t, known, "--replication-group") != groupID {
 		t.Errorf("with an ID: %q", known)
+	}
+}
+
+// The job asks every member under its name in the certificate, and only a policy with its label lets it in.
+func TestGroupBackup(t *testing.T) {
+	objects := render(t, "chunkdb", ownSecrets+"  members: 5\nnetworkPolicy: {clients: []}\nbackup: {enabled: true, existingSecret: saver, existingClaim: backups}")
+	job := one[*batchv1.CronJob](t, objects).Spec.JobTemplate.Spec.Template
+	uri := flagValue(t, job.Spec.Containers[0].Args, "--uri")
+	addresses := strings.Split(strings.TrimSuffix(strings.TrimPrefix(uri, "chunks://backup@"), "/"), ",")
+	peers := strings.Split(flagValue(t, one[*appsv1.StatefulSet](t, objects).Spec.Template.Spec.Containers[0].Args, "--replication-peers"), ",")
+	for i, peer := range peers {
+		if len(addresses) != len(peers) || peer != "chunks://"+addresses[i]+"/" {
+			t.Fatalf("the job asks %q, the members are %q", addresses, peers)
+		}
+	}
+	allowed := false
+	for _, rule := range one[*networkingv1.NetworkPolicy](t, objects).Spec.Ingress {
+		for _, peer := range rule.From {
+			if peer.PodSelector != nil && maps.Equal(peer.PodSelector.MatchLabels, job.Labels) {
+				allowed = len(rule.Ports) == 1 && rule.Ports[0].Port.StrVal == "chunkdb"
+			}
+		}
+	}
+	if !allowed {
+		t.Error("the network policy does not let the job in")
 	}
 }
 

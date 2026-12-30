@@ -39,7 +39,7 @@ kubectl -n maps get secret world-chunkdb-tls -o go-template='{{index .data "ca.c
 export CHUNKDB_PASSWORD=$(kubectl -n maps get secret world-chunkdb-admin -o go-template='{{.data.password | base64decode}}')
 kubectl -n maps port-forward pod/world-chunkdb-0 4242 &
 chunk-cli --uri chunks://admin@localhost:4242/ --tls-ca ca.crt "SHOW REPLICATION GROUP"
-helm -n maps upgrade world charts/chunkdb --reuse-values --set group.id=<group_id from the output>
+helm -n maps upgrade world charts/chunkdb --reset-then-reuse-values --set group.id=<group_id from the output>
 scripts/restart-group.sh maps world-chunkdb
 ```
 
@@ -58,7 +58,7 @@ From your machine, forward the port of one member as above. For writes and for `
 `helm upgrade` changes the StatefulSet but restarts no pod. Kubernetes could otherwise restart one member while another one is away, and the group would take no writes. Restart the members with the script:
 
 ```sh
-helm -n maps upgrade world charts/chunkdb --reuse-values --set image.tag=2.0.1
+helm -n maps upgrade world charts/chunkdb --reset-then-reuse-values --set image.tag=2.0.1
 scripts/restart-group.sh maps world-chunkdb
 ```
 
@@ -69,14 +69,14 @@ scripts/restart-group.sh maps world-chunkdb
 - If nothing moves for 30 minutes, the script stops with an error and leaves the other members alone. You can run it again at any time. `--timeout` changes the limit, for example for large copies.
 - A pod that fails or moves meanwhile already takes the new version. Finish the restart soon after an upgrade.
 
-Pass all your values again with `--reuse-values`. The chart refuses an upgrade that drops `group.enabled` or `group.id`, or that changes the name of the servers.
+Pass all your values again with `--reset-then-reuse-values`. The chart refuses an upgrade that drops `group.enabled` or `group.id`, or that changes the name of the servers.
 
 ### Go back
 
 Go back with an upgrade that sets the old values, and run the script again:
 
 ```sh
-helm -n maps upgrade world charts/chunkdb --reuse-values --set image.tag=2.0.0
+helm -n maps upgrade world charts/chunkdb --reset-then-reuse-values --set image.tag=2.0.0
 scripts/restart-group.sh maps world-chunkdb
 ```
 
@@ -126,7 +126,7 @@ If two of three volumes are lost, the group takes no writes and this way does no
 Set `group.id` first. Then raise `group.members` to 5 or 7. Each member needs a node of its own, unless `group.hosts` is `Prefer`. The new servers copy the data and get their votes by themselves. After that, restart the old members once, so that they know the longer list.
 
 ```sh
-helm -n maps upgrade world charts/chunkdb --reuse-values --set group.members=5
+helm -n maps upgrade world charts/chunkdb --reset-then-reuse-values --set group.members=5
 kubectl -n maps wait statefulset/world-chunkdb --for=jsonpath='{.status.readyReplicas}'=5 --timeout=1h
 scripts/restart-group.sh maps world-chunkdb
 ```
@@ -186,6 +186,16 @@ To move to a Secret of your own, create it with the present value first and set 
 
 **Password of the readiness probe.** If you change the password of the user, all members become not ready at once until Kubernetes has delivered the new file. So use a second user: create it with a new Secret, set `group.probe.user` and `group.probe.existingSecret`, run the script, and drop the old user last.
 
+## Back up
+
+Three copies do not help against a wrong statement or the loss of all volumes, so make backups too. The [scheduled job](BACKUP.md) works for a group. It finds the members by itself and copies from the follower that is least behind, so the writes of the leader go on. It needs one more right than for a single server:
+
+```sh
+chunk-cli --uri chunks://admin@localhost:4242/ --tls-ca ca.crt "GRANT MONITOR ON * TO backup"
+```
+
+A restore always makes a new group. Follow the [guide of the server](https://github.com/chunkdb/chunkdb/blob/main/docs/backup/replication-group.md), because the chart has no step for it.
+
 ## Know when a member is ready
 
 A pod is ready after its member has caught up with the leader once, and as long as the server answers. Kubernetes then counts it in the disruption budget, which lets one member go at a time.
@@ -196,7 +206,7 @@ A server that answers can still refuse reads, for example after a failure of its
 (umask 077 && openssl rand -hex 24 > probe.password)
 chunk-cli --uri chunks://admin@localhost:4242/ --tls-ca ca.crt --new-password-file probe.password "CREATE USER probe PASSWORD"
 kubectl -n maps create secret generic world-probe --from-file=password=probe.password
-helm -n maps upgrade world charts/chunkdb --reuse-values --set group.probe.existingSecret=world-probe
+helm -n maps upgrade world charts/chunkdb --reset-then-reuse-values --set group.probe.existingSecret=world-probe
 scripts/restart-group.sh maps world-chunkdb
 ```
 

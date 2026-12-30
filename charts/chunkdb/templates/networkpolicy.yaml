@@ -12,7 +12,7 @@ spec:
   policyTypes: [Ingress, Egress]
   # A rule with an empty list of sources would allow everybody, so an empty list gives no rule.
   ingress:
-    {{- if .Values.group.enabled }}
+    {{- if (.Values.group).enabled }}
     # The members of the group.
     - from:
         - podSelector:
@@ -24,6 +24,15 @@ spec:
     {{- with .Values.networkPolicy.clients }}
     - from:
         {{- toYaml . | nindent 8 }}
+      ports:
+        - port: chunkdb
+    {{- end }}
+    {{- /* --reuse-values has no values for what a later chart adds. */}}
+    {{- if (.Values.backup).enabled }}
+    - from:
+        - podSelector:
+            matchLabels:
+              {{- include "chunkdb.backupPodLabels" . | nindent 14 }}
       ports:
         - port: chunkdb
     {{- end }}
@@ -39,7 +48,7 @@ spec:
     - ports:
         - {port: 53, protocol: UDP}
         - {port: 53, protocol: TCP}
-    {{- if .Values.group.enabled }}
+    {{- if (.Values.group).enabled }}
     - to:
         - podSelector:
             matchLabels:

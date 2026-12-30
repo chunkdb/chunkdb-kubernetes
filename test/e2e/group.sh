@@ -2,14 +2,16 @@
 # Tests a group of the chart chunkdb in a kind cluster with three workers. A client writes one block after another all the time,
 # while members are deleted, killed, restarted, replaced and added. At the end every member must have every acknowledged write.
 #
-# Needs kubectl, helm, openssl and jq, and two images that the cluster has.
+# Needs kubectl, helm, openssl and jq, and three images that the cluster has.
 #   CHUNKDB_IMAGE         the server image, default chunkdb:e2e
 #   CHUNKDB_CLIENT_IMAGE  the same image with chunk-cli in it, default chunkdb-client:e2e
+#   BACKUP_IMAGE          the image with chunkdb-backup, default chunkdb-operator:e2e
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 
 image=${CHUNKDB_IMAGE:-chunkdb:e2e}
 client_image=${CHUNKDB_CLIENT_IMAGE:-chunkdb-client:e2e}
+backup_image=${BACKUP_IMAGE:-chunkdb-operator:e2e}
 namespace=chunkdb-group
 release=world
 name=world-chunkdb
@@ -85,6 +87,7 @@ has_leader() { [[ -n $(leader) ]]; }
 uid() { kube get "$1" --ignore-not-found -o jsonpath='{.metadata.uid}'; }
 uids() { kube get pods -l app.kubernetes.io/instance="$release" -o jsonpath='{.items[*].metadata.uid}'; }
 replaced() { [[ -n $(uid "$1") && $(uid "$1") != "$2" ]]; }
+pod_ended() { [[ $(kube get pod "$1" -o jsonpath='{.status.phase}') =~ ^(Succeeded|Failed)$ ]]; }
 ready_members() { kube wait "statefulset/$name" --for=jsonpath='{.status.readyReplicas}'="$1" --timeout=10m; }
 
 # The number of the last acknowledged write. Repeats a failed read, because it says nothing about the writes.
@@ -256,10 +259,93 @@ helm upgrade "$release" charts/chunkdb "${chart[@]}" --set group.replacesID="$wr
 scripts/restart-group.sh "$namespace" "$name"
 writes_go_on "a wrong ID"
 
+# Runs the backup job once under the load. It has to succeed and to copy from a follower.
+backup_now() {
+    local job=$1 leader_before leader_after log
+    leader_before=$(leader)
+    kube create job "$job" --from="cronjob/$name-backup"
+    if ! kube wait "job/$job" --for=condition=Complete --timeout=5m; then
+        kube logs "job/$job" --all-containers >&2 || true
+        fail "the backup $job failed"
+    fi
+    leader_after=$(leader)
+    log=$(kube logs "job/$job" --container backup)
+    echo "$log"
+    grep -q "copying from $name-[0-9] " <<< "$log" || fail "the backup $job names no member"
+    if [[ $leader_before == "$leader_after" ]] && grep -q "copying from $leader_after " <<< "$log"; then
+        fail "the backup $job came from the leader"
+    fi
+}
+
+step "back up the group under load"
+(umask 077 && openssl rand -hex 24 > "$work/backup.password")
+kube exec -i client -- sh -c 'umask 077; cat > /tmp/backup.password' < "$work/backup.password"
+leader_cli --new-password-file /tmp/backup.password "CREATE USER backup PASSWORD"
+leader_cli "GRANT BACKUP ON * TO backup"
+leader_cli "GRANT MONITOR ON * TO backup"
+kube create secret generic backup --from-file=password="$work/backup.password"
+kube create -f - <<EOF
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata: {name: backups}
+spec:
+  accessModes: [ReadWriteOnce]
+  resources: {requests: {storage: 1Gi}}
+EOF
+before=$(uids)
+chart+=(--set backup.enabled=true --set backup.existingSecret=backup --set backup.existingClaim=backups
+    --set backup.staging.size=1Gi --set backup.schedule="0 0 1 1 *"
+    --set backup.image.repository="${backup_image%:*}" --set backup.image.tag="${backup_image##*:}")
+helm upgrade "$release" charts/chunkdb "${chart[@]}"
+written=$(acknowledged)
+backup_now backup-1
+same "pods after a backup" "$(uids)" "$before"
+writes_go_on "a backup"
+# The backup passes the checks of a restore, is one of this group, and has every write that was acknowledged before it.
+# A standalone server on the restored directory counts them.
+kube create -f - <<EOF
+apiVersion: v1
+kind: Pod
+metadata: {name: look}
+spec:
+  restartPolicy: Never
+  automountServiceAccountToken: false
+  securityContext: {runAsNonRoot: true, runAsUser: 999, runAsGroup: 999, fsGroup: 999, seccompProfile: {type: RuntimeDefault}}
+  containers:
+    - name: look
+      image: $client_image
+      command:
+        - bash
+        - -euxo
+        - pipefail
+        - -c
+        - |
+          cd /backups/group-$group
+          test "\$(ls | wc -l)" = 2
+          chunkdb_restore --check ./*.ckst | tee /tmp/checked
+          grep -q "^replication origin: copied from group=$group " /tmp/checked
+          chunkdb_restore ./*.ckst /tmp/restored
+          chunkdb_verify --data-dir /tmp/restored
+          chunkdb_server --data-dir /tmp/restored --auth none --listen-uri chunk://127.0.0.1:4242/ > /tmp/log 2>&1 &
+          for attempt in \$(seq 30); do
+              if chunk-cli --uri chunk://127.0.0.1:4242/ PING; then break; fi
+              sleep 1
+          done
+          chunk-cli --uri chunk://127.0.0.1:4242/ "AGGREGATE BLOCKS 1 0 TO $written 0 FROM numbers COUNT(*)" | tee /tmp/count
+          grep -qx "count(\*) = $written" /tmp/count
+      securityContext: {allowPrivilegeEscalation: false, capabilities: {drop: [ALL]}}
+      volumeMounts: [{name: backups, mountPath: /backups}]
+  volumes: [{name: backups, persistentVolumeClaim: {claimName: backups}}]
+EOF
+eventually 180 "the end of the look at the backup" pod_ended look
+kube logs look
+same "the look at the backup" "$(kube get pod look -o jsonpath='{.status.phase}')" Succeeded
+
 step "stop at a member that does not start, and repair it"
 helm upgrade "$release" charts/chunkdb "${chart[@]}" --set flags.workers=many
 if scripts/restart-group.sh --timeout 60 "$namespace" "$name"; then fail "the script went on after a member that does not start"; fi
 same "ready members" "$(kube get "statefulset/$name" -o jsonpath='{.status.readyReplicas}')" 2
+backup_now backup-2
 helm upgrade "$release" charts/chunkdb "${chart[@]}"
 scripts/restart-group.sh "$namespace" "$name"
 eventually 120 "the group tolerates one failure" tolerates 1

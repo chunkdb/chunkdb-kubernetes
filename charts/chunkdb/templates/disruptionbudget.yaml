@@ -1,4 +1,4 @@
-{{- if .Values.group.enabled }}
+{{- if (.Values.group).enabled }}
 # One member can be away. Everything that evicts pods asks this budget first, such as a node drain.
 apiVersion: policy/v1
 kind: PodDisruptionBudget

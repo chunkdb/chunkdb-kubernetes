@@ -1,5 +1,5 @@
 {{- $fullname := include "chunkdb.fullname" . }}
-{{- $group := .Values.group }}
+{{- $group := .Values.group | default dict }}
 {{- include "chunkdb.validate" . }}
 {{- if and .Values.metrics.enabled (not .Values.metrics.existingSecret) }}
 {{- fail "metrics.enabled needs metrics.existingSecret, a Secret with the password of metrics.user" }}
@@ -155,7 +155,7 @@ spec:
           args:
             - --uri
             # The name in the certificate. Kubernetes sets the host name of the pod.
-            - {{ printf "%s://%s@%s.%s:4242/" (ternary "chunks" "chunk" .Values.tls.enabled) .Values.metrics.user (ternary "$(POD_NAME)" (printf "%s-0" $fullname) $group.enabled) (include "chunkdb.membersDomain" .) | quote }}
+            - {{ printf "%s://%s@%s/" (ternary "chunks" "chunk" .Values.tls.enabled) .Values.metrics.user (ternary (printf "$(POD_NAME).%s:4242" (include "chunkdb.membersDomain" .)) (include "chunkdb.podAddress" .) ($group.enabled | default false)) | quote }}
             - --password-file
             - {{ printf "/run/chunkdb/monitor/%s" .Values.metrics.passwordKey | quote }}
             {{- if .Values.tls.enabled }}

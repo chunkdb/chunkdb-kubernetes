@@ -119,6 +119,7 @@ rules:
   - get
   - create
   - update
+  - delete
 - apiGroups:
   - monitoring.coreos.com
   resources:

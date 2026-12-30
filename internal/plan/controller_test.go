@@ -4,8 +4,10 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"crypto/x509"
 	"encoding/base64"
 	"encoding/json"
+	"encoding/pem"
 	"errors"
 	"flag"
 	"fmt"
@@ -36,7 +38,9 @@ import (
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/apimachinery/pkg/runtime/serializer"
 	"k8s.io/apimachinery/pkg/types"
+	clienttesting "k8s.io/client-go/testing"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
@@ -58,9 +62,16 @@ import (
 var thorough = flag.Bool("thorough", false, "stop the operator at every request, and run more histories under stress")
 
 var (
-	scheme = allKinds()
-	mapper = testrestmapper.TestOnlyStaticRESTMapper(scheme)
+	scheme  = allKinds()
+	mapper  = testrestmapper.TestOnlyStaticRESTMapper(scheme)
+	decoder = serializer.NewCodecFactory(scheme).UniversalDecoder()
 )
+
+// newCluster begins a fake API server. Its tracker leaves out the managed fields, which nothing here reads and which take
+// most of the time.
+func newCluster() *fake.ClientBuilder {
+	return fake.NewClientBuilder().WithScheme(scheme).WithRESTMapper(mapper).WithObjectTracker(clienttesting.NewObjectTracker(scheme, decoder))
+}
 
 // allKinds has the kinds of other operators too. The fake client would add them at the first use, and all tests share
 // one scheme.
@@ -101,9 +112,23 @@ type rig struct {
 	refusals    int
 	between     func() // runs once, after the servers have answered and before the objects are read
 	// view is how the operator got its present look: asked, then read from the API server or from the cache.
-	view     string
-	looks    int // in a row from the API server
-	statuses []v1beta1.ChunkdbGroupStatus
+	view        string
+	looks       int // in a row from the API server
+	statuses    []v1beta1.ChunkdbGroupStatus
+	limits      []time.Duration                    // of the silent members
+	words       map[types.UID]*word                // the last word of each kubelet
+	conflicts   map[string]int                     // how many of these requests meet a conflict
+	after       func(verb string, o client.Object) // runs after a write of the operator
+	denied      bool                               // the servers know another password, until the operator connects anew
+	connects    int
+	certificate func() []byte // what the servers show in place of the Secret
+}
+
+// word is what a kubelet said last, and since when it says nothing.
+type word struct {
+	ready bool
+	state corev1.ContainerState
+	lost  time.Time
 }
 
 type events struct {
@@ -119,9 +144,9 @@ func (e *events) Eventf(_, _ runtime.Object, kind, reason, action, note string, 
 
 func newRig(t testing.TB, seed uint64, spec v1beta1.ChunkdbGroupSpec) *rig {
 	r := &rig{t: t, sim: plan.NewSimulation(seed, 7), key: types.NamespacedName{Namespace: "maps", Name: "world"}, spec: spec,
-		used: map[string]bool{}, events: &events{}}
+		used: map[string]bool{}, events: &events{}, words: map[types.UID]*word{}, conflicts: map[string]int{}}
 	r.api = interceptor.NewClient(
-		fake.NewClientBuilder().WithScheme(scheme).WithRESTMapper(mapper).WithStatusSubresource(&v1beta1.ChunkdbGroup{}, &corev1.Pod{}).Build(),
+		newCluster().WithStatusSubresource(&v1beta1.ChunkdbGroup{}, &corev1.Pod{}).Build(),
 		interceptor.Funcs{Create: func(ctx context.Context, c client.WithWatch, o client.Object, opts ...client.CreateOption) error {
 			if o.GetUID() == "" {
 				r.uids++
@@ -195,7 +220,11 @@ func (r *rig) restart() {
 	}}
 	r.reconciler = &controller.Reconciler{
 		Client: cached, Direct: direct, Events: r.events, Clock: controller.ClockOf(r.sim.Now), Random: rand.Reader,
-		Connect:  func(server.Config) (controller.Servers, error) { return &simServers{r}, nil },
+		Connect: func(server.Config) (controller.Servers, error) {
+			r.denied = false
+			r.connects++
+			return &simServers{r}, nil
+		},
 		Operator: objects.Operator{Namespace: "operators", PodLabels: map[string]string{"app": "operator"}, ClusterDomain: "cluster.local"},
 	}
 }
@@ -284,10 +313,17 @@ func (r *rig) operatorClient(api client.WithWatch) client.WithWatch {
 			if verb == "get" || verb == "list" {
 				return request()
 			}
+			if key := verb + " " + resourceOf(o); r.conflicts[key] > 0 {
+				r.conflicts[key]--
+				return apierrors.NewConflict(schema.GroupResource{Resource: resourceOf(o)}, name, errors.New("somebody was faster"))
+			}
 			r.judge(verb, o)
 			err := request()
 			if err == nil {
 				r.writes = append(r.writes, what)
+				if object, ok := o.(client.Object); ok && r.after != nil {
+					r.after(verb, object)
+				}
 			}
 			return err
 		})
@@ -416,6 +452,11 @@ func (s *simServers) ReadAll(_ context.Context, targets []server.Target) map[str
 					}
 				}
 			}
+			if reading.Err != nil {
+				s.r.limits = append(s.r.limits, target.Limit)
+			} else if s.r.denied {
+				reading.Err, reading.Server = &server.Error{Member: target.Member, Failure: server.Denied, Text: "denied"}, nil
+			}
 			readings[target.Member] = reading
 		}
 		return nil
@@ -426,6 +467,22 @@ func (s *simServers) ReadAll(_ context.Context, targets []server.Target) map[str
 		between()
 	}
 	return readings
+}
+
+func (s *simServers) Certificate(_ context.Context, target server.Target) (*x509.Certificate, error) {
+	if s.r.certificate != nil {
+		block, _ := pem.Decode(s.r.certificate())
+		return x509.ParseCertificate(block.Bytes)
+	}
+	set, secret := &appsv1.StatefulSet{}, &corev1.Secret{}
+	if err := s.r.api.Get(context.Background(), types.NamespacedName{Namespace: "maps", Name: target.Member}, set); err != nil {
+		return nil, err
+	}
+	if err := s.r.api.Get(context.Background(), types.NamespacedName{Namespace: "maps", Name: objects.MountedTLSSecret(set.Spec.Template.Spec)}, secret); err != nil {
+		return nil, err
+	}
+	block, _ := pem.Decode(secret.Data[corev1.TLSCertKey])
+	return x509.ParseCertificate(block.Bytes)
 }
 
 func (s *simServers) HasUsers(context.Context, server.Target) (has bool, err error) {
@@ -560,15 +617,38 @@ func (r *rig) round() {
 	}
 }
 
-// show writes the status of a pod as its kubelet and the node controller do.
+// show writes the status of a pod as its kubelet and the node controller do. If the node is lost, the last word of the
+// kubelet stays. Only the condition Ready of a pod that was ready changes, and after five minutes the pod is evicted.
 func (r *rig) show(pod *corev1.Pod, p plan.SimulatedPod) {
+	ctx := context.Background()
 	truth := func(b bool) corev1.ConditionStatus {
 		if b {
 			return corev1.ConditionTrue
 		}
 		return corev1.ConditionFalse
 	}
-	ready := p.Ready && p.Process != plan.ProcessUnknown
+	said := r.words[pod.UID]
+	if said == nil {
+		said = &word{state: corev1.ContainerState{Waiting: &corev1.ContainerStateWaiting{Reason: "ContainerCreating"}}}
+		r.words[pod.UID] = said
+	}
+	if p.Process != plan.ProcessUnknown {
+		said.ready, said.lost = p.Ready, time.Time{}
+		said.state = corev1.ContainerState{Waiting: &corev1.ContainerStateWaiting{Reason: "CrashLoopBackOff"}}
+		if p.Process == plan.ProcessRunning {
+			said.state = corev1.ContainerState{Running: &corev1.ContainerStateRunning{}}
+		}
+	} else if said.lost.IsZero() {
+		said.lost = r.sim.Now()
+	}
+	if p.Node >= 0 && pod.Spec.NodeName == "" {
+		stays := int64(300)
+		pod.Spec.NodeName = fmt.Sprint("node-", p.Node)
+		pod.Spec.Tolerations = []corev1.Toleration{{Key: corev1.TaintNodeUnreachable, Operator: corev1.TolerationOpExists,
+			Effect: corev1.TaintEffectNoExecute, TolerationSeconds: &stays}}
+		r.must(r.api.Update(ctx, pod))
+	}
+	ready := said.ready && said.lost.IsZero()
 	pod.Status.PodIP = ""
 	if p.Node >= 0 {
 		pod.Status.PodIP = address(p.UID)
@@ -578,14 +658,17 @@ func (r *rig) show(pod *corev1.Pod, p plan.SimulatedPod) {
 		since = metav1.NewTime(p.ReadySince)
 	}
 	pod.Status.Conditions = []corev1.PodCondition{{Type: corev1.PodReady, Status: truth(ready), LastTransitionTime: since},
-		{Type: corev1.ContainersReady, Status: truth(p.Ready || p.Process == plan.ProcessUnknown)}}
-	state := corev1.ContainerState{Waiting: &corev1.ContainerStateWaiting{Reason: "CrashLoopBackOff"}}
-	if p.Process != plan.ProcessStopped {
-		state = corev1.ContainerState{Running: &corev1.ContainerStateRunning{}}
+		{Type: corev1.ContainersReady, Status: truth(said.ready)}}
+	evict := !said.lost.IsZero() && r.sim.Now().Sub(said.lost) > 5*time.Minute
+	if evict {
+		pod.Status.Conditions = append(pod.Status.Conditions, corev1.PodCondition{Type: corev1.DisruptionTarget, Status: corev1.ConditionTrue, Reason: "DeletionByTaintManager"})
 	}
 	pod.Status.Phase = corev1.PodRunning
-	pod.Status.ContainerStatuses = []corev1.ContainerStatus{{Name: objects.ServerContainer, State: state, Started: &p.Started, Ready: p.Ready}}
-	r.must(r.api.Status().Update(context.Background(), pod))
+	pod.Status.ContainerStatuses = []corev1.ContainerStatus{{Name: objects.ServerContainer, State: said.state, Started: &p.Started, Ready: said.ready}}
+	r.must(r.api.Status().Update(ctx, pod))
+	if evict && pod.DeletionTimestamp == nil {
+		r.must(r.api.Delete(ctx, pod))
+	}
 }
 
 // release deletes an object for good.
@@ -621,7 +704,7 @@ func (r *rig) lists() []client.ObjectList {
 
 // copy is what a cache has that gets no news for a while.
 func (r *rig) copy() client.Client {
-	builder := fake.NewClientBuilder().WithScheme(scheme).WithRESTMapper(mapper).WithStatusSubresource(&v1beta1.ChunkdbGroup{}, &corev1.Pod{})
+	builder := newCluster().WithStatusSubresource(&v1beta1.ChunkdbGroup{}, &corev1.Pod{})
 	for _, list := range append(r.lists(), &corev1.PersistentVolumeClaimList{}, &corev1.PodList{}, &v1beta1.ChunkdbGroupList{}) {
 		r.must(r.api.List(context.Background(), list, client.InNamespace(r.key.Namespace)))
 		builder.WithLists(list)
@@ -1058,8 +1141,8 @@ func TestControllerRights(t *testing.T) {
 		delete(given, request)
 	}
 	// The cache lists and watches. The recorder writes events. cert-manager and changes by people need the others.
-	for _, known := range []string{"create events", "patch events", "update chunkdbgroups/finalizers", "get certificates", "create certificates",
-		"update certificates", "update podmonitors", "update services", "update configmaps", "update networkpolicies", "delete poddisruptionbudgets"} {
+	for _, known := range []string{"create events", "patch events", "update chunkdbgroups/finalizers", "create certificates",
+		"update certificates", "delete certificates", "update podmonitors", "update services", "update configmaps", "update networkpolicies", "delete poddisruptionbudgets"} {
 		if !given[known] {
 			t.Errorf("the right to %s is used or not given", known)
 		}
@@ -1284,4 +1367,392 @@ func TestControllerIgnoresTheAnswerOfAnOldPod(t *testing.T) {
 		t.Errorf("the new pod %s has the labels %v", p.UID, p.Labels)
 	}
 	r.until("a healthy group", 60, r.healthy)
+}
+
+// A write that somebody else was faster with is no success. The next look writes again, and at once.
+func TestControllerRepeatsAFailedWrite(t *testing.T) {
+	t.Parallel()
+	plain := newRig(t, 1, minimal(3))
+	begin := plain.sim.Now()
+	plain.until("a healthy group", 60, plain.healthy)
+	usual := plain.sim.Now().Sub(begin)
+	for _, what := range []string{"poddisruptionbudgets", "services", "persistentvolumeclaims", "chunkdbgroups/status"} {
+		r := newRig(t, 1, minimal(3))
+		r.conflicts["update "+what] = 3
+		start := r.sim.Now()
+		r.until("a healthy group", 60, r.healthy)
+		if took := r.sim.Now().Sub(start); took > usual+4*time.Minute || r.calls > plain.calls+plain.calls/2 {
+			t.Errorf("%s: %s and %d calls, usually %s and %d", what, took, r.calls, usual, plain.calls)
+		}
+	}
+}
+
+// Something in the cluster can undo each write. The operator says so and does not fight.
+func TestControllerDoesNotFight(t *testing.T) {
+	t.Parallel()
+	r := newRig(t, 1, minimal(3))
+	r.until("a healthy group", 60, r.healthy)
+	undo := func() {
+		service := &corev1.Service{}
+		r.must(r.api.Get(context.Background(), types.NamespacedName{Namespace: "maps", Name: "world"}, service))
+		service.Spec.Type = corev1.ServiceTypeNodePort
+		r.must(r.api.Update(context.Background(), service))
+	}
+	r.after = func(verb string, o client.Object) {
+		if _, ok := o.(*corev1.Service); ok && o.GetName() == "world" {
+			undo()
+		}
+	}
+	undo()
+	r.writes = nil
+	start := r.sim.Now()
+	r.until("a report", 10, func() bool { return r.condition(v1beta1.ConditionProgressing).Reason == "ObjectOverwritten" })
+	for range 20 {
+		r.turns()
+		r.round()
+	}
+	n := 0
+	for _, write := range r.writes {
+		if write == "update services world" {
+			n++
+		}
+	}
+	if took := r.sim.Now().Sub(start); n < 2 || n > int(took/(5*time.Minute))+1 {
+		t.Errorf("%d writes in %s", n, took)
+	}
+	r.after = nil
+	r.until("a healthy group without a problem", 20, func() bool {
+		return r.healthy() && r.condition(v1beta1.ConditionProgressing).Reason == "Settled"
+	})
+}
+
+// kubectl delete --cascade=orphan leaves the objects without an owner. A new resource adopts them, and no server stops.
+func TestControllerAdoptsOrphans(t *testing.T) {
+	t.Parallel()
+	r := newRig(t, 1, minimal(3))
+	r.until("a healthy group", 60, r.healthy)
+	id := r.group().Status.GroupID
+	pods := func() (out []string) {
+		list := &corev1.PodList{}
+		r.must(r.api.List(context.Background(), list))
+		for _, pod := range list.Items {
+			out = append(out, string(pod.UID))
+		}
+		return out
+	}
+	before := pods()
+	r.release(r.group())
+	for _, list := range r.lists() {
+		r.must(r.api.List(context.Background(), list))
+		items, err := meta.ExtractList(list)
+		r.must(err)
+		for _, item := range items {
+			o := item.(client.Object)
+			o.SetOwnerReferences(nil)
+			r.must(r.api.Update(context.Background(), o))
+		}
+	}
+	r.create()
+	r.restart()
+	r.until("the same group", 60, r.healthy)
+	if got := r.group().Status.GroupID; got != id || !slices.Equal(pods(), before) {
+		t.Errorf("group %s with the pods %v, want %s with %v", got, pods(), id, before)
+	}
+	for _, list := range r.lists() {
+		r.must(r.api.List(context.Background(), list))
+		items, err := meta.ExtractList(list)
+		r.must(err)
+		for _, item := range items {
+			if o := item.(client.Object); !metav1.IsControlledBy(o, r.group()) {
+				t.Errorf("nobody adopted %T %s", o, o.GetName())
+			}
+		}
+	}
+	r.turns()
+	r.writes = nil
+	for range 10 {
+		r.turns()
+	}
+	if len(r.writes) > 0 {
+		t.Errorf("a settled group gets writes: %v", r.writes)
+	}
+}
+
+// secretOf copies the certificate of another group, which has another CA.
+func secretOf(t testing.TB, name string) *corev1.Secret {
+	other := newRig(t, 1, minimal(3))
+	secret := &corev1.Secret{}
+	other.until("a certificate", 20, func() bool {
+		return other.api.Get(context.Background(), types.NamespacedName{Namespace: "maps", Name: "world-tls"}, secret) == nil
+	})
+	return &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: "maps"}, Type: secret.Type, Data: secret.Data}
+}
+
+func (r *rig) bundle() string {
+	config := &corev1.ConfigMap{}
+	r.must(r.api.Get(context.Background(), types.NamespacedName{Namespace: "maps", Name: "world-ca"}, config))
+	return config.Data[objects.CAKey]
+}
+
+// The servers take a certificate of a new CA from their Secret by themselves. Everybody trusts both CAs from then on.
+func TestControllerJoinsANewCA(t *testing.T) {
+	t.Parallel()
+	r := newRig(t, 1, minimal(3))
+	r.until("a healthy group", 60, r.healthy)
+	old, renewed := r.bundle(), secretOf(t, "world-tls")
+	present := &corev1.Secret{}
+	r.must(r.api.Get(context.Background(), client.ObjectKeyFromObject(renewed), present))
+	present.Data = renewed.Data
+	r.must(r.api.Update(context.Background(), present))
+	r.until("both CAs", 5, func() bool {
+		return strings.Contains(r.bundle(), strings.TrimSpace(old)) && strings.Contains(r.bundle(), strings.TrimSpace(string(renewed.Data[objects.CAKey])))
+	})
+	for range 5 {
+		r.turns()
+		r.round()
+	}
+	if !r.healthy() || r.condition(v1beta1.ConditionCertificateValid).Status != metav1.ConditionTrue || !strings.Contains(r.bundle(), strings.TrimSpace(old)) {
+		t.Errorf("%+v", r.group().Status.Conditions)
+	}
+}
+
+// Another Secret with another CA reaches running servers only with a restart. Nothing changes, and a person decides.
+func TestControllerKeepsTheCA(t *testing.T) {
+	t.Parallel()
+	r := newRig(t, 1, minimal(3))
+	r.until("a healthy group", 60, r.healthy)
+	old, own := r.bundle(), secretOf(t, "own")
+	r.must(r.api.Create(context.Background(), own))
+	r.change(func(g *v1beta1.ChunkdbGroup) { g.Spec.TLS = &v1beta1.TLS{SecretName: "own"} })
+	r.until("a question", 10, func() bool { return r.condition(v1beta1.ConditionNeedsDecision).Reason == "CertificateSecretChanged" })
+	if r.bundle() != old || !r.is(v1beta1.ConditionAvailable, metav1.ConditionTrue) || !r.is(v1beta1.ConditionCertificateValid, metav1.ConditionFalse) {
+		t.Errorf("the bundle changed, or %+v", r.group().Status.Conditions)
+	}
+	// With both CAs in the new Secret the bundle grows, and only the restart is missing.
+	own.Data[objects.CAKey] = append(own.Data[objects.CAKey], old...)
+	r.must(r.api.Update(context.Background(), own))
+	r.until("only the restart is missing", 10, func() bool { return r.condition(v1beta1.ConditionProgressing).Reason == "NotBuilt" })
+	if !strings.Contains(r.bundle(), strings.TrimSpace(old)) || r.bundle() == old {
+		t.Error("the bundle does not have both CAs")
+	}
+	r.change(func(g *v1beta1.ChunkdbGroup) { g.Spec.TLS = nil })
+	r.until("a healthy group", 20, func() bool { return r.healthy() && r.is(v1beta1.ConditionNeedsDecision, metav1.ConditionFalse) })
+}
+
+// The Certificate of cert-manager follows the spec and is made again with the resource.
+func TestControllerKeepsTheRequestForACertificate(t *testing.T) {
+	t.Parallel()
+	spec := minimal(3)
+	spec.TLS = &v1beta1.TLS{IssuerRef: &v1beta1.IssuerRef{Name: "ca"}}
+	r := newRig(t, 1, spec)
+	r.must(r.api.Create(context.Background(), secretOf(t, "world-tls")))
+	request := func() string {
+		o := &unstructured.Unstructured{}
+		o.SetGroupVersionKind(objects.CertificateKind)
+		if r.api.Get(context.Background(), r.key, o) != nil {
+			return ""
+		}
+		return fmt.Sprint(o.Object["spec"])
+	}
+	r.until("a healthy group", 60, func() bool { return r.healthy() && request() != "" })
+	r.change(func(g *v1beta1.ChunkdbGroup) {
+		g.Spec.TLS.IssuerRef.Name = "other"
+		g.Spec.TLS.DNSNames = []string{"db.example.com"}
+	})
+	r.until("the new request", 5, func() bool {
+		return strings.Contains(request(), "db.example.com") && strings.Contains(request(), "other")
+	})
+	r.until("a word about the name", 5, func() bool {
+		c := r.condition(v1beta1.ConditionCertificateValid)
+		return c.Status == metav1.ConditionFalse && strings.Contains(c.Message, "db.example.com")
+	})
+	r.must(r.api.Delete(context.Background(), r.group()))
+	r.until("the resource is gone", 20, func() bool { return r.group() == nil })
+	o := &unstructured.Unstructured{}
+	o.SetGroupVersionKind(objects.CertificateKind)
+	r.must(r.api.Get(context.Background(), r.key, o))
+	r.release(o)
+	r.create()
+	r.until("the request is back", 60, func() bool { return r.healthy() && request() != "" })
+	// The operator cannot renew a certificate of cert-manager, so it asks and leaves the request alone.
+	r.change(func(g *v1beta1.ChunkdbGroup) { g.Spec.TLS = nil })
+	r.until("a question", 10, func() bool { return r.condition(v1beta1.ConditionNeedsDecision).Reason == "CertificateSecretChanged" })
+	if request() == "" {
+		t.Error("nobody renews the certificate any more")
+	}
+	r.change(func(g *v1beta1.ChunkdbGroup) { g.Spec.TLS = &v1beta1.TLS{SecretName: "world-tls"} })
+	r.until("no request without an issuer", 10, func() bool { return request() == "" })
+}
+
+// The operator asks the servers for the certificate that they show, and warns if it stays the old one.
+func TestControllerComparesCertificates(t *testing.T) {
+	t.Parallel()
+	r := newRig(t, 1, minimal(3))
+	r.until("a valid certificate", 60, func() bool { return r.healthy() && r.is(v1beta1.ConditionCertificateValid, metav1.ConditionTrue) })
+	old := r.data("world-tls")[corev1.TLSCertKey]
+	r.certificate = func() []byte { return old }
+	r.renew()
+	for range 4 {
+		r.sim.Pass(time.Minute)
+		r.turns()
+	}
+	if !r.is(v1beta1.ConditionCertificateValid, metav1.ConditionTrue) {
+		t.Errorf("the warning comes before Kubernetes can bring the certificate: %+v", r.condition(v1beta1.ConditionCertificateValid))
+	}
+	r.until("a warning", 12, func() bool { return r.condition(v1beta1.ConditionCertificateValid).Reason == "CertificateNotShown" })
+	if c := r.condition(v1beta1.ConditionCertificateValid); !strings.Contains(c.Message, "world-0, world-1, world-2") {
+		t.Error(c.Message)
+	}
+	r.certificate = nil
+	r.until("a valid certificate", 5, func() bool { return r.is(v1beta1.ConditionCertificateValid, metav1.ConditionTrue) })
+}
+
+func (r *rig) data(name string) map[string][]byte {
+	secret := &corev1.Secret{}
+	r.must(r.api.Get(context.Background(), types.NamespacedName{Namespace: "maps", Name: name}, secret))
+	return secret.Data
+}
+
+// renew deletes the Secret with the certificate, as the guide says.
+func (r *rig) renew() {
+	r.must(r.api.Delete(context.Background(), &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: "world-tls", Namespace: "maps"}}))
+}
+
+// The certificate of the operator ends after 90 days. The status says so in time, and the way in its message works.
+func TestControllerWarnsBeforeTheCertificateEnds(t *testing.T) {
+	t.Parallel()
+	for _, days := range []int{61, 100} {
+		r := newRig(t, 1, minimal(3))
+		r.until("a healthy group", 60, r.healthy)
+		old, bundle := r.data("world-tls")[corev1.TLSCertKey], r.bundle()
+		r.sim.Pass(59 * 24 * time.Hour)
+		r.turns()
+		if !r.is(v1beta1.ConditionCertificateValid, metav1.ConditionTrue) {
+			t.Error("the warning comes too early")
+		}
+		r.sim.Pass(time.Duration(days-59) * 24 * time.Hour)
+		r.until("a warning", 5, func() bool { return r.is(v1beta1.ConditionCertificateValid, metav1.ConditionFalse) })
+		if c := r.condition(v1beta1.ConditionCertificateValid); !strings.Contains(c.Message, "delete the Secret world-tls") {
+			t.Error(c.Message)
+		}
+		if !slices.ContainsFunc(r.events.texts, func(e string) bool { return strings.Contains(e, "delete the Secret world-tls") }) {
+			t.Errorf("no event: %v", r.events.texts)
+		}
+		r.renew()
+		r.until("a new certificate", 10, func() bool { return r.healthy() && r.is(v1beta1.ConditionCertificateValid, metav1.ConditionTrue) })
+		if bytes.Equal(r.data("world-tls")[corev1.TLSCertKey], old) || r.bundle() != bundle {
+			t.Error("the certificate is the old one, or the CA is a new one")
+		}
+	}
+}
+
+// The first password of people is needed once. A group goes on without its Secret.
+func TestControllerNeedsNoAdminSecretLater(t *testing.T) {
+	t.Parallel()
+	r := newRig(t, 1, minimal(3))
+	r.until("a healthy group", 60, r.healthy)
+	r.must(r.api.Delete(context.Background(), &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: "world-admin", Namespace: "maps"}}))
+	r.restart()
+	r.change(func(g *v1beta1.ChunkdbGroup) { g.Spec.Image = "v2" })
+	r.until("the planned work", 20, func() bool { return r.condition(v1beta1.ConditionProgressing).Reason == "NotBuilt" })
+	if !r.is(v1beta1.ConditionNeedsDecision, metav1.ConditionFalse) {
+		t.Errorf("%+v", r.condition(v1beta1.ConditionNeedsDecision))
+	}
+	// Before the users exist it is made again.
+	r = newRig(t, 1, minimal(3))
+	r.until("a group ID", 40, func() bool { return r.group().Status.GroupID != "" })
+	r.must(r.api.Delete(context.Background(), &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: "world-admin", Namespace: "maps"}}))
+	r.restart()
+	r.until("a healthy group", 60, r.healthy)
+	r.settled(3)
+}
+
+// The servers can get another password than the one that the operator remembers. It reads the Secret again soon.
+func TestControllerReadsSecretsAgain(t *testing.T) {
+	t.Parallel()
+	r := newRig(t, 1, minimal(3))
+	r.until("a healthy group", 60, r.healthy)
+	r.turns()
+	secret := &corev1.Secret{}
+	r.must(r.api.Get(context.Background(), types.NamespacedName{Namespace: "maps", Name: "world-operator"}, secret))
+	secret.Data[objects.PasswordKey] = []byte("another password")
+	r.must(r.api.Update(context.Background(), secret))
+	r.denied, r.connects = true, 0
+	for range 10 { // twenty seconds
+		r.sim.Pass(2 * time.Second)
+		r.turns()
+	}
+	if r.connects != 1 {
+		t.Errorf("%d new connections", r.connects)
+	}
+	r.until("a healthy group", 5, r.healthy)
+}
+
+// A resource that people delete and make again during a look is another one. Nothing of the old look counts for it.
+func TestControllerTellsResourcesApart(t *testing.T) {
+	t.Parallel()
+	r := newRig(t, 1, minimal(3))
+	r.until("a healthy group", 60, r.healthy)
+	r.change(func(g *v1beta1.ChunkdbGroup) { g.Spec.Image = "v2" })
+	r.writes = nil
+	r.between = func() {
+		r.release(r.group())
+		r.create()
+	}
+	if _, err := r.reconciler.Reconcile(context.Background(), ctrl.Request{NamespacedName: r.key}); err != nil {
+		t.Fatal(err)
+	}
+	if len(r.writes) > 0 {
+		t.Errorf("writes with an old look: %v", r.writes)
+	}
+}
+
+// The context of a turn ends when the operator loses its lease. Nothing happens after that.
+func TestControllerStopsWithoutItsLease(t *testing.T) {
+	t.Parallel()
+	r := newRig(t, 1, minimal(3))
+	r.turns()
+	for range 3 {
+		ctx, cancel := context.WithCancel(context.Background())
+		r.writes, r.between = nil, cancel
+		if r.reconciler.Client == nil {
+			t.Fatal("no operator")
+		}
+		_, err := r.reconciler.Reconcile(ctx, ctrl.Request{NamespacedName: r.key})
+		if r.between != nil { // The servers were not asked yet.
+			cancel()
+			_, err = r.reconciler.Reconcile(ctx, ctrl.Request{NamespacedName: r.key})
+			r.writes = nil
+		}
+		if len(r.writes) > 0 {
+			t.Errorf("writes without the lease: %v (%v)", r.writes, err)
+		}
+		r.turns()
+		r.round()
+	}
+	r.until("a healthy group", 60, r.healthy)
+}
+
+// A node that is lost costs little time at each look.
+func TestControllerWaitsBrieflyForASilentMember(t *testing.T) {
+	t.Parallel()
+	r := newRig(t, 1, minimal(3))
+	r.until("a healthy group", 60, r.healthy)
+	r.sim.Break("world-2", "dead")
+	r.round()
+	r.turns()
+	r.limits = nil
+	for range 30 { // a minute
+		r.sim.Pass(2 * time.Second)
+		r.turns()
+	}
+	long := 0
+	for _, limit := range r.limits {
+		if limit == 0 {
+			long++
+		}
+	}
+	if len(r.limits) < 30 || long > 4 {
+		t.Errorf("%d of %d looks waited the whole time", long, len(r.limits))
+	}
 }

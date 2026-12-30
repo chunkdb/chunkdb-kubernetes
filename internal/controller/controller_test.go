@@ -126,37 +126,122 @@ func TestCertificate(t *testing.T) {
 func TestProcess(t *testing.T) {
 	now := time.Now()
 	running := corev1.ContainerState{Running: &corev1.ContainerStateRunning{}}
+	waiting := corev1.ContainerState{Waiting: &corev1.ContainerStateWaiting{}}
+	const yes, no = corev1.ConditionTrue, corev1.ConditionFalse
 	pod := func(ready, containers corev1.ConditionStatus, state corev1.ContainerState, edit ...func(*corev1.Pod)) *corev1.Pod {
-		p := &corev1.Pod{Status: corev1.PodStatus{Phase: corev1.PodRunning,
-			Conditions:        []corev1.PodCondition{{Type: corev1.PodReady, Status: ready}, {Type: corev1.ContainersReady, Status: containers}},
-			ContainerStatuses: []corev1.ContainerStatus{{Name: "exporter", State: running}, {Name: objects.ServerContainer, State: state}}}}
+		stays := int64(300)
+		p := &corev1.Pod{
+			Spec: corev1.PodSpec{NodeName: "a", Tolerations: []corev1.Toleration{
+				{Key: corev1.TaintNodeUnreachable, Operator: corev1.TolerationOpExists, Effect: corev1.TaintEffectNoExecute, TolerationSeconds: &stays}}},
+			Status: corev1.PodStatus{Phase: corev1.PodRunning,
+				Conditions:        []corev1.PodCondition{{Type: corev1.PodReady, Status: ready}, {Type: corev1.ContainersReady, Status: containers}},
+				ContainerStatuses: []corev1.ContainerStatus{{Name: "exporter", State: running}, {Name: objects.ServerContainer, State: state}}}}
 		for _, e := range edit {
 			e(p)
 		}
 		return p
 	}
-	deleted := func(ago time.Duration) func(*corev1.Pod) {
-		return func(p *corev1.Pod) { p.DeletionTimestamp = &metav1.Time{Time: now.Add(-ago)} }
+	deleted := func(p *corev1.Pod) {
+		grace := int64(120)
+		p.DeletionTimestamp, p.DeletionGracePeriodSeconds = &metav1.Time{Time: now}, &grace
 	}
-	const yes, no = corev1.ConditionTrue, corev1.ConditionFalse
+	ago := func(silent, deleting time.Duration) signs {
+		s := signs{}
+		if silent > 0 {
+			s.silent = now.Add(-silent)
+		}
+		if deleting > 0 {
+			s.deleting = now.Add(-deleting)
+		}
+		return s
+	}
 	for name, test := range map[string]struct {
 		pod  *corev1.Pod
+		seen signs
 		want plan.Process
 	}{
-		"runs":                 {pod(yes, yes, running), plan.ProcessRunning},
-		"starts":               {pod(no, no, running), plan.ProcessRunning},
-		"crashed":              {pod(no, no, corev1.ContainerState{Waiting: &corev1.ContainerStateWaiting{}}), plan.ProcessStopped},
-		"no container yet":     {&corev1.Pod{Status: corev1.PodStatus{Phase: corev1.PodPending}}, plan.ProcessStopped},
-		"node does not report": {pod(no, yes, running), plan.ProcessUnknown},
-		"stops":                {pod(yes, yes, running, deleted(-time.Minute)), plan.ProcessRunning},
-		"stop never confirmed": {pod(no, no, running, deleted(2*time.Minute)), plan.ProcessUnknown},
-		"evicted from a lost node": {pod(no, no, corev1.ContainerState{}, deleted(-time.Minute), func(p *corev1.Pod) {
+		"runs":                            {pod(yes, yes, running), signs{}, plan.ProcessRunning},
+		"starts":                          {pod(no, no, running), ago(time.Hour, 0), plan.ProcessRunning},
+		"has just crashed":                {pod(no, no, waiting), ago(time.Minute, 0), plan.ProcessRunning},
+		"crashed on a node that is there": {pod(no, no, waiting), ago(8*time.Minute, 0), plan.ProcessStopped},
+		"crashed and is never evicted":    {pod(no, no, waiting, func(p *corev1.Pod) { p.Spec.Tolerations[0].TolerationSeconds = nil }), ago(time.Hour, 0), plan.ProcessRunning},
+		"has no node":                     {pod(no, no, waiting, func(p *corev1.Pod) { p.Spec.NodeName = "" }), ago(time.Second, 0), plan.ProcessStopped},
+		"has ended":                       {pod(no, no, waiting, func(p *corev1.Pod) { p.Status.Phase = corev1.PodFailed }), ago(time.Second, 0), plan.ProcessStopped},
+		"was ready, the node is lost":     {pod(no, yes, running), ago(time.Minute, 0), plan.ProcessUnknown},
+		"stops":                           {pod(yes, yes, running, deleted), ago(0, 2*time.Minute), plan.ProcessRunning},
+		"nobody confirms the stop":        {pod(no, no, running, deleted), ago(0, 4*time.Minute), plan.ProcessUnknown},
+		"evicted from a node that is lost": {pod(no, no, waiting, deleted, func(p *corev1.Pod) {
 			p.Status.Conditions = append(p.Status.Conditions, corev1.PodCondition{Type: corev1.DisruptionTarget, Status: yes, Reason: "DeletionByTaintManager"})
-		}), plan.ProcessUnknown},
+		}), ago(6*time.Minute, time.Second), plan.ProcessUnknown},
 	} {
-		if got := processOf(test.pod, now); got != test.want {
-			t.Errorf("%s: %v, want %v", name, got, test.want)
+		if got := processOf(test.pod, test.seen, now); got != test.want {
+			t.Errorf("%s: %q, want %q", name, got, test.want)
 		}
+	}
+}
+
+func TestClock(t *testing.T) {
+	now := time.Date(2027, 1, 1, 0, 0, 0, 0, time.UTC)
+	c := ClockOf(func() time.Time { return now })
+	for off, want := range map[time.Duration]time.Duration{0: 0, 5 * time.Minute: 0, -5 * time.Minute: 0, 6 * time.Minute: 6 * time.Minute, -time.Hour: -time.Hour} {
+		if c.compare(now.Add(-off)); c.Off() != want {
+			t.Errorf("off by %s: %s, want %s", off, c.Off(), want)
+		}
+	}
+	// A wall clock that somebody corrects heals the clock. One that jumps does not touch it.
+	c.wall = func() time.Time { return now.Add(-time.Hour) }
+	c.compare(now.Add(-time.Hour))
+	if c.Off() != 0 || now.Add(-time.Hour).Sub(c.Now()).Abs() > time.Minute {
+		t.Errorf("the clock stays at %s, off by %s", c.Now(), c.Off())
+	}
+	c.wall = func() time.Time { return now.Add(24 * time.Hour) }
+	before := c.Now()
+	c.compare(before)
+	if c.Now().Sub(before).Abs() > time.Minute {
+		t.Errorf("the clock jumps to %s", c.Now())
+	}
+}
+
+func TestLimitForSilentMembers(t *testing.T) {
+	m, now, pod := newMemory("a"), time.Now(), &corev1.Pod{ObjectMeta: metav1.ObjectMeta{UID: "p"}}
+	if m.limit(pod, false, now) != 0 {
+		t.Error("a new pod gets less time")
+	}
+	m.watch(pod, false, now)
+	full := 0
+	for n := range 60 { // two minutes
+		if m.limit(pod, false, now.Add(time.Duration(n)*period)) == 0 {
+			full++
+		}
+	}
+	if full != 4 {
+		t.Errorf("a silent member got the whole time %d times in two minutes", full)
+	}
+	if m.limit(pod, true, now) != 0 {
+		t.Error("the look before a grave step gives less time")
+	}
+	m.watch(pod, true, now)
+	if m.limit(pod, false, now) != 0 {
+		t.Error("a member that answered gets less time")
+	}
+}
+
+func TestBundles(t *testing.T) {
+	var ca [3]pair
+	for i := range ca {
+		var err error
+		if ca[i], err = newAuthority(rand.Reader, time.Now(), "world"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	both := join(ca[0].certificate, ca[1].certificate)
+	switch {
+	case !covers(both, ca[0].certificate) || !covers(both, ca[1].certificate) || covers(both, ca[2].certificate):
+		t.Error("the joined bundle has other certificates")
+	case covers(ca[0].certificate, both) || covers(both, nil):
+		t.Error("covers is too generous")
+	case string(join(both, ca[0].certificate)) != string(both):
+		t.Error("a certificate is in the bundle twice")
 	}
 }
 
@@ -185,5 +270,18 @@ func TestImageRelease(t *testing.T) {
 		if got := releaseText(imageRelease(image)); got != want {
 			t.Errorf("%s: %q, want %q", image, got, want)
 		}
+	}
+}
+
+// A step that is done again and again has no effect that lasts, so its turns get a pause.
+func TestRepeatedSteps(t *testing.T) {
+	m := newMemory("a")
+	for n := range 2 * patience {
+		if m.again("SetBudget") != (n >= patience) {
+			t.Fatalf("the pause begins after %d steps", n)
+		}
+	}
+	if m.again("CreateUsers") || m.again("SetBudget") {
+		t.Error("another step gets the pause too")
 	}
 }

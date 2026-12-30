@@ -180,12 +180,16 @@ eventually 60 "a connection to the leader" answers
 check_blocks 20
 
 step "no password in the status, the events or the logs"
-seen=$(kube get chunkdbgroups,events,statefulsets,configmaps -o yaml; kubectl -n "$operators" logs -l app.kubernetes.io/instance=operator --tail=-1)
-for name in $(kube get secrets -l chunkdb.eventvoid.dev/group=world -o name); do
-    for value in $(kube get "$name" -o json | jq -r '.data | (.password, .secret) | select(. != null) | @base64d'); do
-        if grep -qF -- "$value" <<< "$seen"; then fail "a value of $name is visible"; fi
-    done
-done
+# Each command stands alone, because the shell ignores a failure inside a list of a for loop.
+objects=$(kube get chunkdbgroups,events,statefulsets,configmaps -o yaml)
+logs=$(kubectl -n "$operators" logs -l app.kubernetes.io/instance=operator --tail=-1)
+values=$(kube get secrets -l chunkdb.eventvoid.dev\/group=world -o json |
+    jq -r '.items[].data | (.password, .secret) | select(. != null) | @base64d')
+same "values in the Secrets" "$(wc -l <<< "$values" | tr -d ' ')" 6
+if [[ $objects != *world-0* || -z $logs ]]; then fail "there is nothing to search"; fi
+while read -r value; do
+    if grep -qF -- "$value" <<< "$objects$logs"; then fail "a password or the peer secret is visible"; fi
+done <<< "$values"
 
 step "delete the group with its volumes"
 apply_group Delete

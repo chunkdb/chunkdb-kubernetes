@@ -99,7 +99,7 @@ func Certificate(group *v1beta1.ChunkdbGroup, operator Operator) *unstructured.U
 	for _, name := range CertificateNames(group, operator.ClusterDomain) {
 		names = append(names, name)
 	}
-	object := custom("cert-manager.io/v1", "Certificate", map[string]any{
+	object := custom(CertificateKind.GroupVersion().String(), CertificateKind.Kind, map[string]any{
 		"secretName":  TLSSecret(group),
 		"duration":    "2160h",
 		"renewBefore": "720h",

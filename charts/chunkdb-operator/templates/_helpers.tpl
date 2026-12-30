@@ -72,7 +72,7 @@ the requests of the operator. It reads Secrets by name and never lists them. */}
 {{- if .Values.certManager.enabled }}
 - apiGroups: [cert-manager.io]
   resources: [certificates]
-  verbs: [get, create, update]
+  verbs: [get, create, update, delete]
 {{- end }}
 {{- if .Values.podMonitors.enabled }}
 - apiGroups: [monitoring.coreos.com]

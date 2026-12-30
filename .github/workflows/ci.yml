@@ -53,6 +53,25 @@ jobs:
           CHUNKDB_REQUIRE_HELM: '1'
         run: go test -race -count=1 ./...
 
+  # The Go job plays a few hundred histories. This one plays many, and stops the operator at every one of its requests.
+  model:
+    name: ${{ matrix.name }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {name: Histories of the planner, args: -run TestModel -histories 20000}
+          - {name: Operator stopped at every request, args: -run TestController -thorough}
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+      - name: Test
+        run: go test -count=1 -timeout 55m ./internal/plan ${{ matrix.args }}
+
   charts:
     name: Charts (Helm ${{ matrix.helm }})
     runs-on: ubuntu-latest

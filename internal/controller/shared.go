@@ -3,12 +3,15 @@ package controller
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
+	"crypto/x509"
 	"encoding/base64"
 	"io"
 	"slices"
 	"strings"
 	"time"
 
+	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -43,8 +46,9 @@ type shared struct {
 	// tls is the server certificate with the bundle that verifies it.
 	tls    pair
 	bundle []byte
-	// ends is the end of the certificate.
+	// ends is the end of the certificate, and leaf the certificate itself.
 	ends time.Time
+	leaf *x509.Certificate
 }
 
 func (s *shared) ready() bool { return len(s.missing) == 0 && s.problem == nil }
@@ -124,6 +128,9 @@ func (w *work) checkPassword(ctx context.Context, group *v1beta1.ChunkdbGroup, l
 	switch {
 	case client.IgnoreNotFound(err) != nil:
 		return err
+	case err != nil && login == objects.AdminLogin && group.Status.GroupID != "":
+		// It is only the first password of this user, and no pod mounts it. createUsers asks for it if it is needed.
+		return nil
 	case err != nil && own:
 		s.refuse(ask(reasonSecretMissing, "the Secret %s with the password of the user %s does not exist", name, login.User))
 		return nil
@@ -180,22 +187,81 @@ func (w *work) checkTLS(ctx context.Context, group *v1beta1.ChunkdbGroup, s *sha
 		return nil
 	}
 	if p := w.owner(group, secret); p != nil && !own && !issued {
+		if group.Status.GroupID != "" {
+			p = ask(reasonOtherSecret, "the members use the certificate in the Secret %s, which the operator did not make; "+
+				"set spec.tls back, or set tls.secretName to %s and renew it yourself", name, name)
+		}
 		s.refuse(p)
 		return nil
 	}
 	s.tls = pair{secret.Data[corev1.TLSCertKey], secret.Data[corev1.TLSPrivateKeyKey]}
-	s.bundle = secret.Data[objects.CAKey]
+	if own, err := tls.X509KeyPair(s.tls.certificate, s.tls.key); err == nil {
+		s.leaf = own.Leaf
+	}
+	if err := w.checkBundle(ctx, group, s, secret.Data[objects.CAKey]); err != nil {
+		return err
+	}
 	if s.ends, err = checkCertificate(s.tls, s.bundle, objects.MemberHosts(group), now); err != nil {
-		p := ask(reasonCertificate, "the Secret %s cannot be used: %s", name, err)
-		p.person = own
+		p := ask(reasonCertificate, "the Secret %s cannot be used: %s; %s", name, err, wayOut(group))
+		p.person = own || issued || !now.Before(s.ends)
 		s.refuse(p)
 	}
-	bundle := &corev1.ConfigMap{}
-	found, err := w.part(ctx, group, objects.CAConfigMap(group.Name), bundle, s)
-	if err == nil && (!found || bundle.Data[objects.CAKey] != string(s.bundle)) {
-		s.lack(objects.CAConfigMap(group.Name))
+	return nil
+}
+
+// wayOut says how people get another certificate.
+func wayOut(group *v1beta1.ChunkdbGroup) string {
+	switch tls := group.Spec.TLS; {
+	case tls != nil && tls.IssuerRef != nil:
+		return "see the Certificate " + group.Name + " of cert-manager"
+	case tls != nil && tls.SecretName != "":
+		return "put a new certificate into this Secret"
 	}
-	return err
+	return "delete the Secret " + objects.TLSSecret(group) + ", and the operator makes a new certificate with the same CA"
+}
+
+// checkBundle decides which certificates verify the group. The ConfigMap has those that members and clients trust now.
+// The CA of the certificate can change, but nobody may lose the old one at once: while some servers show the old
+// certificate and others the new one, all sides need both. So the operator only adds to the ConfigMap.
+//
+// Running servers take a new certificate from the Secret that they mount by themselves. For that case the new CA joins
+// the old one at once. Another Secret reaches them only with a restart, so there nothing changes and a person decides.
+func (w *work) checkBundle(ctx context.Context, group *v1beta1.ChunkdbGroup, s *shared, ca []byte) error {
+	s.bundle = ca
+	name := objects.CAConfigMap(group.Name)
+	config := &corev1.ConfigMap{}
+	found, err := w.part(ctx, group, name, config, s)
+	if err != nil {
+		return err
+	}
+	present := []byte(config.Data[objects.CAKey])
+	switch {
+	case !found || len(certificatesOf(present)) == 0 || len(certificatesOf(ca)) == 0:
+		if !found || len(certificatesOf(present)) == 0 {
+			s.lack(name)
+		} else {
+			s.bundle = present
+		}
+		return nil
+	case covers(present, ca):
+		s.bundle = present
+		return nil
+	}
+	s.bundle = join(present, ca)
+	sets := &appsv1.StatefulSetList{}
+	if err := w.Direct.List(ctx, sets, w.ofGroup()...); err != nil {
+		return err
+	}
+	for _, set := range sets.Items {
+		if mounted := objects.MountedTLSSecret(set.Spec.Template.Spec); !covers(ca, present) && mounted != "" && mounted != objects.TLSSecret(group) {
+			s.bundle = present
+			s.refuse(ask(reasonOtherSecret, "the members use the certificate of the Secret %s, and the one in the Secret %s has another CA; "+
+				"set spec.tls back, or add the CA of the present certificate to ca.crt of the new Secret", mounted, objects.TLSSecret(group)))
+			return nil
+		}
+	}
+	s.lack(name)
+	return nil
 }
 
 // applyShared makes the missing parts. It can stop after each of them and go on later, because it never writes over
@@ -238,24 +304,21 @@ func applyShared(ctx context.Context, w *work, l *look) error {
 			return err
 		}
 	}
-	bundle := l.shared.bundle
 	if lacks(objects.TLSSecret(group)) {
-		var err error
-		if bundle, err = w.makeCertificate(ctx, l); err != nil {
-			return err
-		}
+		// The next look decides which certificates verify it.
+		return w.makeCertificate(ctx, l)
 	}
-	if _, err := w.ensure(ctx, group, objects.CABundle(group, string(bundle))); err != nil {
+	if err := w.ensure(ctx, group, objects.CABundle(group, string(l.shared.bundle))); err != nil {
 		return err
 	}
 	if policy := objects.NetworkPolicy(group, w.Operator); policy != nil {
-		if _, err := w.ensure(ctx, group, policy); err != nil {
+		if err := w.ensure(ctx, group, policy); err != nil {
 			return err
 		}
 	}
 	for _, service := range objects.Services(group) {
 		if service.Name == objects.MembersService(group.Name) {
-			if _, err := w.ensure(ctx, group, service); err != nil {
+			if err := w.ensure(ctx, group, service); err != nil {
 				return err
 			}
 		}
@@ -263,18 +326,14 @@ func applyShared(ctx context.Context, w *work, l *look) error {
 	return nil
 }
 
-// makeCertificate asks cert-manager for a certificate, or makes one with the CA of the operator. It returns the bundle.
-func (w *work) makeCertificate(ctx context.Context, l *look) ([]byte, error) {
+// makeCertificate asks cert-manager for a certificate, or makes one with the CA of the operator.
+func (w *work) makeCertificate(ctx context.Context, l *look) error {
 	group := l.group
-	if request := objects.Certificate(group, w.Operator); request != nil {
-		if _, err := w.ensure(ctx, group, request); err != nil {
-			if p, ok := err.(*problem); ok && p.reason == reasonKindMissing {
-				p = ask(reasonCertManager, "tls.issuerRef needs cert-manager, which this cluster does not have")
-				p.refused, err = true, p
-			}
-			return nil, err
+	if group.Spec.TLS != nil && group.Spec.TLS.IssuerRef != nil {
+		if err := w.request(ctx, l); err != nil {
+			return err
 		}
-		return nil, trouble(reasonNoCertificate, "cert-manager has not made the Secret %s yet; see the Certificate %s", objects.TLSSecret(group), group.Name)
+		return trouble(reasonNoCertificate, "cert-manager has not made the Secret %s yet; see the Certificate %s", objects.TLSSecret(group), group.Name)
 	}
 
 	secret := &corev1.Secret{}
@@ -283,27 +342,45 @@ func (w *work) makeCertificate(ctx context.Context, l *look) ([]byte, error) {
 	var authority pair
 	switch {
 	case client.IgnoreNotFound(err) != nil:
-		return nil, err
+		return err
 	case err == nil:
 		if p := w.owner(group, secret); p != nil {
-			return nil, p
+			return p
 		}
 		authority = pair{secret.Data[corev1.TLSCertKey], secret.Data[corev1.TLSPrivateKeyKey]}
 	case l.hasGroup():
-		return nil, ask(reasonSecretMissing, "the group exists, but its Secrets %s and %s are gone; restore them from a copy", objects.TLSSecret(group), name)
+		return ask(reasonSecretMissing, "the group exists, but its Secrets %s and %s are gone; restore them from a copy", objects.TLSSecret(group), name)
 	default:
 		if authority, err = newAuthority(w.Random, l.seen.Now, group.Name); err != nil {
-			return nil, err
+			return err
 		}
 		if err := w.create(ctx, objects.AuthoritySecret(group, authority.certificate, authority.key)); err != nil {
-			return nil, err
+			return err
 		}
 	}
 	made, err := newCertificate(w.Random, l.seen.Now, authority, objects.CertificateNames(group, w.Operator.ClusterDomain))
 	if err != nil {
-		return nil, ask(reasonSecretInvalid, "the Secret %s cannot be used: %s", name, err)
+		return ask(reasonSecretInvalid, "the Secret %s cannot be used: %s", name, err)
 	}
-	return authority.certificate, w.create(ctx, objects.CertificateSecret(group, made.certificate, made.key, authority.certificate))
+	return w.create(ctx, objects.CertificateSecret(group, made.certificate, made.key, authority.certificate))
+}
+
+// request keeps the Certificate of cert-manager like every other object, so that a new issuer or name has an effect and
+// somebody renews the certificate. Without an issuer in the spec there is none.
+func (w *work) request(ctx context.Context, l *look) error {
+	return w.memory.attempt("certificate", l.seen.Now, func() error {
+		wanted := objects.Certificate(l.group, w.Operator)
+		if wanted == nil {
+			return w.none(ctx, l, objects.CertificateKind)
+		}
+		delete(w.memory.none, objects.CertificateKind)
+		err := w.ensure(ctx, l.group, wanted)
+		if p, ok := err.(*problem); ok && p.reason == reasonKindMissing {
+			p = ask(reasonCertManager, "tls.issuerRef needs cert-manager, which this cluster does not have")
+			p.refused, err = true, p
+		}
+		return err
+	})
 }
 
 func (w *work) secretText() ([]byte, error) {

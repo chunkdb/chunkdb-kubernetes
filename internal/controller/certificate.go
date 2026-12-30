@@ -1,6 +1,7 @@
 package controller
 
 import (
+	"bytes"
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/tls"
@@ -11,6 +12,7 @@ import (
 	"fmt"
 	"io"
 	"math/big"
+	"slices"
 	"time"
 )
 
@@ -109,4 +111,41 @@ func checkCertificate(p pair, bundle []byte, names []string, now time.Time) (end
 		}
 	}
 	return leaf.NotAfter, nil
+}
+
+// certificatesOf returns the certificates of a bundle in their raw form.
+func certificatesOf(bundle []byte) [][]byte {
+	var out [][]byte
+	for {
+		var block *pem.Block
+		if block, bundle = pem.Decode(bundle); block == nil {
+			return out
+		}
+		if block.Type == "CERTIFICATE" {
+			out = append(out, block.Bytes)
+		}
+	}
+}
+
+// covers is true if a bundle has every certificate of another one, and at least one.
+func covers(bundle, other []byte) bool {
+	have, want := certificatesOf(bundle), certificatesOf(other)
+	for _, c := range want {
+		if !slices.ContainsFunc(have, func(h []byte) bool { return bytes.Equal(h, c) }) {
+			return false
+		}
+	}
+	return len(want) > 0
+}
+
+// join puts the certificates of both bundles into one.
+func join(bundle, more []byte) []byte {
+	out := append(bytes.TrimRight(bytes.Clone(bundle), "\n"), '\n')
+	for _, c := range certificatesOf(more) {
+		one := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: c})
+		if !covers(out, one) {
+			out = append(out, one...)
+		}
+	}
+	return out
 }

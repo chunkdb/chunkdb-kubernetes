@@ -25,6 +25,16 @@ type planner struct {
 
 // Next names the next step for one observation. It does not change its
 // arguments. The caller runs the step, observes again and calls Next again.
+//
+// The caller keeps three rules that a pure function cannot keep.
+//   - Right before StepDeletePod, StepStopSet, StepTransfer and each change of
+//     the members it asks all servers again and calls Next with the fresh
+//     answers. It runs the step only if Next names the same one.
+//   - Every change of an object carries the version that was observed.
+//   - Observed.Now does not jump. The caller compares it with the clock of the
+//     API server and with its own steady clock. If they differ by more than
+//     some minutes, it does not call Next. A clock that is days ahead would
+//     delete the volume of a former member too early.
 func Next(want Desired, seen Observed) Decision {
 	p := &planner{want: want, seen: seen, rec: seen.Record}
 	for name := range seen.Members {
@@ -37,8 +47,12 @@ func Next(want Desired, seen Observed) Decision {
 
 	d := p.next()
 	d.Warnings = p.warnings()
-	if d.Step.Kind.acts() && !seen.Direct {
-		// A cache can be old. No step may come from it.
+	if r := seen.Refusal; r.Text != "" && r.Kind == d.Step.Kind && r.Member == d.Step.Member {
+		d.Message += "; the server refused the last attempt: " + r.Text
+	}
+	if (d.Step.Kind.acts() || d.NeedsDecision) && !seen.Direct {
+		// A cache can be old. No step and no question may come from it.
+		d.NeedsDecision = false
 		d.Step = Step{Kind: StepRefresh}
 	}
 	return d
@@ -56,7 +70,7 @@ func (p *planner) next() Decision {
 		return wait(ReasonInvalid, "the resource needs a name, a revision and at least one member")
 	}
 	if ids := p.groups(); len(ids) > 1 {
-		return decide(ReasonTwoGroups, "volumes or servers belong to different groups: %s", list(ids))
+		return decide(ReasonTwoGroups, "volumes or servers belong to different groups: %s; delete the claims of the wrong group", list(ids))
 	}
 	if p.rec.GroupID != "" {
 		return p.keep()
@@ -146,11 +160,10 @@ func (p *planner) take() string {
 // reads is true if servers with the wanted image can open the log. If not,
 // the decision says why.
 func (p *planner) reads() (Decision, bool) {
-	var newest Release
-	logVersion := p.rec.LogVersion
+	newest, logVersion := p.rec.Release, p.rec.LogVersion
 	for _, name := range p.names {
 		m := p.seen.Members[name]
-		if m.Pod != nil && m.Pod.Template.Image == p.want.Image &&
+		if m.Pod != nil && m.Pod.Template.Image == p.want.Image && (m.Server != nil || !m.Pod.ReadySince.IsZero()) &&
 			(p.voter(name) || p.view == nil && p.rec.Members[name].Voter) {
 			// A voter runs this image, so the log uses nothing that is newer.
 			return Decision{}, true
@@ -166,10 +179,10 @@ func (p *planner) reads() (Decision, bool) {
 		if logVersion != 0 && logVersion <= u.Reads {
 			return Decision{}, true
 		}
-		return wait(ReasonRollbackRefused, "no voter runs %s any more, and the log may use entries that it cannot read", u.From), false
+		return decide(ReasonRollbackRefused, "no voter runs %s any more, and the log may use entries that it cannot read; set a newer image", u.From), false
 	}
 	if p.want.Release != (Release{}) && p.want.Release.older(newest) {
-		return wait(ReasonDowngradeRefused, "the group runs %d.%d, and %d.%d is older",
+		return decide(ReasonDowngradeRefused, "the group runs %d.%d, and %d.%d is older; set a newer image",
 			newest.Major, newest.Minor, p.want.Release.Major, p.want.Release.Minor), false
 	}
 	return Decision{}, true
@@ -190,6 +203,9 @@ func (p *planner) warnings() []Warning {
 		if c := m.Claim; c != nil {
 			if c.Fixed && c.Size < p.want.StorageSize && c.Labels.RetiredAt.IsZero() {
 				add(ReasonVolumeFixed, name, "the storage cannot grow, so the volume keeps its size")
+			}
+			if p.want.Deleted && p.want.DeleteVolumes && !p.owns(name) {
+				add(ReasonVolumeKept, name, "the claim is not of this group, so it stays; delete it by hand if nobody needs it")
 			}
 			if p.view != nil && p.expired(c) && p.tolerated() < 1 {
 				add(ReasonVolumeKept, name, "the volume of this former member stays, because the group tolerates no failure")

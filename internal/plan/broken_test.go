@@ -2,6 +2,7 @@ package plan
 
 import (
 	"fmt"
+	"slices"
 	"testing"
 )
 
@@ -12,7 +13,17 @@ type planted struct {
 	// check is the rule of the model that has to find the fault.
 	check string
 	next  func(Desired, Observed) Decision
+	// shape makes the histories frequent that show the fault.
+	shape func(*world)
 }
+
+func restoring(w *world) { w.want.RestoreFrom, w.keepJob = "backup", 100 }
+
+func fresh(w *world) { w.want.RestoreFrom = "" }
+
+func badImages(w *world) { w.want.Members, w.images = 5, []string{"crash"} }
+
+func deleting(w *world) { w.want.DeleteVolumes = true }
 
 // change copies one member before it is changed.
 func change(o Observed, edit func(name string, m *Member)) Observed {
@@ -46,9 +57,9 @@ var faults = []planted{
 			}
 			if m.Server != nil && m.Server.Leads {
 				s := *m.Server
-				s.Progress = nil
+				s.Progress, s.Tolerated = nil, len(s.Voters)
 				for _, p := range s.Voters {
-					s.Progress = append(s.Progress, Progress{Name: p.Name, Identity: p.Identity, Connected: true})
+					s.Progress = append(s.Progress, Progress{Name: p.Name, Identity: p.Identity, Connected: true, Matched: 1})
 				}
 				for _, p := range leader.Progress {
 					if !(&config{voters: s.Voters}).votes(p.Identity) {
@@ -58,14 +69,14 @@ var faults = []planted{
 				m.Server = &s
 			}
 		}))
-	}},
+	}, nil},
 	{"stops a leader without a hand-over", "leader", func(want Desired, seen Observed) Decision {
 		d := Next(want, seen)
 		if op := seen.Record.Operation; d.Step.Kind == StepTransfer && op.Kind == OperationRestart {
 			d.Step = Step{Kind: StepDeletePod, Member: d.Step.Member, UID: seen.Members[d.Step.Member].Pod.UID}
 		}
 		return d
-	}},
+	}, nil},
 	{"does not see that a volume is being deleted", "last-copy", func(want Desired, seen Observed) Decision {
 		return Next(want, change(seen, func(_ string, m *Member) {
 			if m.Claim != nil && m.Claim.Deleting {
@@ -74,7 +85,7 @@ var faults = []planted{
 				m.Claim = &c
 			}
 		}))
-	}},
+	}, nil},
 	{"deletes the volume of a voter that is away", "last-copy", func(want Desired, seen Observed) Decision {
 		d := Next(want, seen)
 		if d.Reason == ReasonMemberAway && seen.Direct {
@@ -87,7 +98,7 @@ var faults = []planted{
 			d.Step.Kind = StepRefresh
 		}
 		return d
-	}},
+	}, nil},
 	{"forgets the group and starts again", "one-group", func(want Desired, seen Observed) Decision {
 		// Without a leader it takes the founder's set for a new one.
 		d := Next(want, seen)
@@ -100,7 +111,7 @@ var faults = []planted{
 			}
 		}
 		return d
-	}},
+	}, nil},
 	{"keeps the create flag", "one-group", func(want Desired, seen Observed) Decision {
 		d := Next(want, seen)
 		if d.Step.Kind == StepApplySet && !want.Paused {
@@ -109,7 +120,7 @@ var faults = []planted{
 			d.Step.Template = &t
 		}
 		return d
-	}},
+	}, fresh},
 	{"uses the lowest free name", "name", func(want Desired, seen Observed) Decision {
 		d := Next(want, seen)
 		r := d.Step.Record
@@ -132,28 +143,29 @@ var faults = []planted{
 			break
 		}
 		return d
-	}},
+	}, nil},
 	{"starts the next restart at once", "one-disruption", func(want Desired, seen Observed) Decision {
-		// It takes the member that it just stopped for a healthy one, and
-		// counts correctly otherwise.
+		// With five voters the majority stays, so only this check can see it.
+		d := Next(want, seen)
 		op := seen.Record.Operation
-		if op == nil || op.Kind != OperationRestart {
-			return Next(want, seen)
-		}
-		if m := seen.Members[op.Target]; m.Pod == nil || m.Pod.Template.Revision == want.Revision && !m.Pod.Ready {
-			d := Next(want, seen)
-			if d.Step.Kind == StepWait && len(seen.Record.Members) >= 5 {
-				d.Step.Kind = StepRefresh
-				if seen.Direct {
-					r := seen.Record
-					r.Operation = nil
-					d.Step = Step{Kind: StepWriteRecord, Record: &r}
-				}
-			}
+		if op == nil || op.Kind != OperationRestart || d.Reason != ReasonStarting && d.Reason != ReasonStopping {
 			return d
 		}
-		return Next(want, seen)
-	}},
+		p := &planner{want: want, seen: seen, rec: seen.Record}
+		if p.view = p.lead(); p.view == nil || len(p.view.voters) < 5 {
+			return d
+		}
+		for _, name := range p.voters(op.Target, p.view.leader) {
+			if !p.safe(name) || !p.healthy(name) || p.seen.Members[name].Pod == nil {
+				continue
+			}
+			d.Step = Step{Kind: StepRefresh}
+			if seen.Direct {
+				d.Step = Step{Kind: StepDeletePod, Member: name, UID: seen.Members[name].Pod.UID}
+			}
+		}
+		return d
+	}, nil},
 	{"leaves the budget as it is", "budget", func(want Desired, seen Observed) Decision {
 		right := seen
 		for _, n := range []int{0, 1, 2, 3, 4, 5, 6, 7, 8} {
@@ -163,25 +175,25 @@ var faults = []planted{
 			}
 		}
 		return Next(want, seen)
-	}},
+	}, nil},
 	{"trusts a cache", "told", func(want Desired, seen Observed) Decision {
 		seen.Direct = true
 		return Next(want, seen)
-	}},
+	}, nil},
 	{"does not say why it waits", "told", func(want Desired, seen Observed) Decision {
 		d := Next(want, seen)
 		if d.Reason == ReasonQuorumAtRisk || d.Reason == ReasonMemberAway {
 			d.Reason = ""
 		}
 		return d
-	}},
+	}, nil},
 	{"never gives a lost member a successor", "progress", func(want Desired, seen Observed) Decision {
 		d := Next(want, seen)
 		if r := d.Step.Record; r != nil && r.Operation != nil && r.Operation.Kind == OperationReplace {
 			return wait(ReasonMemberAway, "a member is away")
 		}
 		return d
-	}},
+	}, nil},
 	{"begins and drops the same work for ever", "progress", func(want Desired, seen Observed) Decision {
 		if op := seen.Record.Operation; op != nil && op.Kind == OperationRestart {
 			if !seen.Direct {
@@ -192,15 +204,92 @@ var faults = []planted{
 			return act(Step{Kind: StepWriteRecord, Record: &r}, "not now")
 		}
 		return Next(want, seen)
-	}},
+	}, nil},
 	{"starts the founder before the restore is done", "restore", func(want Desired, seen Observed) Decision {
-		if b := seen.Record.Bootstrap; b != nil && b.Mode == BootstrapRestore && !b.Restored && seen.Restore == JobRunning {
-			c := *b
-			c.Restored = true
-			seen.Record.Bootstrap = &c
+		if seen.Restore.State == JobRunning {
+			seen.Restore.State = JobDone
 		}
 		return Next(want, seen)
-	}},
+	}, restoring},
+	{"takes the restore job of an earlier resource for its own", "restore", func(want Desired, seen Observed) Decision {
+		if b := seen.Record.Bootstrap; b != nil && seen.Restore.State != JobNone {
+			seen.Restore.ClaimUID = seen.Record.Members[b.Founder].ClaimUID
+		}
+		return Next(want, seen)
+	}, restoring},
+	{"counts a pod that is being deleted", "quorum", func(want Desired, seen Observed) Decision {
+		op := seen.Record.Operation
+		return Next(want, change(seen, func(name string, m *Member) {
+			if m.Pod != nil && m.Pod.Deleting && (op == nil || op.Target != name) {
+				p := *m.Pod
+				p.Deleting = false
+				m.Pod = &p
+			}
+		}))
+	}, nil},
+	{"gives the new image to a stopped member without a leader", "spread", func(want Desired, seen Observed) Decision {
+		d := Next(want, seen)
+		return spread(want, seen, d, ReasonNoLeader)
+	}, badImages},
+	{"goes on beside an updated member that is down", "spread", func(want Desired, seen Observed) Decision {
+		d := Next(want, seen)
+		if seen.Record.Operation != nil {
+			d = spread(want, seen, d, ReasonStalled)
+		}
+		return spread(want, seen, d, ReasonMemberAway)
+	}, badImages},
+	{"deletes every claim together with the resource", "not-ours", func(want Desired, seen Observed) Decision {
+		d := Next(want, seen)
+		if !want.Deleted || !want.DeleteVolumes || d.Step.Kind != StepRemoveFinalizer {
+			return d
+		}
+		for name, m := range seen.Members {
+			if m.Claim != nil && !m.Claim.Deleting {
+				d.Step = Step{Kind: StepDeleteClaim, Member: name, UID: m.Claim.UID}
+			}
+		}
+		return d
+	}, deleting},
+	{"leaves the last vote to the server", "progress", func(want Desired, seen Observed) Decision {
+		d := Next(want, seen)
+		if d.Step.Kind == StepAddMember {
+			return wait(ReasonJoining, "it gets its vote")
+		}
+		return d
+	}, nil},
+	{"does not see the learner of the old name", "progress", func(want Desired, seen Observed) Decision {
+		return Next(want, change(seen, func(_ string, m *Member) {
+			if m.Server == nil {
+				return
+			}
+			s := *m.Server
+			s.Learners = slices.DeleteFunc(slices.Clone(s.Learners), func(l Peer) bool {
+				return slices.ContainsFunc(s.Voters, func(v Peer) bool { return v.Name == l.Name })
+			})
+			m.Server = &s
+		}))
+	}, nil},
+}
+
+// spread gives the wanted settings to one more voter instead of waiting.
+func spread(want Desired, seen Observed, d Decision, reason Reason) Decision {
+	if d.Reason != reason || d.Step.Kind != StepWait && d.Step.Kind != StepRefresh {
+		return d
+	}
+	for name, m := range seen.Record.Members {
+		set := seen.Members[name].Set
+		if !m.Voter || set == nil || set.Template.Revision == want.Revision || set.Deleting {
+			continue
+		}
+		d.Step = Step{Kind: StepRefresh}
+		if seen.Direct {
+			t := set.Template
+			t.Image, t.Revision = want.Image, want.Revision
+			d.Step = Step{Kind: StepApplySet, Member: name, Template: &t}
+		}
+		return d
+	}
+	return d
 }
 
 // TestPlantedFaults proves that each check of the model finds the fault that
@@ -212,7 +301,7 @@ func TestPlantedFaults(t *testing.T) {
 		t.Run(fault.name, func(t *testing.T) {
 			found, first := 0, uint64(0)
 			other := map[string]string{}
-			forSeeds(1, 3000, fault.next, func(seed uint64, w *world) bool {
+			forSeeds(1, 3000, fault.next, fault.shape, func(seed uint64, w *world) bool {
 				for _, v := range w.violations {
 					switch v.check {
 					case fault.check:

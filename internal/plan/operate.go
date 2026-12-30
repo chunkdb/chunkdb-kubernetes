@@ -24,22 +24,32 @@ func (p *planner) choose() Decision {
 		if !p.canGrow() {
 			return p.risk("the group cannot take another voter now")
 		}
-		if name := p.pending(); name != "" {
-			return p.start(Operation{Kind: OperationGrow, Target: name})
+		if names := p.pending(); len(names) > 0 {
+			return p.start(Operation{Kind: OperationGrow, Target: names[0]})
 		}
 		name := p.take()
 		p.member(name, func(*MemberRecord) {})
 		return p.start(Operation{Kind: OperationGrow, Target: name})
 	}
-	if d, ok := p.renew(); ok {
+	d, blocked := p.renew()
+	if blocked && d.Step.Kind.acts() {
 		return d
 	}
 	if d, ok := p.tidy(); ok {
 		return d
 	}
+	if blocked {
+		return d
+	}
 	for _, name := range p.voters() {
 		if !p.healthy(name) {
 			return wait(ReasonMemberAway, "%s does not take part", name)
+		}
+	}
+	for _, name := range p.voters() {
+		if p.number(name) < 0 {
+			return decide(ReasonForeignMember, "%s has a vote, and the operator does not manage it; "+
+				"take it out, and the operator adds a member of its own", name)
 		}
 	}
 	return Decision{Step: Step{Kind: StepNone}, Reason: ReasonSettled, Message: "the group is as wanted"}
@@ -76,35 +86,34 @@ func (p *planner) unfit(name string) bool {
 		m.Claim != nil && (m.Claim.Deleting || p.want.StorageClass != "" && m.Claim.Class != p.want.StorageClass)
 }
 
-// pending returns a member that was started and has no vote yet.
-func (p *planner) pending() string {
+// pending returns the members that were started and have no vote yet.
+func (p *planner) pending() []string {
+	var out []string
 	for _, name := range p.names {
 		_, known := p.rec.Members[name]
 		if known && p.intact(name) && !p.voter(name) && !p.left(name) && !p.gone(name) &&
 			p.seen.Members[name].Claim.Labels.RetiredAt.IsZero() {
-			return name
+			out = append(out, name)
 		}
 	}
-	return ""
+	return out
 }
 
 // canGrow is true if one more healthy voter gives a majority.
 func (p *planner) canGrow() bool {
-	n := 0
-	for _, name := range p.voters() {
-		if p.healthy(name) {
-			n++
-		}
-	}
-	return n+1 >= majority(len(p.view.voters)+1)
+	return p.able(p.voters())+1 >= majority(len(p.view.voters)+1)
 }
 
 // sweep takes away members that the group does not list and nobody needs.
 func (p *planner) sweep() (Decision, bool) {
-	keep := ""
-	if len(p.view.voters) < p.want.Members || slices.ContainsFunc(p.voters(), p.unfit) {
-		keep = p.pending()
+	need := max(0, p.want.Members-len(p.view.voters))
+	for _, name := range p.voters() {
+		if p.unfit(name) {
+			need++
+		}
 	}
+	keep := p.pending()
+	keep = keep[:min(need, len(keep))]
 	names := slices.Clone(p.names)
 	for name := range p.view.learn {
 		if p.number(name) >= 0 && !slices.Contains(names, name) {
@@ -113,7 +122,7 @@ func (p *planner) sweep() (Decision, bool) {
 	}
 	p.order(names)
 	for _, name := range names {
-		if name == keep || p.voter(name) {
+		if slices.Contains(keep, name) || p.voter(name) {
 			continue
 		}
 		if p.learner(name) {
@@ -180,21 +189,24 @@ func (p *planner) grow(op Operation) Decision {
 	return d
 }
 
-// shrink chooses the voter that leaves: one that needs a successor, then one
-// that is down, then the highest number that does not lead.
+// shrink chooses the voter that leaves: one that the operator does not manage,
+// then one that needs a successor, then one that is down, then the highest
+// number that does not lead.
 func (p *planner) shrink() Decision {
 	names := p.voters()
 	slices.Reverse(names)
 	rank := func(name string) int {
 		switch {
-		case p.unfit(name):
+		case p.number(name) < 0:
 			return 0
-		case p.down(name):
+		case p.unfit(name):
 			return 1
-		case name != p.view.leader:
+		case p.down(name):
 			return 2
+		case name != p.view.leader:
+			return 3
 		}
-		return 3
+		return 4
 	}
 	slices.SortStableFunc(names, func(a, b string) int { return rank(a) - rank(b) })
 	for _, name := range names {
@@ -235,16 +247,21 @@ func (p *planner) takeOut(op Operation) Decision {
 	return d
 }
 
-// silence stops the server of a voter that has lost its data. Otherwise it would
-// join again under its old name as soon as the group takes the voter out.
+// silence stops the server of a voter that does nothing for the group before
+// the voter goes. If it came back without its data, it would join again under
+// its old name as soon as that name is free. A volume that goes away with the
+// pod stays until the voter has left.
 func (p *planner) silence(name string) (Decision, bool) {
-	if !p.empty(name) {
+	if !p.empty(name) && !(p.down(name) && p.intact(name)) {
 		return Decision{}, false
 	}
 	if d, ok := p.dismiss(name); ok && d.Step.Kind == StepStopSet {
 		return d, true
 	}
-	return wait(ReasonStopping, "the empty server of %s stops", name), true
+	if pod := p.seen.Members[name].Pod; p.empty(name) || pod != nil && pod.Process == ProcessRunning {
+		return wait(ReasonStopping, "the server of %s stops", name), true
+	}
+	return Decision{}, false
 }
 
 // handOver moves the leadership away from the target. It prefers a healthy
@@ -255,12 +272,15 @@ func (p *planner) handOver(op Operation) Decision {
 		if x, y := p.unfit(a), p.unfit(b); x != y {
 			return y
 		}
+		if x, y := p.number(a) < 0, p.number(b) < 0; x != y {
+			return y
+		}
 		if x, y := p.outdated(a), p.outdated(b); x != y {
 			return y
 		}
 		x, _ := p.connected(a)
 		y, _ := p.connected(b)
-		return x < y
+		return x.Lag < y.Lag
 	}
 	for _, name := range p.voters(op.Target) {
 		if p.healthy(name) && (best == "" || better(name, best)) {
@@ -277,7 +297,11 @@ func (p *planner) handOver(op Operation) Decision {
 
 // replaceWith notes a replacement with its successor.
 func (p *planner) replaceWith(op Operation) Decision {
-	op.Successor = p.pending()
+	op.Successor = ""
+	for _, name := range p.pending() {
+		op.Successor = name
+		break
+	}
 	if op.Successor == "" {
 		op.Successor = p.take()
 		p.member(op.Successor, func(*MemberRecord) {})
@@ -293,6 +317,14 @@ func (p *planner) replace(op Operation) Decision {
 			return d
 		}
 		return p.finish("%s is replaced", old)
+	}
+	if p.learner(old) {
+		// A learner of the same name has the promise of this vote, and the
+		// server refuses the successor. The statement takes only the learner.
+		if d, ok := p.silence(old); ok {
+			return d
+		}
+		return act(p.statement(StepRemoveMember, old, ""), "take the learner out that has the name of %s", old)
 	}
 	if p.voter(name) {
 		// The successor has a vote of its own, so the old one just leaves.
@@ -328,7 +360,8 @@ func (p *planner) replace(op Operation) Decision {
 	return d
 }
 
-// renew finds a voter that needs a restart.
+// renew finds a voter that needs a restart. It changes nobody while a voter
+// that already has the wanted settings does not work.
 func (p *planner) renew() (Decision, bool) {
 	var names []string
 	for _, name := range p.voters() {
@@ -336,8 +369,10 @@ func (p *planner) renew() (Decision, bool) {
 		if m.Set == nil || m.Set.Deleting || !p.intact(name) {
 			continue
 		}
-		evict := m.Pod != nil && m.Pod.Evict && !m.Pod.Ready && !m.Pod.Deleting
-		if p.outdated(name) || evict {
+		if m.Pod != nil && m.Pod.Evict && !m.Pod.Ready && !m.Pod.Deleting && !p.outdated(name) && p.mayStop(name) {
+			return p.start(Operation{Kind: OperationRestart, Target: name, PodUID: m.Pod.UID}), true
+		}
+		if p.outdated(name) {
 			names = append(names, name)
 		}
 	}
@@ -346,6 +381,16 @@ func (p *planner) renew() (Decision, bool) {
 	}
 	if d, ok := p.reads(); !ok {
 		return d, true
+	}
+	if bad := p.failing(""); bad != "" {
+		return wait(ReasonMemberAway, "%s has the new settings and does not take part, so nobody else changes", bad), true
+	}
+	// A pod on a node that does not report cannot stop, so its turn comes when
+	// the node is back.
+	away := slices.DeleteFunc(slices.Clone(names), func(name string) bool { return !p.unreachable(name) })
+	names = slices.DeleteFunc(names, p.unreachable)
+	if len(names) == 0 {
+		return wait(ReasonMemberAway, "these members change when their node is back: %s", list(away)), true
 	}
 	// Broken members go first and the leader goes last.
 	slices.Reverse(names)
@@ -365,19 +410,21 @@ func (p *planner) renew() (Decision, bool) {
 		}
 	}
 	for _, name := range names {
-		if !p.mayStop(name) {
-			continue
+		if p.mayStop(name) {
+			return p.start(Operation{Kind: OperationRestart, Target: name}), true
 		}
-		op := Operation{Kind: OperationRestart, Target: name}
-		if !p.outdated(name) {
-			op.PodUID = p.seen.Members[name].Pod.UID
-		}
-		return p.start(op), true
 	}
 	return p.risk("no member can restart now"), true
 }
 
-// soak holds the last member of an upgrade back for a while.
+func (p *planner) unreachable(name string) bool {
+	pod := p.seen.Members[name].Pod
+	return pod != nil && pod.Process == ProcessUnknown && !p.healthy(name)
+}
+
+// soak holds the last member of an upgrade back for a while. A pod that says
+// it became ready in the future has a wrong clock, so its pause counts from the
+// moment when the operator saw it first.
 func (p *planner) soak(last string) (Decision, bool) {
 	pod := p.seen.Members[last].Pod
 	if pod == nil || pod.Template.Image == p.want.Image || p.want.Soak <= 0 {
@@ -388,7 +435,19 @@ func (p *planner) soak(last string) (Decision, bool) {
 		if m.Pod == nil || m.Pod.Template.Image != p.want.Image {
 			continue
 		}
-		if m.Pod.ReadySince.IsZero() || p.seen.Now.Sub(m.Pod.ReadySince) < p.want.Soak {
+		since := m.Pod.ReadySince
+		if since.After(p.seen.Now) {
+			if p.rec.Update == nil {
+				p.rec.Update = &Update{From: pod.Template.Image, To: p.want.Image}
+			}
+			u := p.rec.Update
+			if u.SoakSince.IsZero() || u.SoakSince.After(p.seen.Now) {
+				p.soaking(p.seen.Now)
+				return p.write("the pause before %s begins", last), true
+			}
+			since = u.SoakSince
+		}
+		if since.IsZero() || p.seen.Now.Sub(since) < p.want.Soak {
 			return wait(ReasonSoak, "%s changes last, after a pause of %s", last, p.want.Soak), true
 		}
 	}
@@ -406,17 +465,28 @@ func (p *planner) restart(op Operation) Decision {
 	if !p.voter(name) {
 		return p.finish("%s has no vote any more", name)
 	}
-	if !p.intact(name) || m.Replace || m.Set == nil || m.Set.Deleting {
-		return p.finish("%s cannot go on with its volume or its set", name)
+	if !p.intact(name) || m.Replace {
+		return p.finish("%s cannot go on with its volume", name)
 	}
-	if d, ok := p.reads(); !ok {
-		if m.Pod != nil && !m.Pod.Deleting && p.healthy(name) {
-			return p.finish("%s keeps its image", name)
-		}
+	if m.Set == nil || m.Set.Deleting {
+		d := wait(ReasonStopping, "the old set of %s is being deleted", name)
+		d.Stalled = p.overdue(op.Since)
 		return d
 	}
+	use := p.wanted()
+	if no, ok := p.reads(); !ok {
+		if p.healthy(name) || p.othersUnfit(name) {
+			return p.finish("%s keeps its image", name)
+		}
+		// The wanted image is refused, but the old one can still repair it.
+		old, found := p.source(name)
+		if !found {
+			return no
+		}
+		use = old
+	}
 	stop := m.Pod != nil && !m.Pod.Deleting &&
-		(m.Pod.Template.Revision != p.want.Revision || m.Pod.UID == op.PodUID)
+		(m.Pod.Template.Revision != use.revision || m.Pod.UID == op.PodUID)
 	if stop {
 		if !p.mayStop(name) {
 			return p.finish("%s cannot restart now", name)
@@ -425,8 +495,8 @@ func (p *planner) restart(op Operation) Decision {
 			return p.handOver(op)
 		}
 	}
-	if m.Set.Template.Revision != p.want.Revision {
-		return p.apply(name, false, "write the new settings of %s", name)
+	if m.Set.Template.Revision != use.revision {
+		return p.apply(name, use, false, "write the new settings of %s", name)
 	}
 	if stop {
 		return act(Step{Kind: StepDeletePod, Member: name, UID: m.Pod.UID}, "restart %s", name)
@@ -445,9 +515,17 @@ func (p *planner) restart(op Operation) Decision {
 		d.Stalled = p.overdue(op.Since) && p.overdue(m.Pod.ProgressAt)
 	}
 	if d.Stalled {
+		if p.othersUnfit(name) {
+			return p.finish("%s does not come back, and another voter needs a successor", name)
+		}
 		d.Reason = ReasonStalled
 	}
 	return d
+}
+
+// othersUnfit is true if another voter needs a successor.
+func (p *planner) othersUnfit(name string) bool {
+	return slices.ContainsFunc(p.voters(name), p.unfit)
 }
 
 // tidy does small work that disturbs nobody.
@@ -465,6 +543,7 @@ func (p *planner) tidy() (Decision, bool) {
 	for _, name := range p.names {
 		m := p.seen.Members[name]
 		if m.Claim == nil || m.Claim.Deleting || !p.expired(m.Claim) || p.tolerated() < 1 ||
+			m.Claim.Labels.GroupID != p.rec.GroupID ||
 			m.Set != nil || p.voter(name) || p.learner(name) || p.listed(m.Claim.Labels.Identity) {
 			continue
 		}

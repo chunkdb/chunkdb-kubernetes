@@ -26,6 +26,7 @@ type simPod struct {
 	node                 int // -1 while no node has room
 	template             Template
 	deleting, evict      bool
+	grace                int // rounds that the server still works after its pod was deleted
 	started, ready, hung bool
 	readySince, progress time.Time
 	proc                 *proc
@@ -59,7 +60,11 @@ type world struct {
 	shared   bool
 	users    bool
 	services bool
-	job      JobState
+	job      Job
+	refusal  Refusal
+	long     bool     // changes of the members take their time
+	images   []string // what people choose from
+	keepJob  int      // how often a restore job outlives its resource, in percent
 	nodes    []nodeState
 	deaf     map[string]bool // members that only the operator cannot reach
 
@@ -88,9 +93,10 @@ func newWorld(seed uint64, next func(Desired, Observed) Decision) *world {
 		versions: map[string]int{}, claims: map[string]*Claim{}, sets: map[string]*Set{},
 		pods: map[string]*simPod{}, replace: map[string]bool{}, deaf: map[string]bool{},
 		disks: map[string]*disk{}, served: map[string]string{}, hurt: map[string]bool{},
-		steps: map[StepKind]int{}, reasons: map[Reason]int{}, exists: true,
+		steps: map[StepKind]int{}, reasons: map[Reason]int{}, exists: true, keepJob: 50,
+		images: []string{"v1", "v2", "v3", "v3", "crash", "hang"},
 	}
-	w.mild = w.chance(60)
+	w.mild, w.long = w.chance(60), w.chance(50)
 	w.nodes = make([]nodeState, 5+w.rnd.IntN(5))
 	w.want = Desired{Group: "world", Members: []int{1, 3, 3, 3, 5}[w.rnd.IntN(5)], StorageClass: "a", StorageSize: 10,
 		Soak: 10 * minute, DeleteVolumes: w.chance(20)}
@@ -149,6 +155,10 @@ func (w *world) kubelets() {
 		if p.node >= 0 && w.nodes[p.node] == nodeDead || up && c != nil && c.Lost {
 			p.proc = nil
 		}
+		if p.deleting && up && p.proc != nil && p.grace > 0 {
+			p.grace--
+			continue
+		}
 		if p.deleting && up {
 			w.log("pod %s of %s is gone", p.uid, name)
 			delete(w.pods, name)
@@ -194,8 +204,8 @@ func (w *world) kubelets() {
 }
 
 func (w *world) boot(p *simPod, c *Claim) {
-	if w.job == JobRunning || w.want.RestoreFrom != "" && w.job == JobFailed {
-		w.fail("restore", "%s starts while the backup is not restored", p.name)
+	if w.job.State == JobRunning && w.job.ClaimUID == c.UID {
+		w.fail("restore", "%s starts on a volume while the restore job fills it", p.name)
 	}
 	image := images[p.template.Image]
 	d := w.disks[c.UID]
@@ -238,7 +248,7 @@ func (w *world) probes() {
 func (w *world) observe() snapshot {
 	o := Observed{
 		Now: w.now, Lease: true, Record: w.rec, Shared: w.shared, Users: w.users, Services: w.services,
-		Budget: w.budget, Restore: w.job, Members: map[string]Member{},
+		Budget: w.budget, Restore: w.job, Refusal: w.refusal, Members: map[string]Member{},
 	}
 	names := map[string]bool{}
 	for _, keys := range [][]string{sorted(w.claims), sorted(w.sets), sorted(w.pods)} {
@@ -414,13 +424,16 @@ func (w *world) run(s Step, seen map[string]int) {
 			claim.Deleting = true
 		}
 	case StepRunRestore:
-		if claim != nil && claim.UID == s.UID && w.job == JobNone {
-			w.job = JobRunning
+		if claim != nil && claim.UID == s.UID && w.job.State != JobRunning {
+			w.job = Job{State: JobRunning, ClaimUID: s.UID, Backup: w.want.RestoreFrom}
 			if w.disks[claim.UID].group != "" {
 				w.fail("restore", "the restore runs over a member")
 			}
 		}
 	case StepApplySet:
+		if like := w.sets[s.Like]; s.Like != "" && (like == nil || like.Template.Revision != s.Template.Revision) {
+			return // The template to copy is gone.
+		}
 		if set == nil || fresh(sk) {
 			w.sets[s.Member] = &Set{Template: *s.Template}
 			w.versions[sk]++
@@ -453,16 +466,23 @@ func (w *world) run(s Step, seen map[string]int) {
 			w.versions[name]++
 		}
 	default:
+		w.refusal = Refusal{}
 		if err := w.statement(s); err != nil {
 			w.log("refused: %v", err)
+			w.refusal = Refusal{Kind: s.Kind, Member: s.Member, Text: err.Error()}
 		}
 	}
 }
 
-// stop ends the process of a pod if its node is there.
+// stop deletes a pod. Its server can work for a while after that.
 func (w *world) stop(p *simPod) {
-	p.deleting = true
-	if p.node < 0 || w.nodes[p.node] == nodeUp {
+	if !p.deleting {
+		p.deleting, p.grace = true, 0
+		if p.proc != nil && w.chance(50) {
+			p.grace = 1 + w.rnd.IntN(3)
+		}
+	}
+	if p.grace == 0 && (p.node < 0 || w.nodes[p.node] == nodeUp) {
 		p.proc = nil
 	}
 }
@@ -479,6 +499,11 @@ type facts struct {
 	budget           int
 	groups           map[string]string // claim UID to group
 	deleted          bool
+	pending          bool              // a change of the members is on its way
+	promised         map[string]bool   // voters with a learner of the same name
+	recorded         map[string]bool   // claim UIDs in the record
+	bad              map[string]string // revision to a voter that cannot run it
+	revision         map[string]string // the revision of each set
 }
 
 // config returns the newest member list. It is the committed one, unless a disk
@@ -500,7 +525,13 @@ func (w *world) config() *config {
 func (w *world) facts() facts {
 	f := facts{up: map[string]bool{}, healthy: map[string]bool{}, claim: map[string]Claim{}, identity: map[string]string{},
 		identityOf: map[string]string{}, hurt: sorted(w.hurt), budget: w.budget, groups: map[string]string{},
-		deleted: w.want.Deleted}
+		promised: map[string]bool{}, deleted: w.want.Deleted, recorded: map[string]bool{}, bad: map[string]string{}, revision: map[string]string{}}
+	for _, m := range w.rec.Members {
+		f.recorded[m.ClaimUID] = true
+	}
+	for name, s := range w.sets {
+		f.revision[name] = s.Template.Revision
+	}
 	for name, c := range w.claims {
 		f.claim[name] = *c
 	}
@@ -516,6 +547,12 @@ func (w *world) facts() facts {
 		cfg = l.disk.last.cfg
 		f.leader = l.name
 	}
+	if w.acked != nil {
+		// SHOW has only the committed list. A change that is on its way is not
+		// in it, so nobody can ask the planner to know it.
+		f.pending = cfg != w.acked.cfg
+		cfg = w.acked.cfg
+	}
 	if cfg == nil {
 		return f
 	}
@@ -526,9 +563,18 @@ func (w *world) facts() facts {
 		f.incoming = append(f.incoming, p.Name)
 	}
 	for _, peer := range cfg.everyone() {
+		if _, twice := f.identity[peer.Name]; twice {
+			f.promised[peer.Name] = true
+			continue
+		}
 		f.identity[peer.Name] = peer.Identity
+		if o := w.pods[peer.Name]; o != nil && o.proc == nil && images[o.template.Image].broken != "" &&
+			(o.node < 0 || w.nodes[o.node] == nodeUp) &&
+			w.claims[peer.Name] != nil && !w.claims[peer.Name].Lost {
+			f.bad[o.template.Revision] = peer.Name
+		}
 		p := w.byID(peer.Identity)
-		if p == nil || w.nodes[p.pod.node] != nodeUp || !p.disk.member() {
+		if p == nil || w.nodes[p.pod.node] != nodeUp || !p.disk.member() || p.pod.deleting {
 			continue
 		}
 		if l == nil && !p.pod.started && w.now.Sub(p.pod.progress) >= patience {
@@ -554,6 +600,7 @@ func (w *world) judge(s Step, window []snapshot) {
 	}
 	for _, check := range sorted(wrong) {
 		if wrong[check] == len(window) {
+			w.describe()
 			w.fail(check, "%s %s: %s", s.Kind, s.Member, text[check])
 		}
 	}
@@ -577,7 +624,7 @@ func (f facts) check(s Step) map[string]string {
 		if c, ok := f.claim[s.Member]; ok && c.Deleting && f.identityOf[c.UID] == f.identity[s.Member] {
 			out["last-copy"] = "the volume goes away with the pod"
 		}
-		if s.Kind != StepDeletePod && f.up[s.Member] {
+		if s.Kind != StepDeletePod && (f.healthy[s.Member] || f.leader == "" && f.up[s.Member]) {
 			out["quorum"] = "a voter loses its set"
 		}
 		if len(f.voters) > 1 || len(f.incoming) > 0 {
@@ -602,7 +649,9 @@ func (f facts) check(s Step) map[string]string {
 			}
 		}
 	}
-	if (s.Kind == StepRemoveMember || s.Kind == StepReplaceMember) && slices.Contains(f.voters, s.Member) {
+	// The server refuses a second change of the members, and REMOVE takes a
+	// learner before the voter of the same name.
+	if (s.Kind == StepRemoveMember && !f.promised[s.Member] || s.Kind == StepReplaceMember) && !f.pending && slices.Contains(f.voters, s.Member) {
 		var next []string
 		for _, name := range f.voters {
 			if name != s.Member {
@@ -619,6 +668,9 @@ func (f facts) check(s Step) map[string]string {
 			out["leader"] = "it leads and did not hand over"
 		}
 	}
+	if s.Kind == StepDeleteClaim && f.deleted && !f.recorded[s.UID] {
+		out["not-ours"] = "the claim is not in the record"
+	}
 	if s.Kind == StepDeleteClaim && !f.deleted {
 		c := f.claim[s.Member]
 		id := f.identityOf[s.UID]
@@ -626,6 +678,11 @@ func (f facts) check(s Step) map[string]string {
 			out["last-copy"] = "the volume belongs to a listed member"
 		} else if c.Labels.RetiredAt.IsZero() {
 			out["last-copy"] = "nobody noted that the member left"
+		}
+	}
+	if s.Kind == StepApplySet && voter && f.revision[s.Member] != "" && f.revision[s.Member] != s.Template.Revision {
+		if other := f.bad[s.Template.Revision]; other != "" && other != s.Member {
+			out["spread"] = "it gets settings that " + other + " cannot run with"
 		}
 	}
 	if s.Kind == StepApplySet && s.Template.Start.Create {
@@ -694,7 +751,7 @@ func (w *world) disturb() {
 		w.versions["resource"]++
 		w.log("somebody wants %d members", w.want.Members)
 	case n < 60:
-		w.setImage([]string{"v1", "v2", "v3", "v3", "crash", "hang", w.want.Image}[w.rnd.IntN(7)])
+		w.setImage(w.pick(append(slices.Clone(w.images), w.want.Image)))
 		w.versions["resource"]++
 		w.log("somebody wants image %s as %s", w.want.Image, w.want.Revision)
 	case n < 62:
@@ -731,7 +788,11 @@ func (w *world) disturb() {
 			w.versions["set/"+name]++
 		}
 	case n < 85:
-		w.now = w.now.Add(8 * 24 * time.Hour)
+		if w.chance(30) {
+			w.now = w.now.Add(-3 * time.Hour)
+		} else {
+			w.now = w.now.Add(8 * 24 * time.Hour)
+		}
 	case n < 87:
 		if l := w.leader(); l != nil {
 			ok := l.disk.last.version < 2
@@ -765,8 +826,8 @@ func (w *world) heal() {
 		w.want.Paused = false
 		w.versions["resource"]++
 	}
-	if w.job == JobFailed {
-		w.job = JobNone
+	if w.job.State == JobFailed {
+		w.job = Job{}
 	}
 }
 
@@ -780,6 +841,11 @@ func (w *world) person(f facts) {
 	s := Step{Kind: StepTransfer, Leader: l.name, To: name, Configuration: l.disk.last.cfg.index}
 	if w.chance(40) {
 		s.Kind, s.Member, s.To = StepRemoveMember, name, ""
+	}
+	for _, voter := range f.voters {
+		if p := w.pods[voter]; p != nil && p.proc != nil && p.proc.disk.group == "" && w.chance(50) {
+			s.Kind, s.Member, s.To = StepReplaceMember, voter, ""
+		}
 	}
 	w.log("somebody runs %s %s%s", s.Kind, s.Member, s.To)
 	if err := w.statement(s); err != nil {
@@ -814,8 +880,13 @@ func (w *world) people() {
 	if !w.exists {
 		w.recreate()
 	}
-	if w.job == JobFailed {
-		w.job = JobNone
+	if w.job.State == JobFailed {
+		w.job = Job{}
+	}
+	if w.last.Reason == ReasonVolumesExist {
+		w.log("somebody takes restoreFrom away")
+		w.want.RestoreFrom = ""
+		w.versions["resource"]++
 	}
 	if w.last.Reason == ReasonDowngradeRefused || w.last.Reason == ReasonRollbackRefused {
 		w.setImage("v3")
@@ -835,7 +906,10 @@ func (w *world) recreate() {
 	w.log("somebody makes the resource again")
 	w.exists, w.want.Deleted, w.rec = true, false, Record{}
 	w.versions["resource"]++
-	w.budget, w.job = 0, JobNone
+	w.budget = 0
+	if !w.chance(w.keepJob) {
+		w.job = Job{}
+	}
 }
 
 // tick lets time pass.
@@ -844,12 +918,12 @@ func (w *world) tick(calm bool) {
 	w.kubelets()
 	w.talk(calm)
 	w.probes()
-	if w.job == JobRunning && w.chance(40) {
-		w.job = JobDone
+	if w.job.State == JobRunning && w.chance(40) {
+		w.job.State = JobDone
 		if !calm && w.chance(30) {
-			w.job = JobFailed
-		} else if c := w.claims["world-0"]; c != nil {
-			w.disks[c.UID].restored = true
+			w.job.State = JobFailed
+		} else if d := w.disks[w.job.ClaimUID]; d != nil {
+			d.restored = true
 		}
 	}
 	if !w.exists && w.chance(30) {
@@ -861,6 +935,8 @@ func (w *world) dump() string { return strings.Join(w.trace, "\n") }
 
 // describe writes the state of all volumes and pods to the trace.
 func (w *world) describe() {
+	f := w.facts()
+	w.log("leader %s, voters %v to %v, up %v, healthy %v", f.leader, f.voters, f.incoming, f.up, f.healthy)
 	for _, name := range sorted(w.claims) {
 		c := w.claims[name]
 		d := w.disks[c.UID]

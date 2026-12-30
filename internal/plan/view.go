@@ -1,6 +1,7 @@
 package plan
 
 import (
+	"maps"
 	"slices"
 	"sort"
 	"strconv"
@@ -39,7 +40,7 @@ func (p *planner) lead() *view {
 		return nil
 	}
 	var best *view
-	for _, name := range p.names {
+	for _, name := range slices.Sorted(maps.Keys(p.seen.Members)) {
 		s := p.seen.Members[name].Server
 		if s == nil || s.State != ServerMember || !s.Leads || s.Fenced ||
 			s.GroupID != p.rec.GroupID || s.Configuration < p.rec.Configuration {
@@ -102,37 +103,54 @@ func (p *planner) identity(name string) string {
 }
 
 // connected is the leader's word about a member.
-func (p *planner) connected(name string) (lag uint64, ok bool) {
+func (p *planner) connected(name string) (m Progress, ok bool) {
 	if name == p.view.leader {
-		return 0, true
+		return Progress{Name: name, Connected: true}, true
 	}
 	for _, m := range p.view.answer.Progress {
 		if m.Name == name && m.Identity == p.identity(name) {
-			return m.Lag, m.Connected
+			return m, m.Connected
 		}
 	}
-	return 0, false
+	return Progress{}, false
+}
+
+// counted is true if the leader counts a member for failures_tolerated. The
+// connection alone is not enough.
+func (p *planner) counted(name string) bool {
+	m, ok := p.connected(name)
+	return ok && (name == p.view.leader || m.Matched > 0 && m.Lag <= maxLag && !m.NeedsSnapshot)
 }
 
 // healthy is true if the leader and the member agree that the member can
-// confirm writes now.
+// confirm writes, now and in a moment. A pod that stops still answers for a
+// while, but it does not count. The operator may have no way to a foreign
+// member, so only the leader's word counts there.
 func (p *planner) healthy(name string) bool {
-	if !p.voter(name) && !p.learner(name) {
+	if !p.voter(name) && !p.learner(name) || !p.counted(name) {
 		return false
 	}
-	lag, ok := p.connected(name)
-	return ok && lag <= maxLag && p.follows(p.view, name, p.identity(name))
+	if p.number(name) < 0 {
+		return true
+	}
+	pod := p.seen.Members[name].Pod
+	return (pod == nil || !pod.Deleting) && p.follows(p.view, name, p.identity(name))
 }
 
-// quorumWith is true if the healthy members among voters are a majority.
-func (p *planner) quorumWith(voters []string) bool {
+// able counts the healthy members.
+func (p *planner) able(names []string) int {
 	n := 0
-	for _, name := range voters {
+	for _, name := range names {
 		if p.healthy(name) {
 			n++
 		}
 	}
-	return len(voters) > 0 && n >= majority(len(voters))
+	return n
+}
+
+// quorumWith is true if the healthy members among voters are a majority.
+func (p *planner) quorumWith(voters []string) bool {
+	return len(voters) > 0 && p.able(voters) >= majority(len(voters))
 }
 
 // voters returns the voters without some names, in a fixed order.
@@ -150,29 +168,20 @@ func (p *planner) voters(without ...string) []string {
 	return out
 }
 
-// tolerated is the number of voters that can still fail.
+// tolerated is the number of voters that can still fail, by the lower count of
+// the leader and the operator.
 func (p *planner) tolerated() int {
-	n := 0
-	for _, name := range p.voters() {
-		if p.healthy(name) {
-			n++
-		}
-	}
-	return max(0, n-majority(len(p.view.voters)))
+	n := p.able(p.voters()) - majority(len(p.view.voters))
+	return max(0, min(n, p.view.answer.Tolerated))
 }
 
-// safe is true if the group keeps its majority while name is away.
+// safe is true if the group keeps its majority while name is away. The count
+// of the leader must allow it too.
 func (p *planner) safe(name string) bool {
-	if p.view == nil || p.view.joint {
+	if p.view == nil || p.view.joint || p.counted(name) && p.view.answer.Tolerated < 1 {
 		return false
 	}
-	n := 0
-	for _, other := range p.voters(name) {
-		if p.healthy(other) {
-			n++
-		}
-	}
-	return n >= majority(len(p.view.voters))
+	return p.able(p.voters(name)) >= majority(len(p.view.voters))
 }
 
 // down is true if a member does nothing for the group now, so that its
@@ -280,9 +289,13 @@ func (p *planner) order(names []string) {
 	})
 }
 
-// empty is true if the server of a voter has started without its data.
+// empty is true if the server of a voter runs without the data of the voter:
+// it has no group yet, or it came back with another identity.
 func (p *planner) empty(name string) bool {
-	s := p.seen.Members[name].Server
-	return s != nil && (s.State == ServerWaiting || s.State == ServerJoining) &&
-		(p.voter(name) || p.view == nil && p.rec.Members[name].Voter)
+	s, identity := p.seen.Members[name].Server, p.identity(name)
+	if p.view == nil {
+		identity = p.rec.Members[name].Identity
+	}
+	return s != nil && (p.voter(name) || p.view == nil && p.rec.Members[name].Voter) &&
+		(s.State == ServerWaiting || s.State == ServerJoining || s.Identity != "" && identity != "" && s.Identity != identity)
 }

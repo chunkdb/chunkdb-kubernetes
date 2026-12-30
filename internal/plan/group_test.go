@@ -2,6 +2,7 @@ package plan
 
 import (
 	"fmt"
+	"maps"
 	"slices"
 	"time"
 )
@@ -16,11 +17,13 @@ type config struct {
 	voters, incoming, learners []Peer
 	// wants holds the learners that get a vote by themselves.
 	wants map[string]bool
+	// replaces holds the voter whose vote a learner of the same name takes.
+	replaces map[string]string
 }
 
 func (c *config) clone() *config {
 	n := &config{index: c.index, voters: slices.Clone(c.voters), incoming: slices.Clone(c.incoming),
-		learners: slices.Clone(c.learners), wants: map[string]bool{}}
+		learners: slices.Clone(c.learners), wants: map[string]bool{}, replaces: maps.Clone(c.replaces)}
 	for id, w := range c.wants {
 		n.wants[id] = w
 	}
@@ -59,6 +62,17 @@ func (c *config) everyone() []Peer {
 		}
 	}
 	return out
+}
+
+// with is the next set of voters when learners get their votes.
+func (c *config) with(in ...Peer) []Peer {
+	next := slices.Clone(c.voters)
+	for _, p := range in {
+		if old := c.replaces[p.Identity]; old != "" {
+			next = slices.DeleteFunc(next, func(v Peer) bool { return v.Identity == old })
+		}
+	}
+	return append(next, in...)
 }
 
 func drop(peers []Peer, name string) []Peer {
@@ -104,9 +118,12 @@ type disk struct {
 func (d *disk) member() bool { return d.group != "" && d.last != nil && d.copying == 0 }
 
 type contact struct {
-	ok  bool
-	lag uint64
+	ok           bool
+	lag, matched uint64
 }
+
+// follows is what the leader counts as a healthy member.
+func (c contact) follows() bool { return c.ok && c.matched > 0 && c.lag <= maxLag }
 
 // proc is a running server process.
 type proc struct {
@@ -230,6 +247,10 @@ func (w *world) steady(l *proc) bool {
 
 // settle sends the log to everybody in reach until nothing changes.
 func (w *world) settle(l *proc) {
+	if w.long && w.chance(40) {
+		w.replicate(l, nil) // The change is on its way for a while.
+		return
+	}
 	for range 4 {
 		w.replicate(l, nil)
 		w.advance(l)
@@ -265,10 +286,12 @@ func (w *world) replicate(l *proc, slow func(*proc) bool) {
 			d.last = l.disk.last
 		}
 		lag := l.disk.last.index * entriesPerRound
+		matched := uint64(0)
 		if d.copying == 0 {
+			matched = d.last.at()
 			lag = (l.disk.last.index - min(d.last.at(), l.disk.last.index)) * entriesPerRound
 		}
-		conn[peer.Identity] = contact{ok: true, lag: lag}
+		conn[peer.Identity] = contact{ok: true, lag: lag, matched: matched}
 	}
 	l.conn = conn
 }
@@ -342,7 +365,8 @@ func (w *world) talk(calm bool) {
 	w.append(l, l.disk.last.cfg, l.disk.last.version)
 	w.replicate(l, func(*proc) bool { return !calm && w.chance(15) })
 	w.advance(l)
-	if l.disk.commit != nil && l.disk.commit.cfg == l.disk.last.cfg && len(l.disk.last.cfg.incoming) > 0 {
+	if l.disk.commit != nil && l.disk.commit.cfg == l.disk.last.cfg && len(l.disk.last.cfg.incoming) > 0 &&
+		(calm || !w.long || w.chance(40)) {
 		w.append(l, final(l.disk.last.cfg), l.disk.last.version)
 		w.settle(l)
 	}
@@ -354,16 +378,32 @@ func (w *world) talk(calm bool) {
 	}
 }
 
-// admit gives a vote to each learner that wants one and has caught up.
+// admit gives a vote to each learner that wants one and has caught up. As in
+// the server, a vote that makes an even number waits for a second one, and it
+// stays away while a voter is away.
 func (w *world) admit(l *proc) {
+	cfg := l.disk.last.cfg
 	var ready []Peer
-	for _, p := range l.disk.last.cfg.learners {
-		if c := l.conn[p.Identity]; l.disk.last.cfg.wants[p.Identity] && c.ok && c.lag <= maxLag {
+	added := 0
+	for _, p := range cfg.learners {
+		if cfg.wants[p.Identity] && l.conn[p.Identity].follows() {
 			ready = append(ready, p)
 		}
 	}
+	slices.SortStableFunc(ready, func(a, b Peer) int { return len(cfg.replaces[b.Identity]) - len(cfg.replaces[a.Identity]) })
+	for _, p := range ready {
+		if cfg.replaces[p.Identity] == "" {
+			added++
+		}
+	}
+	if added > 0 && (len(cfg.voters)+added)%2 == 0 {
+		away := slices.ContainsFunc(cfg.voters, func(v Peer) bool { return v.Identity != l.disk.id && !l.conn[v.Identity].follows() })
+		if away || w.chance(50) {
+			ready = ready[:len(ready)-1]
+		}
+	}
 	if len(ready) > 0 {
-		w.change(l, func(c *config) { c.incoming = append(slices.Clone(c.voters), ready...) })
+		w.change(l, func(c *config) { c.incoming = c.with(ready...) })
 	}
 }
 
@@ -432,7 +472,7 @@ func (w *world) found(p *proc) {
 		w.fail("restore", "%s creates a group without the backup", p.name)
 	}
 	for uid, o := range w.disks {
-		if o != d && o.group != "" {
+		if o != d && o.group != "" && !d.wiped {
 			w.fail("one-group", "%s creates %s beside %s on %s", p.name, d.group, o.group, uid)
 		}
 	}
@@ -446,7 +486,7 @@ func (w *world) found(p *proc) {
 // answer is the reply to SHOW REPLICATION GROUP.
 func (p *proc) answer() *Server {
 	d, image := p.disk, images[p.pod.template.Image]
-	s := &Server{State: ServerWaiting, Release: image.release, EntryVersion: image.reads}
+	s := &Server{State: ServerWaiting, Reason: "peer_unreachable", Release: image.release, EntryVersion: image.reads}
 	switch {
 	case d.group == "":
 		return s
@@ -469,9 +509,23 @@ func (p *proc) answer() *Server {
 	if p.leads {
 		for _, peer := range cfg.everyone() {
 			if c, ok := p.conn[peer.Identity]; ok {
-				s.Progress = append(s.Progress, Progress{Name: peer.Name, Identity: peer.Identity, Connected: c.ok, Lag: c.lag})
+				s.Progress = append(s.Progress, Progress{Name: peer.Name, Identity: peer.Identity, Connected: c.ok, Matched: c.matched, Lag: c.lag})
 			}
 		}
+		spare := func(set []Peer) int {
+			n := 0
+			for _, peer := range set {
+				if peer.Identity == d.id || p.conn[peer.Identity].follows() {
+					n++
+				}
+			}
+			return n - majority(len(set))
+		}
+		s.Tolerated = spare(cfg.voters)
+		if len(cfg.incoming) > 0 {
+			s.Tolerated = min(s.Tolerated, spare(cfg.incoming))
+		}
+		s.Tolerated = max(0, s.Tolerated)
 	}
 	return s
 }
@@ -505,13 +559,13 @@ func (w *world) statement(s Step) error {
 	enough := func(voters []Peer) bool {
 		n := 0
 		for _, p := range voters {
-			if p.Identity == l.disk.id || l.conn[p.Identity].ok && l.conn[p.Identity].lag <= maxLag {
+			if p.Identity == l.disk.id || l.conn[p.Identity].follows() {
 				n++
 			}
 		}
 		return len(voters) > 0 && n >= majority(len(voters))
 	}
-	ready := func(p Peer) bool { return l.conn[p.Identity].ok && l.conn[p.Identity].lag <= maxLag }
+	ready := func(p Peer) bool { return l.conn[p.Identity].follows() }
 	switch s.Kind {
 	case StepTransfer:
 		to, ok := find(cfg.voters, s.To)
@@ -528,7 +582,10 @@ func (w *world) statement(s Step) error {
 		if !ok || !ready(p) {
 			return fmt.Errorf("not ready")
 		}
-		w.change(l, func(c *config) { c.incoming = append(slices.Clone(c.voters), p) })
+		if !enough(cfg.with(p)) {
+			return fmt.Errorf("would_lose_quorum")
+		}
+		w.change(l, func(c *config) { c.incoming = c.with(p) })
 	case StepRemoveMember:
 		if _, ok := find(cfg.learners, s.Member); ok {
 			w.change(l, func(c *config) { c.learners = drop(c.learners, s.Member) })
@@ -546,6 +603,12 @@ func (w *world) statement(s Step) error {
 		w.change(l, func(c *config) { c.incoming = drop(c.voters, s.Member) })
 	case StepReplaceMember:
 		old, ok := find(cfg.voters, s.Member)
+		if _, promised := find(cfg.learners, s.Member); promised {
+			return fmt.Errorf("ambiguous_replacement")
+		}
+		if s.To == "" {
+			return w.replaceInPlace(l, old)
+		}
 		p, found := find(cfg.learners, s.To)
 		next := append(drop(cfg.voters, s.Member), p)
 		switch {
@@ -558,6 +621,27 @@ func (w *world) statement(s Step) error {
 		}
 		w.change(l, func(c *config) { c.incoming = next })
 	}
+	return nil
+}
+
+// replaceInPlace is REPLACE MEMBER without WITH: a server with an empty disk
+// takes the vote of the voter with its name.
+func (w *world) replaceInPlace(l *proc, old Peer) error {
+	pod := w.pods[old.Name]
+	if pod == nil || pod.proc == nil || pod.proc.disk.group != "" || pod.proc.disk.id == "" || !w.reach(l, pod.proc) {
+		return fmt.Errorf("no_replacement")
+	}
+	if old.Identity == l.disk.id || l.conn[old.Identity].ok {
+		return fmt.Errorf("member_alive")
+	}
+	me := Peer{Name: old.Name, Identity: pod.proc.disk.id}
+	w.change(l, func(c *config) {
+		c.learners = append(c.learners, me)
+		if c.replaces == nil {
+			c.replaces = map[string]string{}
+		}
+		c.wants[me.Identity], c.replaces[me.Identity] = true, old.Identity
+	})
 	return nil
 }
 

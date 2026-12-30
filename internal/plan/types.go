@@ -42,6 +42,7 @@ type Release struct{ Major, Minor, Patch int }
 
 // Observed is one observation of the cluster and of the group.
 type Observed struct {
+	// Now must not jump. See Next.
 	Now time.Time
 	// Lease is true if the operator holds a fresh lease.
 	Lease bool
@@ -59,11 +60,27 @@ type Observed struct {
 	// Budget is minAvailable of the disruption budget. Zero means that there
 	// is no budget.
 	Budget int
-	// Restore is the state of the restore job.
-	Restore JobState
+	// Restore is the restore job, also one of an earlier resource.
+	Restore Job
+	// Refusal is the last refusal of the server, until a statement succeeds.
+	Refusal Refusal
 	// Members has an entry for each member name with an object or an answer.
 	// It includes the claims, sets and pods of members that have left.
 	Members map[string]Member
+}
+
+// Job is a restore job. It belongs to one claim and one backup.
+type Job struct {
+	State    JobState
+	ClaimUID string
+	Backup   string
+}
+
+// Refusal is the answer of the server to a statement that it did not run.
+type Refusal struct {
+	Kind   StepKind
+	Member string
+	Text   string
 }
 
 // JobState is the state of the restore job.
@@ -161,7 +178,9 @@ type Pod struct {
 	Process  Process
 	// Started and Ready are the results of the probes.
 	Started, Ready bool
-	ReadySince     time.Time
+	// ReadySince is the last time when this pod became ready. It is zero if
+	// the pod never was, and it stays when the pod is not ready any more.
+	ReadySince time.Time
 	// ProgressAt is the last time when the phase or the position of the
 	// server moved, or the start of the container.
 	ProgressAt time.Time
@@ -186,7 +205,10 @@ const (
 
 // Server is the answer of one member to SHOW REPLICATION GROUP.
 type Server struct {
-	State    ServerState
+	State ServerState
+	// Reason and Detail say what a server without a group waits for.
+	Reason, Detail string
+
 	GroupID  string
 	Identity string
 	Term     uint64
@@ -202,7 +224,9 @@ type Server struct {
 	Voters, Incoming, Learners []Peer
 	// Progress is what a leader knows about the other members.
 	Progress []Progress
-	Release  Release
+	// Tolerated is failures_tolerated of a leader.
+	Tolerated int
+	Release   Release
 	// EntryVersion is the newest log entry version that the binary reads.
 	// LogVersion is the newest one that the log uses. Zero means unknown.
 	EntryVersion, LogVersion uint64
@@ -215,8 +239,12 @@ type Peer struct{ Name, Identity string }
 type Progress struct {
 	Name, Identity string
 	Connected      bool
+	// Matched is matched_index. It is zero until the member has confirmed
+	// something to this leader.
+	Matched uint64
 	// Lag is the number of entries that the member is behind.
-	Lag uint64
+	Lag           uint64
+	NeedsSnapshot bool
 }
 
 // Record is the part of the resource status that the planner needs. Only
@@ -225,6 +253,8 @@ type Record struct {
 	GroupID       string
 	Configuration uint64
 	LogVersion    uint64
+	// Release is the newest version that the voters ran.
+	Release Release
 	// NextMember is the lowest number that no member had so far.
 	NextMember int
 	Members    map[string]MemberRecord
@@ -289,6 +319,8 @@ type Update struct {
 	From, To string
 	// Reads is the newest log entry version that From reads.
 	Reads uint64
+	// SoakSince replaces the time of a pod that is in the future.
+	SoakSince time.Time
 }
 
 // StepKind is a kind of step.
@@ -314,10 +346,13 @@ const (
 	StepResizeClaim StepKind = "ResizeClaim"
 	// StepDeleteClaim deletes the claim UID of Member.
 	StepDeleteClaim StepKind = "DeleteClaim"
-	// StepRunRestore starts the restore job on the claim of Member.
+	// StepRunRestore starts the restore job on the claim UID of Member. A
+	// finished job of another claim or backup goes away first.
 	StepRunRestore StepKind = "RunRestore"
 	// StepApplySet creates or changes the StatefulSet of Member. If the
-	// revision stays the same, only the start flags change.
+	// revision stays the same, only the start flags change. If Like is set,
+	// everything but the name and the start flags comes from the set of that
+	// member.
 	StepApplySet StepKind = "ApplySet"
 	// StepStopSet scales the StatefulSet of Member to zero.
 	StepStopSet StepKind = "StopSet"
@@ -355,6 +390,8 @@ type Step struct {
 	Member string
 	// To is the next leader or the successor.
 	To string
+	// Like is the member whose set has the template.
+	Like string
 	// Leader is the member that runs the statement.
 	Leader string
 	// UID is the claim or the pod that the step is for.

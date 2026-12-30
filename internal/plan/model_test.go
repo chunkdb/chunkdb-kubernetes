@@ -22,8 +22,11 @@ const patient = 60
 
 // play runs one history: a wild part, and a calm part in which the group must
 // reach the wanted state.
-func play(seed uint64, next func(Desired, Observed) Decision) *world {
+func play(seed uint64, next func(Desired, Observed) Decision, shape func(*world)) *world {
 	w := newWorld(seed, next)
+	if shape != nil {
+		shape(w)
+	}
 	for range 20 + w.rnd.IntN(120) {
 		w.tick(false)
 		if w.chance(30) {
@@ -74,7 +77,7 @@ func play(seed uint64, next func(Desired, Observed) Decision) *world {
 	case why == "":
 		w.describe()
 		w.fail("progress", "still at %s %s (%s) after the last failure: %s", w.last.Step.Kind, w.last.Reason, w.last.Message, w.missing())
-	case !w.last.NeedsDecision && w.last.Reason != ReasonNoLeader:
+	case !w.last.NeedsDecision && !w.last.Stalled && w.last.Reason != ReasonNoLeader:
 		w.fail("told", "%s, but the planner says %s (%s)", why, w.last.Reason, w.last.Message)
 	}
 	return w
@@ -144,7 +147,7 @@ func (w *world) hopeless() string {
 	return ""
 }
 
-func forSeeds(from, n uint64, next func(Desired, Observed) Decision, done func(uint64, *world) bool) {
+func forSeeds(from, n uint64, next func(Desired, Observed) Decision, shape func(*world), done func(uint64, *world) bool) {
 	var wg sync.WaitGroup
 	var mu sync.Mutex
 	seed, stop := from, false
@@ -161,7 +164,7 @@ func forSeeds(from, n uint64, next func(Desired, Observed) Decision, done func(u
 					return
 				}
 				mu.Unlock()
-				w := play(mine, next)
+				w := play(mine, next, shape)
 				mu.Lock()
 				stop = done(mine, w) || stop
 				mu.Unlock()
@@ -173,7 +176,7 @@ func forSeeds(from, n uint64, next func(Desired, Observed) Decision, done func(u
 
 func TestModel(t *testing.T) {
 	if *oneSeed != 0 {
-		w := play(*oneSeed, Next)
+		w := play(*oneSeed, Next, nil)
 		t.Log("\n" + w.dump())
 		for _, v := range w.violations {
 			t.Errorf("%s: %s", v.check, v.text)
@@ -182,7 +185,7 @@ func TestModel(t *testing.T) {
 	}
 	steps, reasons := map[StepKind]int{}, map[Reason]int{}
 	hopeless, bad := 0, 0
-	forSeeds(1, uint64(*histories), Next, func(seed uint64, w *world) bool {
+	forSeeds(1, uint64(*histories), Next, nil, func(seed uint64, w *world) bool {
 		for k, n := range w.steps {
 			steps[k] += n
 		}
@@ -221,7 +224,7 @@ func TestNonsense(t *testing.T) {
 	var before *world
 	kinds := map[StepKind]int{}
 	for seed := uint64(1); seed <= 15; seed++ {
-		w := play(seed, Next)
+		w := play(seed, Next, nil)
 		if before == nil {
 			before = w
 			continue

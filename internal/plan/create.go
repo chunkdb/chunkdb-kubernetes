@@ -2,12 +2,17 @@ package plan
 
 import (
 	"slices"
+	"strings"
 )
 
 // begin decides how a resource without a group and without a record starts.
 func (p *planner) begin() Decision {
-	var claims, alive []string
-	restored, gone := false, true
+	job := p.seen.Restore
+	if job.State == JobRunning && (p.want.RestoreFrom == "" || job.Backup != p.want.RestoreFrom || p.claimed(job.ClaimUID) == "") {
+		return wait(ReasonOldObjects, "a restore job of an earlier resource still runs")
+	}
+	var claims, alive, grouped []string
+	gone := true
 	next := 0
 	for _, name := range p.names {
 		m := p.seen.Members[name]
@@ -21,7 +26,9 @@ func (p *planner) begin() Decision {
 			continue
 		}
 		gone = false
-		restored = restored || m.Claim.Labels.RestoredFrom == p.want.RestoreFrom
+		if m.Claim.Labels.GroupID != "" {
+			grouped = append(grouped, name)
+		}
 		if m.Claim.Labels.RetiredAt.IsZero() {
 			alive = append(alive, name)
 		}
@@ -42,26 +49,50 @@ func (p *planner) begin() Decision {
 		p.rec.Bootstrap, p.rec.NextMember = b, p.want.Members
 		return p.write("plan a new group with %s as founder", b.Founder)
 	}
+	if gone {
+		return wait(ReasonOldObjects, "volumes of an earlier group are being deleted: %s", list(claims))
+	}
+	if p.want.RestoreFrom != "" && len(grouped) > 0 {
+		return decide(ReasonVolumesExist, "a restore makes a new group, but these claims belong to one: %s; "+
+			"use another name or delete these claims, or take restoreFrom away to go on with that group", list(grouped))
+	}
 	if len(alive) == 0 {
-		if gone {
-			return wait(ReasonOldObjects, "volumes of an earlier group are being deleted: %s", list(claims))
+		return decide(ReasonMajorityLost, "only volumes of former members are left; use another name or delete these claims: %s", list(claims))
+	}
+	for _, name := range p.names {
+		if c := p.seen.Members[name].Claim; c != nil && !c.Deleting {
+			p.member(name, func(m *MemberRecord) { m.ClaimUID = c.UID })
 		}
-		return decide(ReasonMajorityLost, "only volumes of former members are left: %s", list(claims))
-	}
-	if p.want.RestoreFrom != "" && !restored {
-		return decide(ReasonVolumesExist, "a restore needs a new group, but volumes exist: %s", list(claims))
-	}
-	for _, name := range alive {
-		c := p.seen.Members[name].Claim
-		p.member(name, func(m *MemberRecord) { m.ClaimUID = c.UID })
 	}
 	p.rec.NextMember = next
-	if ids := p.groups(); len(ids) == 1 {
+	founder := p.claimed(job.ClaimUID)
+	switch ids := p.groups(); {
+	case len(ids) == 1:
 		p.rec.GroupID = ids[0]
-	} else {
+	case job.State != JobNone && p.want.RestoreFrom != "" && job.Backup == p.want.RestoreFrom && slices.Contains(alive, founder):
+		// The job names its claim, so the restore goes on where it was.
+		b := &Bootstrap{Mode: BootstrapRestore, Founder: founder, Members: alive, Restored: job.State == JobDone}
+		for len(b.Members) < p.want.Members {
+			name := p.take()
+			p.member(name, func(*MemberRecord) {})
+			b.Members = append(b.Members, name)
+		}
+		p.rec.Bootstrap = b
+		return p.write("go on with the restore on %s", founder)
+	default:
 		p.rec.Bootstrap = &Bootstrap{Mode: BootstrapAdopt, Members: alive}
 	}
 	return p.write("take over the volumes of %s", list(alive))
+}
+
+// claimed returns the member whose claim has this UID.
+func (p *planner) claimed(uid string) string {
+	for _, name := range p.names {
+		if c := p.seen.Members[name].Claim; c != nil && uid != "" && c.UID == uid {
+			return name
+		}
+	}
+	return ""
 }
 
 // found brings a planned group to life. No group ID is known yet.
@@ -78,11 +109,13 @@ func (p *planner) found() Decision {
 		return act(Step{Kind: StepApplyShared}, "make the secrets and the certificate")
 	}
 	if b.Mode == BootstrapAdopt {
-		return p.search(b, decide(ReasonNoGroup, "volumes exist, but none of %s belongs to a group", list(b.Members)))
+		return p.search(b, decide(ReasonNoGroup, "claims exist, but none of them has a group: %s; "+
+			"use another name or delete these claims", list(b.Members)))
 	}
 	if p.lost(b.Founder) {
 		// It may have made the group before, so the others are asked first.
-		return p.search(b, decide(ReasonFounderLost, "the volume of the founder %s is gone, and nobody else knows a group", b.Founder))
+		return p.search(b, decide(ReasonFounderLost, "the volume of the founder %s is gone, and nobody else knows a group; "+
+			"use another name or delete these claims: %s", b.Founder, list(p.held())))
 	}
 	if d, ok := p.trim(b); ok {
 		return d
@@ -95,6 +128,15 @@ func (p *planner) found() Decision {
 	}
 	if d, ok := p.claims(b.Members); ok {
 		return d
+	}
+	for _, name := range p.names {
+		// A member that is out of the plan would still join, and the founder
+		// would not know it.
+		if !slices.Contains(b.Members, name) {
+			if d, ok := p.dismiss(name); ok {
+				return d
+			}
+		}
 	}
 	return p.launch(b.Members, b.Founder)
 }
@@ -157,22 +199,37 @@ func (p *planner) claim(name string) (Decision, bool) {
 	return p.write("note the volume of %s", name), true
 }
 
-// restore fills the founder's volume. No server has ever started on it.
+// restore fills the founder's volume. No server has ever started on it. Only
+// a job for this claim and this backup counts.
 func (p *planner) restore(b Bootstrap) Decision {
-	m := p.seen.Members[b.Founder]
+	m, job := p.seen.Members[b.Founder], p.seen.Restore
+	mine := job.ClaimUID == m.Claim.UID && job.Backup == p.want.RestoreFrom
 	switch {
 	case m.Set != nil || m.Pod != nil:
-		return decide(ReasonOldObjects, "a server exists on the volume of %s before the restore", b.Founder)
-	case p.seen.Restore == JobDone:
+		return decide(ReasonOldObjects, "a server exists on the volume of %s before the restore; delete its set", b.Founder)
+	case mine && job.State == JobDone:
 		b.Restored = true
 		p.rec.Bootstrap = &b
 		return p.write("the backup is restored")
-	case p.seen.Restore == JobRunning:
+	case mine && job.State == JobRunning:
 		return wait(ReasonRestoring, "the restore job runs")
-	case p.seen.Restore == JobFailed:
+	case mine && job.State == JobFailed:
 		return decide(ReasonRestoreFailed, "the restore job failed; delete it to try again")
+	case job.State == JobRunning:
+		return wait(ReasonOldObjects, "a restore job of another claim or backup still runs")
 	}
 	return act(Step{Kind: StepRunRestore, Member: b.Founder, UID: m.Claim.UID}, "restore the backup on %s", b.Founder)
+}
+
+// held lists the members whose claims exist.
+func (p *planner) held() []string {
+	var out []string
+	for _, name := range p.names {
+		if p.seen.Members[name].Claim != nil {
+			out = append(out, name)
+		}
+	}
+	return out
 }
 
 // launch starts servers of a group that nobody has seen yet. Only the founder
@@ -210,7 +267,7 @@ func (p *planner) launchOne(name string, start Start) (Decision, bool) {
 		return wait(ReasonStopping, "the old set of %s is being deleted", name), true
 	case m.Set == nil || m.Set.Stopped || !same(m.Set.Template, t):
 		return act(Step{Kind: StepApplySet, Member: name, Template: &t}, "start %s", name), true
-	case m.Pod == nil || m.Pod.Deleting || same(m.Pod.Template, t):
+	case m.Pod == nil || m.Pod.Deleting || !p.intact(name) || same(m.Pod.Template, t):
 		return Decision{}, false
 	}
 	// A server that waits belongs to no group, so its stop costs nothing.
@@ -220,23 +277,43 @@ func (p *planner) launchOne(name string, start Start) (Decision, bool) {
 	return Decision{}, false
 }
 
-// starting says which servers do not answer yet.
+// starting says what the servers wait for.
 func (p *planner) starting(names []string) Decision {
-	var silent []string
+	var silent, waits []string
 	stalled := false
 	for _, name := range names {
 		m := p.seen.Members[name]
-		if m.Server == nil {
+		switch s := m.Server; {
+		case s == nil:
 			silent = append(silent, name)
-			stalled = stalled || m.Pod != nil && p.overdue(m.Pod.ProgressAt)
+		case s.State == ServerWaiting || s.State == ServerJoining:
+			waits = append(waits, name+" waits: "+s.why())
+		default:
+			continue
 		}
+		stalled = stalled || m.Pod != nil && p.overdue(m.Pod.ProgressAt)
 	}
-	d := wait(ReasonStarting, "the servers look for each other")
+	text := "the servers look for each other"
 	if len(silent) > 0 {
-		d = wait(ReasonStarting, "no answer yet from %s", list(silent))
+		text = "no answer yet from " + list(silent)
 	}
+	if len(waits) > 0 {
+		text += "; " + strings.Join(waits, "; ")
+	}
+	d := wait(ReasonStarting, "%s", text)
 	d.Stalled = stalled
 	return d
+}
+
+// why is what a server without a group says about itself.
+func (s *Server) why() string {
+	switch {
+	case s.Reason == "":
+		return "it gives no reason"
+	case s.Detail == "":
+		return s.Reason
+	}
+	return s.Reason + " (" + s.Detail + ")"
 }
 
 func (p *planner) template(s Start) Template {
@@ -273,9 +350,16 @@ func (p *planner) hasClaim(name string) bool {
 	return p.rec.Members[name].ClaimUID != "" && !p.lost(name)
 }
 
-// raise waits until every planned member of a new group has its vote.
+// raise gives every planned member of a new group its vote. The server gives
+// votes by itself too, but it holds back a vote that makes an even number
+// while a voter is away. A voter that needs a successor ends the bootstrap,
+// because only the usual work replaces it.
 func (p *planner) raise() Decision {
 	b := *p.rec.Bootstrap
+	if i := slices.IndexFunc(p.voters(), p.unfit); i >= 0 {
+		p.rec.Bootstrap = nil
+		return p.write("%s needs a successor before the group is complete", p.voters()[i])
+	}
 	if d, ok := p.trim(b); ok {
 		return d
 	}
@@ -286,13 +370,17 @@ func (p *planner) raise() Decision {
 		if d, ready := p.bring(name, false); !ready {
 			return d
 		}
-		return wait(ReasonJoining, "%s has caught up and gets its vote", name)
+		if !p.canGrow() {
+			return p.risk("%s gets no vote now", name)
+		}
+		return act(p.statement(StepAddMember, name, ""), "give %s its vote", name)
 	}
 	p.rec.Bootstrap = nil
 	return p.write("the group is complete")
 }
 
-// remove takes everything away that the deleted resource does not keep.
+// remove takes everything away that the deleted resource does not keep. A
+// claim that is not in the record belongs to somebody else and stays.
 func (p *planner) remove() Decision {
 	if !p.want.DeleteVolumes {
 		for _, name := range p.names {
@@ -307,9 +395,13 @@ func (p *planner) remove() Decision {
 			return d
 		}
 	}
-	var claims []string
+	var claims, foreign []string
 	for _, name := range p.names {
 		m := p.seen.Members[name]
+		if m.Claim != nil && !p.owns(name) {
+			foreign = append(foreign, name)
+			continue
+		}
 		if m.Pod != nil {
 			return wait(ReasonStopping, "the pod of %s still exists", name)
 		}
@@ -324,5 +416,12 @@ func (p *planner) remove() Decision {
 	if len(claims) > 0 {
 		return wait(ReasonStopping, "the volumes of %s are being deleted", list(claims))
 	}
-	return act(Step{Kind: StepRemoveFinalizer}, "nothing is left")
+	return act(Step{Kind: StepRemoveFinalizer}, "no volume of this group is left; claims that are not of this group: %s", list(foreign))
+}
+
+// owns is true if the claim of a member is the one in the record and has no
+// other group on it.
+func (p *planner) owns(name string) bool {
+	c, uid := p.seen.Members[name].Claim, p.rec.Members[name].ClaimUID
+	return c != nil && uid != "" && c.UID == uid && (c.Labels.GroupID == "" || c.Labels.GroupID == p.rec.GroupID)
 }

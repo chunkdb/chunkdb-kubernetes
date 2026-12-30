@@ -81,6 +81,9 @@ func (p *planner) sync() bool {
 		}
 		for _, peers := range []map[string]string{v.voters, v.learn} {
 			for name, identity := range peers {
+				if identity != p.identity(name) {
+					continue // A learner that takes the vote of the same name.
+				}
 				m := rec.Members[name]
 				m.Listed, m.Voter, m.Identity = true, has(v.voters, name), identity
 				c := p.seen.Members[name].Claim
@@ -90,6 +93,20 @@ func (p *planner) sync() bool {
 				rec.Members[name] = m
 			}
 		}
+	}
+	// The newest release can go down only when every voter says so.
+	newest, all := Release{}, true
+	for name := range v.voters {
+		if s := p.seen.Members[name].Server; s != nil && p.healthy(name) {
+			if newest.older(s.Release) {
+				newest = s.Release
+			}
+		} else {
+			all = false
+		}
+	}
+	if all || rec.Release.older(newest) {
+		rec.Release = newest
 	}
 	for name := range rec.Members {
 		rec.NextMember = max(rec.NextMember, p.number(name)+1)
@@ -107,6 +124,7 @@ func (p *planner) sync() bool {
 	}
 	p.rec = rec
 	return rec.Configuration != old.Configuration || rec.LogVersion != old.LogVersion ||
+		rec.Release != old.Release ||
 		rec.NextMember != old.NextMember || !maps.Equal(rec.Members, old.Members)
 }
 
@@ -152,22 +170,102 @@ func (p *planner) revive() (Decision, bool) {
 		}
 		op := p.rec.Operation
 		// A set that was stopped before the removal of its member stays so.
-		leaves := m.Set != nil && op != nil && op.Target == name && (op.Kind == OperationReplace || op.Kind == OperationShrink)
+		// Without a leader its vote can be needed again.
+		leaves := p.view != nil && m.Set != nil && op != nil && op.Target == name && (op.Kind == OperationReplace || op.Kind == OperationShrink)
 		if !listed || leaves || !p.intact(name) || m.Set != nil && !m.Set.Stopped {
 			continue
 		}
-		if d, ok := p.reads(); !ok {
-			return d, true
+		use, no, ok := p.settings(name)
+		if !ok {
+			return no, true
 		}
-		return p.apply(name, false, "start %s again", name), true
+		return p.apply(name, use, false, "start %s again", name), true
 	}
 	return Decision{}, false
 }
 
-// apply writes the wanted template of one member.
-func (p *planner) apply(name string, learner bool, format string, a ...any) Decision {
-	t := p.template(Start{GroupID: p.rec.GroupID, Learner: learner, Peers: p.peers(name)})
-	return act(Step{Kind: StepApplySet, Member: name, Template: &t}, format, a...)
+// settings is what one member runs with: the image and the revision, and the
+// member whose set has them if they are not the wanted ones.
+type settings struct{ image, revision, like string }
+
+func (p *planner) wanted() settings {
+	return settings{image: p.want.Image, revision: p.want.Revision}
+}
+
+// settings chooses for a member that has no set or no vote. A voter whose set
+// is gone keeps the old settings until its turn. A new member gets settings
+// that work, so that a bad image cannot stop a replacement. If the image is
+// refused and nothing else is known, it returns the refusal.
+func (p *planner) settings(name string) (use settings, no Decision, ok bool) {
+	no, ok = p.reads()
+	m, op := p.seen.Members[name], p.rec.Operation
+	turn := op != nil && op.Kind == OperationRestart && op.Target == name ||
+		m.Pod != nil && m.Pod.Template.Revision == p.want.Revision
+	votes := p.voter(name) || p.view == nil && p.rec.Members[name].Voter
+	if ok && (votes && turn || !votes && p.failing("") == "") {
+		return p.wanted(), no, true
+	}
+	if use, found := p.source(name); found {
+		return use, no, true
+	}
+	return p.wanted(), no, ok
+}
+
+// source finds older settings that another voter has run with. A healthy
+// voter is the best proof.
+func (p *planner) source(name string) (settings, bool) {
+	best, found := settings{}, false
+	for _, other := range p.members() {
+		m := p.seen.Members[other]
+		if other == name || m.Set == nil || m.Set.Deleting || m.Pod == nil || m.Pod.ReadySince.IsZero() ||
+			m.Set.Template.Revision == p.want.Revision || m.Set.Template.Revision != m.Pod.Template.Revision {
+			continue
+		}
+		healthy := p.view != nil && p.healthy(other)
+		if !found || healthy {
+			best, found = settings{m.Set.Template.Image, m.Set.Template.Revision, other}, true
+		}
+		if healthy {
+			break
+		}
+	}
+	return best, found
+}
+
+// failing names a voter that has the wanted settings and does not work with
+// them. Until it is back, nobody else gets them. Without a leader nobody is
+// healthy, so there it is a voter that never was ready and does not answer.
+func (p *planner) failing(except string) string {
+	names := p.voters()
+	if p.view == nil {
+		names = p.names // Some of them can have a vote that nobody noted.
+	}
+	for _, name := range names {
+		m := p.seen.Members[name]
+		if name == except || m.Set == nil || p.lost(name) {
+			continue
+		}
+		if p.view != nil {
+			revision := m.Set.Template.Revision
+			if m.Pod != nil {
+				revision = m.Pod.Template.Revision
+			}
+			if revision == p.want.Revision && !p.healthy(name) {
+				return name
+			}
+		} else if m.Set.Template.Revision == p.want.Revision && m.Server == nil &&
+			(m.Pod == nil || m.Pod.Template.Revision == p.want.Revision && m.Pod.ReadySince.IsZero() && m.Pod.Process != ProcessUnknown) {
+			return name
+		}
+	}
+	return ""
+}
+
+// apply writes the template of one member.
+func (p *planner) apply(name string, use settings, learner bool, format string, a ...any) Decision {
+	t := Template{Image: use.image, Revision: use.revision,
+		Start: Start{GroupID: p.rec.GroupID, Learner: learner, Peers: p.peers(name)}}
+	return act(Step{Kind: StepApplySet, Member: name, Template: &t, Like: use.like}, format, a...)
 }
 
 // peers lists the members that a server can ask for the group.
@@ -188,11 +286,17 @@ func (p *planner) peers(name string) []string {
 	return out
 }
 
-// budget is the number of voters that a drain must leave alone.
+// budget is the number of voters that a drain must leave alone. It counts only
+// pods, so foreign voters are not in it.
 func (p *planner) budget() int {
-	n := len(p.view.voters)
+	n := 0
+	for name := range p.view.voters {
+		if p.number(name) >= 0 {
+			n++
+		}
+	}
 	switch {
-	case n == 1:
+	case len(p.view.voters) == 1:
 		return 0
 	case p.rec.Operation != nil || p.rec.Bootstrap != nil || p.tolerated() == 0:
 		return n
@@ -210,14 +314,20 @@ func (p *planner) leaderless() Decision {
 		return d
 	}
 	voters := p.members()
-	var gone []string
+	var gone, alive []string
 	for _, name := range voters {
 		if p.lost(name) || p.empty(name) || p.vanished(name) {
 			gone = append(gone, name)
+		} else {
+			alive = append(alive, name)
 		}
 	}
 	if len(voters) > 0 && len(voters)-len(gone) < majority(len(voters)) {
-		return decide(ReasonMajorityLost, "most voters lost their volume: %s; restore a backup into a new group", list(gone))
+		if len(alive) > 0 {
+			return decide(ReasonMajorityLost, "most voters lost their volume: %s; these still have the data: %s; "+
+				"run the backup job on one of them first, then restore that backup into a new group", list(gone), list(alive))
+		}
+		return decide(ReasonMajorityLost, "all voters lost their volume: %s; restore the last backup into a new group", list(gone))
 	}
 	if b := p.rec.Bootstrap; b != nil && len(voters) == 0 && p.lost(b.Founder) {
 		return decide(ReasonFounderLost, "the founder %s lost its volume before another member had a vote", b.Founder)
@@ -246,21 +356,29 @@ func (p *planner) hollow() bool {
 	return n > 0
 }
 
-// repair gives the wanted settings to servers that do nothing for the group. It
-// is no operation, because nothing stops that was running.
+// repair gives the wanted settings to a server that does nothing for the
+// group. It is no operation, because nothing stops that was running. But a
+// container that stopped for a moment comes back by itself, and the wanted
+// image can be worse than the old one. So only three kinds of members change:
+// the target of a restart in progress, the only voter, and one whose pod never
+// was ready and has not moved for a long time. The last kind changes one after
+// another, and not while another member fails with the wanted settings.
 func (p *planner) repair() (Decision, bool) {
 	for _, name := range p.names {
-		m := p.seen.Members[name]
+		m, op := p.seen.Members[name], p.rec.Operation
 		if m.Set == nil || m.Set.Deleting || m.Set.Stopped || !p.intact(name) || p.left(name) ||
 			!p.outdated(name) || !p.down(name) && !p.sole(name) {
+			continue
+		}
+		if turn := op != nil && op.Kind == OperationRestart && op.Target == name || p.sole(name); !turn &&
+			(m.Pod == nil || !m.Pod.ReadySince.IsZero() || !p.overdue(m.Pod.ProgressAt) || p.failing(name) != "") {
 			continue
 		}
 		if d, ok := p.reads(); !ok {
 			return d, true
 		}
 		if m.Set.Template.Revision != p.want.Revision {
-			op := p.rec.Operation
-			return p.apply(name, op != nil && op.Successor == name, "write the new settings of %s", name), true
+			return p.apply(name, p.wanted(), op != nil && op.Successor == name, "write the new settings of %s", name), true
 		}
 		if m.Pod != nil && !m.Pod.Deleting && m.Pod.Template.Revision != p.want.Revision {
 			return act(Step{Kind: StepDeletePod, Member: name, UID: m.Pod.UID}, "start %s with its new settings", name), true
@@ -273,6 +391,10 @@ func (p *planner) repair() (Decision, bool) {
 func (p *planner) noLeader() Decision {
 	var silent, empty []string
 	for _, name := range p.members() {
+		if s := p.seen.Members[name].Server; s != nil && s.State == ServerMember && s.Leader != "" && p.number(s.Leader) < 0 {
+			return decide(ReasonForeignMember, "%s follows %s, which the operator cannot ask; hand the leadership to a member of the operator, or take %s out",
+				name, s.Leader, s.Leader)
+		}
 		switch {
 		case p.seen.Members[name].Server == nil:
 			silent = append(silent, name)
@@ -300,6 +422,7 @@ func (p *planner) outdated(name string) bool {
 // start notes an operation before its first action.
 func (p *planner) start(op Operation) Decision {
 	if op.Kind == OperationRestart {
+		p.soaking(time.Time{})
 		p.noteUpdate(op.Target)
 	}
 	p.operation(&op)
@@ -343,27 +466,29 @@ func (p *planner) bring(name string, learner bool) (d Decision, ready bool) {
 	if m.Set != nil && m.Set.Deleting {
 		return wait(ReasonStopping, "the old set of %s is being deleted", name), false
 	}
-	if p.healthy(name) {
-		// It can get its vote at any moment, so it is no longer touched.
+	if p.learner(name) && p.counted(name) && (m.Pod == nil || !m.Pod.Deleting) {
+		// The leader can give it a vote at any moment, also if the operator
+		// does not reach it. So it is no longer touched.
 		return Decision{}, true
 	}
-	if m.Set == nil || m.Set.Stopped || m.Set.Template.Revision != p.want.Revision || !p.reaches(name, m.Set.Template.Start) {
-		if d, ok := p.reads(); !ok {
-			return d, false
-		}
-		return p.apply(name, learner, "start %s", name), false
+	use, no, ok := p.settings(name)
+	if !ok {
+		return no, false
+	}
+	if m.Set == nil || m.Set.Stopped || !p.proven(m.Set.Template.Revision, use) || !p.reaches(name, m.Set.Template.Start) {
+		return p.apply(name, use, learner, "start %s", name), false
 	}
 	switch {
 	case m.Pod == nil:
 		d = wait(ReasonStarting, "%s has no pod yet", name)
 	case m.Pod.Deleting:
 		d = wait(ReasonStopping, "the old pod of %s stops", name)
-	case m.Pod.Template.Revision != p.want.Revision || !p.reaches(name, m.Pod.Template.Start):
+	case m.Pod.Template.Revision != m.Set.Template.Revision || !p.reaches(name, m.Pod.Template.Start):
 		return act(Step{Kind: StepDeletePod, Member: name, UID: m.Pod.UID}, "start %s with its new settings", name), false
 	case p.learner(name):
 		d = wait(ReasonJoining, "%s copies the data", name)
 	case m.Server != nil:
-		d = wait(ReasonJoining, "%s asks the group for a place", name)
+		d = wait(ReasonJoining, "%s asks the group for a place: %s", name, m.Server.why())
 	default:
 		d = wait(ReasonStarting, "%s does not answer yet", name)
 	}
@@ -374,7 +499,25 @@ func (p *planner) bring(name string, learner bool) (d Decision, ready bool) {
 	return d, false
 }
 
+// proven is true if a new member can stay with its settings: they are the
+// chosen ones, or a healthy voter runs with them.
+func (p *planner) proven(revision string, use settings) bool {
+	return revision == use.revision || slices.ContainsFunc(p.voters(), func(name string) bool {
+		m := p.seen.Members[name]
+		return m.Pod != nil && m.Pod.Template.Revision == revision && p.healthy(name)
+	})
+}
+
 // reaches is true if a joining server knows at least one present voter.
 func (p *planner) reaches(name string, s Start) bool {
 	return p.learner(name) || slices.ContainsFunc(s.Peers, p.voter)
+}
+
+// soaking notes when the pause before the last member began.
+func (p *planner) soaking(since time.Time) {
+	if u := p.rec.Update; u != nil && !u.SoakSince.Equal(since) {
+		next := *u
+		next.SoakSince = since
+		p.rec.Update = &next
+	}
 }

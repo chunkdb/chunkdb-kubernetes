@@ -2,6 +2,7 @@ package server
 
 import (
 	"context"
+	"errors"
 	"slices"
 
 	"github.com/chunkdb/chunkdb-go/v2"
@@ -48,8 +49,8 @@ func (a account) complete(users []chunkdb.User) bool {
 // the user for people before them. After that this user belongs to the people, who may change or drop it. Ask the
 // leader, because another member can be behind.
 //
-// It says nothing about the passwords. A restored group has the users of its backup with their old passwords, so a
-// restore needs ResetUsers.
+// It says nothing about the passwords or about rights that nobody wants. A restored group has the users of its backup
+// with both, so a restore needs ResetUsers and HasReset.
 func (c *Client) HasUsers(ctx context.Context, t Target) (bool, error) {
 	ctx, cancel := c.limited(ctx, t.Member, readLimit)
 	defer cancel()
@@ -89,34 +90,46 @@ func (c *Client) CreateUsers(ctx context.Context, leader Reading, passwords Pass
 	})
 }
 
-// ResetUsers gives all four users the passwords and the rights of a new group, whatever a restore brought along. It
-// can run again. It also undoes what people did to their user, so use it only for a group that nobody works with yet.
+// ResetUsers makes all four users anew with the passwords and the rights of a new group. It drops the users that a
+// restore brought along, so none of their rights, passwords and limits stay. It also undoes what people did to their
+// user, so use it only for a group that nobody works with yet.
+//
+// A reset that was cut short has to run again, with the same passwords. The caller keeps Observed.Users false after a
+// restore until HasReset is true, and notes that. HasUsers alone is not enough, because it is also true for the old
+// users before the reset begins. The user for the backups goes first and comes back last, so it shows the end.
 func (c *Client) ResetUsers(ctx context.Context, leader Reading, passwords Passwords) Result {
 	on, err := leader.leader()
 	if err != nil {
 		return refused(ReasonNotSent, "%s", err)
 	}
-	return c.users(ctx, on, passwords, func(ctx context.Context, db *chunkdb.Client, wanted []account, users []chunkdb.User) error {
+	return c.users(ctx, on, passwords, func(ctx context.Context, db *chunkdb.Client, wanted []account, _ []chunkdb.User) error {
+		for _, a := range slices.Backward(wanted) {
+			if err := db.DropUser(ctx, a.name, chunkdb.IfExists); err != nil {
+				return err
+			}
+		}
 		for _, a := range wanted {
-			if a.in(users) {
-				if err := db.SetPassword(ctx, a.name, a.password.reveal()); err != nil {
-					return err
-				}
-				if a.manages {
-					if err := db.SetManagesUsers(ctx, a.name, true); err != nil {
-						return err
-					}
-				}
-			}
-			if a.complete(users) {
-				continue
-			}
 			if err := a.make(ctx, db); err != nil {
 				return err
 			}
 		}
 		return nil
 	})
+}
+
+// HasReset is true if ResetUsers with this password of the user for the backups has finished. The password must be a
+// new one, because the restored user has the old one. Ask the leader, and not more often than ResetUsers runs, because
+// a wrong password counts there.
+func (c *Client) HasReset(ctx context.Context, t Target, backup Password) (bool, error) {
+	if complete, err := c.HasUsers(ctx, t); err != nil || !complete {
+		return false, err
+	}
+	err := c.CheckLogin(ctx, t, objects.BackupLogin.User, backup)
+	var failure *Error
+	if errors.As(err, &failure) && failure.Failure == Denied {
+		return false, nil
+	}
+	return err == nil, err
 }
 
 // users reads the users on the leader and lets change work with them on the same connection.

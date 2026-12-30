@@ -2,6 +2,8 @@ package server
 
 import (
 	"net"
+	"reflect"
+	"regexp"
 	"slices"
 	"strings"
 	"testing"
@@ -85,43 +87,128 @@ func TestCreateUsers(t *testing.T) {
 	}
 }
 
+// restored is the users of a server after a restore. It runs the statements of a reset.
+type restored struct {
+	f       *fake
+	manages map[string]bool
+	rights  map[string][]string
+	// cut breaks the connection at this statement, before or after it has an effect. Zero never does.
+	cut    int
+	effect bool
+}
+
+var userChange = regexp.MustCompile(`^(DROP USER IF EXISTS|CREATE USER IF NOT EXISTS|GRANT ([A-Z, ]+) ON \* TO) ([a-z_]+)`)
+
+func (s *restored) answer(_ net.Conn, statement string) string {
+	if statement == "SHOW USERS" {
+		var users []string
+		for name := range s.manages {
+			table, server := "", []string{}
+			for _, right := range s.rights[name] {
+				if right == "ADMIN" {
+					table = right
+				} else {
+					server = append(server, right)
+				}
+			}
+			users = append(users, shown(name, s.manages[name], table, server...))
+		}
+		return list(users...)
+	}
+	s.cut--
+	if s.cut == 0 && !s.effect {
+		return ""
+	}
+	m := userChange.FindStringSubmatch(statement)
+	if m == nil {
+		return "-ERR SYNTAX reason=syntax " + statement + "\r\n"
+	}
+	name := m[3]
+	fresh := map[string]Password{"admin": passwords.Admin, "chunkdb_probe": passwords.Probe, "chunkdb_monitor": passwords.Monitor, "chunkdb_backup": passwords.Backup}
+	switch {
+	case strings.HasPrefix(statement, "DROP"):
+		delete(s.manages, name)
+		delete(s.rights, name)
+		s.f.set(func() { delete(s.f.users, name) })
+	case strings.HasPrefix(statement, "GRANT"):
+		s.rights[name] = append(s.rights[name], strings.Split(m[2], ", ")...)
+	default:
+		if _, exists := s.manages[name]; !exists {
+			s.manages[name] = strings.HasSuffix(statement, "MANAGES USERS")
+			v := verifier(s.f.t, fresh[name])
+			s.f.set(func() { s.f.users[name] = v })
+		}
+	}
+	if s.cut == 0 {
+		return ""
+	}
+	return replyOK
+}
+
+// restore starts a server whose backup had the four users with other passwords and too many rights.
+func restore(t *testing.T, ca *authority) *restored {
+	s := &restored{f: start(t, ca, leader()), manages: map[string]bool{}, rights: map[string][]string{}}
+	s.manages[operatorUser], s.rights[operatorUser] = true, []string{"ADMIN"}
+	old := verifier(t, NewPassword("hunter2-old"))
+	for _, name := range []string{"admin", "chunkdb_probe", "chunkdb_monitor", "chunkdb_backup"} {
+		s.manages[name], s.rights[name] = true, []string{"ADMIN", "MONITOR", "BACKUP", "REPLICATION"}
+		s.f.users[name] = old
+	}
+	return s
+}
+
 func TestResetUsersAfterARestore(t *testing.T) {
 	ca := newAuthority(t)
 	c := client(t, ca)
-	const setAdmin, manageAdmin = "ALTER USER admin VERIFIER $1", "ALTER USER admin MANAGES USERS"
-	set := func(user string) string { return "ALTER USER " + user + " VERIFIER $1" }
-	for name, test := range map[string]struct {
-		users []string
-		want  []string
-	}{
-		"complete backup": {[]string{shownAdmin, shownBackup, shownMonitor, shownOperator, shownProbe},
-			[]string{setAdmin, manageAdmin, set("chunkdb_probe"), set("chunkdb_monitor"), set("chunkdb_backup")}},
-		"limited and dropped users": {[]string{shown("admin", false, "READ"), shown("chunkdb_monitor", false, ""), shownOperator},
-			[]string{setAdmin, manageAdmin, createAdmin, grantAdmin, createProbe, set("chunkdb_monitor"), createMonitor, grantMonitor, createBackup, grantBackup}},
-		"backup from elsewhere": {[]string{shownOperator},
-			[]string{createAdmin, grantAdmin, createProbe, createMonitor, grantMonitor, createBackup, grantBackup}},
-	} {
-		t.Run(name, func(t *testing.T) {
-			f := start(t, ca, leader())
-			r := c.Read(t.Context(), f.target(0))
-			f.set(func() {
-				f.statements, f.answer = nil, func(_ net.Conn, statement string) string {
-					if statement == "SHOW USERS" {
-						return list(test.users...)
-					}
-					return replyOK
+	reset := []string{"DROP USER IF EXISTS chunkdb_backup", "DROP USER IF EXISTS chunkdb_monitor", "DROP USER IF EXISTS chunkdb_probe", "DROP USER IF EXISTS admin",
+		createAdmin, grantAdmin, createProbe, createMonitor, grantMonitor, createBackup, grantBackup}
+	finished := func(s *restored) bool {
+		t.Helper()
+		done, err := c.HasReset(t.Context(), s.f.target(0), passwords.Backup)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return done
+	}
+	// The connection breaks at every statement once, and the reset runs again.
+	for cut := 0; cut <= len(reset); cut++ {
+		for _, effect := range []bool{false, true} {
+			s := restore(t, ca)
+			r := c.Read(t.Context(), s.f.target(0))
+			s.f.set(func() { s.f.answer, s.f.statements = s.answer, nil })
+			if has, err := c.HasUsers(t.Context(), s.f.target(0)); err != nil || !has || finished(s) {
+				t.Fatal("the old users look like the new ones", has, err)
+			}
+			if s.cut, s.effect = cut, effect; cut > 0 {
+				if got := c.ResetUsers(t.Context(), r, passwords); got.Outcome != Unknown {
+					t.Fatalf("cut %d: %+v", cut, got)
 				}
-			})
-			if got := c.ResetUsers(t.Context(), r, passwords); got.Outcome != Done {
-				t.Fatalf("%+v", got)
+				if done := finished(s); done != (cut == len(reset) && effect) {
+					t.Errorf("cut %d (effect %v): HasReset is %v", cut, effect, done)
+				}
 			}
-			if ran := f.ran(); !slices.Equal(ran[1:], test.want) {
-				t.Fatalf("got  %q\nwant %q", ran[1:], test.want)
+			s.f.set(func() { s.f.statements = nil })
+			if got := c.ResetUsers(t.Context(), r, passwords); got.Outcome != Done || !finished(s) {
+				t.Fatalf("cut %d: %+v", cut, got)
 			}
-		})
+			if ran := slices.DeleteFunc(s.f.ran(), func(s string) bool { return s == "SHOW USERS" }); !slices.Equal(ran, reset) {
+				t.Fatalf("got  %q\nwant %q", ran, reset)
+			}
+			wantRights := map[string][]string{operatorUser: {"ADMIN"}, "admin": {"ADMIN"}, "chunkdb_monitor": {"MONITOR"}, "chunkdb_backup": {"BACKUP", "MONITOR"}}
+			wantManages := map[string]bool{operatorUser: true, "admin": true, "chunkdb_probe": false, "chunkdb_monitor": false, "chunkdb_backup": false}
+			if !reflect.DeepEqual(s.rights, wantRights) || !reflect.DeepEqual(s.manages, wantManages) {
+				t.Fatalf("rights %v, manage %v", s.rights, s.manages)
+			}
+		}
 	}
 	if got := c.ResetUsers(t.Context(), Reading{}, passwords); got.Reason != ReasonNotSent {
 		t.Errorf("%+v", got)
+	}
+	// Only a wrong password says that the reset is not done. Everything else is an error.
+	s := restore(t, ca)
+	s.f.set(func() { s.f.answer, s.f.login = s.answer, "-ERR BUSY reason=handshake_limit too many logins\r\n" })
+	if done, err := c.HasReset(t.Context(), s.f.target(0), passwords.Backup); done || !hasFailure(err, Busy) {
+		t.Error(done, err)
 	}
 }
 

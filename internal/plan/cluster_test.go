@@ -34,7 +34,8 @@ type simPod struct {
 	node                 int // -1 while no node has room
 	template             Template
 	deleting, evict      bool
-	grace                int // rounds that the server still works after its pod was deleted
+	renew                bool // it has to start again
+	grace                int  // rounds that the server still works after its pod was deleted
 	started, ready, hung bool
 	readySince, progress time.Time
 	readyAt              time.Duration // when it became ready, on a clock that never jumps
@@ -246,7 +247,7 @@ func (w *world) boot(p *simPod, c *Claim) {
 	case image.broken == "hang":
 		p.hung = true
 		return
-	case image.broken == "crash" || d.last != nil && image.reads < d.last.version:
+	case image.broken == "crash" || d.last != nil && !image.opens(d.last):
 		return
 	}
 	w.served[p.name] = c.UID
@@ -307,7 +308,7 @@ func (w *world) observe() snapshot {
 		}
 		if p := w.pods[name]; p != nil {
 			v := &Pod{UID: p.uid, Template: p.template, Started: p.started, Ready: p.ready, ReadySince: p.readySince,
-				ProgressAt: p.progress, Deleting: p.deleting, Evict: p.evict}
+				ProgressAt: p.progress, Deleting: p.deleting, Evict: p.evict, Renew: p.renew}
 			switch {
 			case p.node >= 0 && w.nodes[p.node] != nodeUp:
 				v.Process, v.Ready = ProcessUnknown, false
@@ -962,8 +963,11 @@ func (w *world) disturb() {
 	case n < 72:
 		w.person(f)
 	case n < 78:
-		if name != "" {
-			w.drain(w.pods[name], f)
+		if p := w.pods[name]; p != nil && p.proc != nil && w.chance(30) {
+			w.log("the pod of %s has to start again", name)
+			p.renew = true
+		} else if p != nil {
+			w.drain(p, f)
 		}
 	case n < 80:
 		if w.exists && (!w.mild || len(f.voters) > 0 && settled) {
@@ -989,11 +993,17 @@ func (w *world) disturb() {
 			ok := l.disk.last.version < 2
 			for _, p := range l.disk.last.cfg.everyone() {
 				o := w.byID(p.Identity)
-				ok = ok && o != nil && images[o.pod.template.Image].reads >= 2
+				ok = ok && o != nil && images[o.pod.template.Image].reads >= 2 && images[o.pod.template.Image].knows != 0
 			}
 			if ok {
-				w.log("somebody starts the new log version")
-				w.append(l, l.disk.last.cfg, 2)
+				if w.chance(50) {
+					w.log("somebody starts the new log version")
+					w.append(l, l.disk.last.cfg, 2)
+				} else {
+					w.log("somebody enables a new feature")
+					w.append(l, l.disk.last.cfg, l.disk.last.version)
+					l.disk.last.features |= 1
+				}
 				w.settle(l)
 			}
 		}
@@ -1215,3 +1225,6 @@ func (w *world) describe() {
 	}
 	w.log("record %+v, operation %+v, bootstrap %+v", w.rec, w.rec.Operation, w.rec.Bootstrap)
 }
+
+// opens is true if the image can read a log up to this entry.
+func (i image) opens(e *entry) bool { return i.reads >= e.version && e.uses()&^i.knows == 0 }

@@ -2,8 +2,10 @@ package controller
 
 import (
 	"context"
+	"strings"
 
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 
@@ -36,33 +38,22 @@ var actions = map[plan.StepKind]action{
 	plan.StepReplaceMember:   changeMembers,
 	plan.StepTransfer:        changeMembers,
 	plan.StepDeletePod:       deletePod,
+	plan.StepResizeClaim:     resizeClaim,
 	plan.StepStopSet:         stopSet,
 	plan.StepDeleteSet:       deleteSet,
 	plan.StepDeleteClaim:     deleteClaim,
 	plan.StepRemoveFinalizer: removeFinalizer,
 }
 
-// operations has every operation whose steps are all built. The operator does not begin another one, because it would
-// stop in the middle.
-var operations = map[plan.OperationKind]bool{plan.OperationGrow: true, plan.OperationShrink: true, plan.OperationReplace: true}
-
 // unbuilt says for people what a step does that has no action yet.
 var unbuilt = map[plan.StepKind]string{
-	plan.StepResizeClaim: "raise the size of a volume",
-	plan.StepRunRestore:  "restore a backup",
-}
-
-var unbuiltOperations = map[plan.OperationKind]string{
-	plan.OperationRestart: "restart or upgrade a member",
+	plan.StepRunRestore: "restore a backup",
 }
 
 // carryOut runs the step of a decision.
 func (w *work) carryOut(ctx context.Context, l *look, d plan.Decision) error {
 	s := d.Step
 	if s.Kind == plan.StepWriteRecord {
-		if op := s.Record.Operation; op != nil && !operations[op.Kind] && l.seen.Record.Operation == nil {
-			return trouble(reasonNotBuilt, "this version of the operator cannot %s, so it does not begin: %s", unbuiltOperations[op.Kind], d.Message)
-		}
 		if b := s.Record.Bootstrap; b != nil && b.Mode == plan.BootstrapRestore && l.seen.Record.Bootstrap == nil {
 			return trouble(reasonNotBuilt, "this version of the operator cannot %s, so it does not begin", unbuilt[plan.StepRunRestore])
 		}
@@ -103,6 +94,22 @@ func labelClaim(ctx context.Context, w *work, l *look, s plan.Step) error {
 	}
 	ownerOf(*s.Labels).Annotate(claim)
 	return failure("change", claim, w.Client.Update(ctx, claim))
+}
+
+// resizeClaim raises the size of a volume. Not every storage can do that, and only the API server knows. If it says so,
+// the operator remembers it for this size, and the planner names the volume in a warning.
+func resizeClaim(ctx context.Context, w *work, l *look, s plan.Step) error {
+	claim, err := l.claim(s)
+	if err != nil {
+		return err
+	}
+	claim.Spec.Resources.Requests[corev1.ResourceStorage] = l.group.Spec.Storage.Size
+	err = w.Client.Update(ctx, claim)
+	if apierrors.IsForbidden(err) && strings.Contains(err.Error(), "resize") {
+		w.memory.fixed[claim.UID] = s.Claim.Size
+		return nil
+	}
+	return failure("resize", claim, err)
 }
 
 func deleteClaim(ctx context.Context, w *work, l *look, s plan.Step) error {

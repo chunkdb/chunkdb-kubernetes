@@ -60,6 +60,9 @@ type Reconciler struct {
 	Connect func(server.Config) (Servers, error)
 	// Operator is what the objects need to know about the operator.
 	Operator objects.Operator
+	// ReadNodes is true if the operator may read the nodes. Without it the operator cannot see a drain that hangs, and it
+	// knows less about a pod on a node that is lost.
+	ReadNodes bool
 	// Random gives passwords and keys.
 	Random io.Reader
 
@@ -92,6 +95,7 @@ func (r *Reconciler) Reconcile(ctx context.Context, request ctrl.Request) (ctrl.
 	}
 	m.turn.Lock()
 	defer m.turn.Unlock()
+	m.restart(r.Clock.corrected.Load())
 
 	w := &work{Reconciler: r, key: request.NamespacedName, memory: m, known: group}
 	pause, err := w.run(ctx)

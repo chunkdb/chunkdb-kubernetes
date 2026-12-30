@@ -424,7 +424,7 @@ func (p *planner) renew() (Decision, bool) {
 		if m.Pod != nil && m.Pod.Evict && !m.Pod.Ready && !m.Pod.Deleting && !p.outdated(name) && !p.unreachable(name) && p.mayStop(name) {
 			return p.start(Operation{Kind: OperationRestart, Target: name, PodUID: m.Pod.UID}), true
 		}
-		if p.outdated(name) {
+		if p.outdated(name) || m.Pod != nil && m.Pod.Renew && !m.Pod.Deleting {
 			names = append(names, name)
 		}
 	}
@@ -461,7 +461,11 @@ func (p *planner) renew() (Decision, bool) {
 	}
 	for _, name := range names {
 		if p.mayStop(name) && !p.bound(name) {
-			return p.start(Operation{Kind: OperationRestart, Target: name}), true
+			op := Operation{Kind: OperationRestart, Target: name}
+			if !p.outdated(name) {
+				op.PodUID = p.seen.Members[name].Pod.UID
+			}
+			return p.start(op), true
 		}
 	}
 	if l := p.view.leader; p.bound(l) && len(names) == 1 && names[0] == l {

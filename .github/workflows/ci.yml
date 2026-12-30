@@ -130,6 +130,7 @@ jobs:
           - {name: Group of the chart, test: group, config: --config test/e2e/kind-group.yaml}
           - {name: Operator, test: operator, config: --config test/e2e/kind-group.yaml}
           - {name: Members of the operator, test: members, config: --config test/e2e/kind-group.yaml}
+          - {name: Upgrades by the operator, test: upgrade, config: --config test/e2e/kind-group.yaml}
     steps:
       - uses: actions/checkout@v5
       - name: Choose the branches of the server and the client
@@ -171,6 +172,11 @@ jobs:
         run: |
           printf 'FROM chunkdb:e2e\nCOPY chunk-cli /usr/local/bin/\n' > "$RUNNER_TEMP/client.Dockerfile"
           docker build --tag chunkdb-client:e2e --file "$RUNNER_TEMP/client.Dockerfile" "$RUNNER_TEMP"
+      # The same server under another name, and one that cannot start.
+      - name: Build a newer and a broken server image
+        run: |
+          printf 'FROM chunkdb:e2e\nLABEL version=next\n' | docker build --tag chunkdb-next:e2e -
+          printf 'FROM chunkdb:e2e\nENTRYPOINT ["/bin/false"]\n' | docker build --tag chunkdb-bad:e2e -
       - name: Build the image of the operator and the backups
         run: docker build --tag chunkdb-operator:e2e .
       - name: Create the cluster
@@ -178,7 +184,7 @@ jobs:
           GOBIN="$RUNNER_TEMP" go install sigs.k8s.io/kind@v0.33.0
           "$RUNNER_TEMP/kind" create cluster --wait 3m ${{ matrix.config }} \
             --image kindest/node:v1.37.0@sha256:a1ed56cfb0e7b93589bdf97c8cd566405a265939e3620fc4f5de89adff580ae5
-          "$RUNNER_TEMP/kind" load docker-image chunkdb:e2e chunkdb-client:e2e chunkdb-operator:e2e
+          "$RUNNER_TEMP/kind" load docker-image chunkdb:e2e chunkdb-next:e2e chunkdb-bad:e2e chunkdb-client:e2e chunkdb-operator:e2e
       - name: Test
         env:
           CHUNKDB_IMAGE: chunkdb:e2e

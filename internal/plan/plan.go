@@ -170,7 +170,7 @@ func (p *planner) take() string {
 // reads is true if servers with the wanted image can open the log. If not,
 // the decision says why.
 func (p *planner) reads() (Decision, bool) {
-	newest, logVersion := p.rec.Release, p.rec.LogVersion
+	newest, logVersion, features := p.rec.Release, p.rec.LogVersion, p.rec.LogFeatures
 	for _, name := range p.names {
 		m := p.seen.Members[name]
 		if m.Pod != nil && m.Pod.Template.Image == p.want.Image && (m.Server != nil || !m.Pod.ReadySince.IsZero()) &&
@@ -180,13 +180,14 @@ func (p *planner) reads() (Decision, bool) {
 		}
 		if m.Server != nil {
 			logVersion = max(logVersion, m.Server.LogVersion)
+			features |= m.Server.LogFeatures
 			if newest.older(m.Server.Release) {
 				newest = m.Server.Release
 			}
 		}
 	}
 	if u := p.rec.Update; u != nil && u.From == p.want.Image {
-		if logVersion != 0 && logVersion <= u.Reads {
+		if u.returns(logVersion, features) {
 			return Decision{}, true
 		}
 		return decide(ReasonRollbackRefused, "no voter runs %s any more, and the log may use entries that it cannot read; set a newer image", u.From), false
@@ -196,6 +197,31 @@ func (p *planner) reads() (Decision, bool) {
 			newest.Major, newest.Minor, p.want.Release.Major, p.want.Release.Minor), false
 	}
 	return Decision{}, true
+}
+
+// returns is true if the old image of an upgrade can still open a log that uses
+// these versions and features. An old server that tells neither never can.
+func (u Update) returns(version, features uint64) bool {
+	return version != 0 && version <= u.Reads && features&^u.Knows == 0
+}
+
+// CanReturn is true if an upgrade can still go back to its old image. Either a
+// voter still runs it, or the log uses nothing that it does not know.
+func CanReturn(o Observed) bool {
+	u := o.Record.Update
+	if u == nil {
+		return false
+	}
+	version, features := o.Record.LogVersion, o.Record.LogFeatures
+	for name, m := range o.Members {
+		if m.Pod != nil && m.Pod.Template.Image == u.From && m.Server != nil && o.Record.Members[name].Voter {
+			return true
+		}
+		if m.Server != nil {
+			version, features = max(version, m.Server.LogVersion), features|m.Server.LogFeatures
+		}
+	}
+	return u.returns(version, features)
 }
 
 // older compares the major and the minor number.

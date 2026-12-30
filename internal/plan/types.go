@@ -190,6 +190,9 @@ type Pod struct {
 	Deleting   bool
 	// Evict is true if a drain wants the pod to leave and cannot make it.
 	Evict bool
+	// Renew is true if the pod has to start again although its settings are
+	// right, for example because its server does not take a new certificate.
+	Renew bool
 }
 
 // ServerState is the state of a server in SHOW REPLICATION GROUP.
@@ -237,6 +240,9 @@ type Server struct {
 	// EntryVersion is the newest log entry version that the binary reads.
 	// LogVersion is the newest one that the log uses. Zero means unknown.
 	EntryVersion, LogVersion uint64
+	// KnownFeatures has the feature bits that the binary knows, and
+	// LogFeatures those that the log and the directory use.
+	KnownFeatures, LogFeatures uint64
 }
 
 // ChangeState says how far a change of the members is.
@@ -286,6 +292,7 @@ type Record struct {
 	GroupID       string
 	Configuration uint64
 	LogVersion    uint64
+	LogFeatures   uint64
 	// Release is the newest version that the voters ran.
 	Release Release
 	// NextMember is the lowest number that no member had so far.
@@ -352,6 +359,8 @@ type Update struct {
 	From, To string
 	// Reads is the newest log entry version that From reads.
 	Reads uint64
+	// Knows has the feature bits that From knows.
+	Knows uint64
 	// Soak has the updated pods, by member name. The pause before the last
 	// member counts from here, because the clock of a node can be wrong.
 	Soak map[string]Soak

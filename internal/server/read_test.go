@@ -23,7 +23,8 @@ func peer(n int) plan.Peer { return plan.Peer{Name: node(n), Identity: identity(
 // member is what the planner has to get from follower.
 func member(n int) plan.Server {
 	return plan.Server{State: plan.ServerMember, GroupID: groupID, Identity: identity(n), Term: 7, Leader: node(0), Fenced: true,
-		Configuration: 1841, Voters: []plan.Peer{peer(0), peer(1), peer(2)}, Release: plan.Release{Major: 2}, EntryVersion: 1, LogVersion: 1}
+		Configuration: 1841, Voters: []plan.Peer{peer(0), peer(1), peer(2)}, Release: plan.Release{Major: 2}, EntryVersion: 1, LogVersion: 1,
+		KnownFeatures: 255, LogFeatures: 127}
 }
 
 func leads() plan.Server {
@@ -97,7 +98,7 @@ func TestEveryStateOfAServer(t *testing.T) {
 		"another member":         {member: 1, reply: follower(2), failure: WrongMember},
 		"another server waiting": {member: 1, reply: waiting(2, "waiting", "no_group", ""), failure: WrongMember},
 		"without the versions": {member: 1, role: "follower", reply: follower(1).without("entry_version", "known_features", "log_entry_version", "log_features", "peer_secret_digests"),
-			want: change(member(1), func(s *plan.Server) { s.EntryVersion, s.LogVersion = 0, 0 })},
+			want: change(member(1), func(s *plan.Server) { s.EntryVersion, s.LogVersion, s.KnownFeatures, s.LogFeatures = 0, 0, 0, 0 })},
 		"unknown state":           {member: 1, reply: waiting(1, "resting", "", ""), failure: NotUnderstood},
 		"unknown role":            {member: 1, reply: follower(1).with("role", bulk("observer")), failure: NotUnderstood},
 		"leader without a commit": {reply: leader().without("commit_term", "commit_index"), failure: NotUnderstood},
@@ -458,7 +459,7 @@ func TestPlannerUnderstandsTheReadings(t *testing.T) {
 func scene(t *testing.T, ca *authority) ([]*fake, []Target, plan.Observed) {
 	template := plan.Template{Image: "v2", Revision: "r1", Start: plan.Start{GroupID: groupID, Peers: []string{node(0), node(1), node(2)}}}
 	seen := plan.Observed{Now: noon, Lease: true, Direct: true, Shared: true, Users: true, Services: true, Budget: 2, Members: map[string]plan.Member{},
-		Record: plan.Record{GroupID: groupID, Configuration: 1841, LogVersion: 1, Release: plan.Release{Major: 2}, NextMember: 3, Members: map[string]plan.MemberRecord{}}}
+		Record: plan.Record{GroupID: groupID, Configuration: 1841, LogVersion: 1, LogFeatures: 127, Release: plan.Release{Major: 2}, NextMember: 3, Members: map[string]plan.MemberRecord{}}}
 	var targets []Target
 	servers := []*fake{start(t, ca, leader()), start(t, ca, follower(1)), start(t, ca, follower(2))}
 	for n, f := range servers {

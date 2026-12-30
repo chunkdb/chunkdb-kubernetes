@@ -78,6 +78,14 @@ func (w *work) statusOf(l *look, rec plan.Record, d plan.Decision, trouble *prob
 			}
 		}
 	}
+	if u := s.Update; u != nil {
+		u.RollbackPossible = plan.CanReturn(l.seen)
+		for _, m := range s.Members {
+			if m.Voter && m.Image == u.To {
+				u.Done = append(u.Done, m.Name)
+			}
+		}
+	}
 	if s.Operation != nil {
 		switch {
 		case trouble != nil:
@@ -125,8 +133,8 @@ func (w *work) conditions(l *look, s *v1beta1.ChunkdbGroupStatus, rec plan.Recor
 	var reason plan.Reason
 	for _, warning := range d.Warnings {
 		text := warning.Member + ": " + warning.Message
-		if warning.Reason == plan.ReasonPodKept || warning.Reason == plan.ReasonVolumeKept {
-			leftovers = append(leftovers, text) // The group does not need them.
+		if warning.Reason == plan.ReasonPodKept || warning.Reason == plan.ReasonVolumeKept || warning.Reason == plan.ReasonVolumeFixed {
+			leftovers = append(leftovers, text) // The group works without it.
 			continue
 		}
 		if sick = append(sick, text); reason == "" {
@@ -203,10 +211,13 @@ func (w *work) certificateCondition(l *look, set func(kind string, on bool, reas
 		set(kind, false, reasonCertificateEnd, ends+"; "+wayOut(l.group))
 	case len(old) > 0:
 		set(kind, false, reasonNotShown, "these members still show another certificate than the one in the Secret "+objects.TLSSecret(l.group)+
-			", so look at their logs: "+strings.Join(old, ", "))
+			", and the operator starts them again one after another if that lasts: "+strings.Join(old, ", "))
 	case len(missing) > 0:
 		set(kind, false, reasonNames, "the certificate does not have these names: "+strings.Join(missing, ", ")+"; "+wayOut(l.group))
 	default:
+		if len(certificatesOf(s.bundle)) > len(certificatesOf(s.ca)) {
+			ends += fmt.Sprintf("; the ConfigMap %s has an earlier CA too, until you delete it and the operator makes it again", objects.CAConfigMap(l.group.Name))
+		}
 		set(kind, true, "Valid", ends)
 	}
 }

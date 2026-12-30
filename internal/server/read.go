@@ -106,6 +106,7 @@ func (r *Reading) take(g chunkdb.ReplicationGroup, version string) {
 	s.Fenced = g.WritesFenced
 	s.Voters, s.Incoming, s.Learners = peers(g.Voters), peers(g.IncomingVoters), peers(g.Learners)
 	s.EntryVersion, s.LogVersion = value(g.EntryVersion), value(g.LogEntryVersion)
+	s.KnownFeatures, s.LogFeatures = value(g.KnownFeatures), value(g.LogFeatures)
 	switch g.Role {
 	case "leader":
 		if g.Committed == nil {

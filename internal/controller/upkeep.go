@@ -11,8 +11,10 @@ import (
 	"k8s.io/apimachinery/pkg/api/equality"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	"github.com/chunkdb/chunkdb-kubernetes/internal/objects"
@@ -24,9 +26,10 @@ import (
 const readerLag = 1024
 
 // upkeep keeps what follows from the spec and the present group, and what no step of the planner names: the labels of
-// the pods, the Services, the network policy and the monitor. None of it stops a server.
+// the pods, the Services, the network policy and the monitor. None of it stops a server. While the resource is paused only
+// the labels follow the group, because clients find the leader with them.
 func (w *work) upkeep(ctx context.Context, l *look) error {
-	if l.want.Paused || l.want.Deleted || !l.seen.Lease {
+	if l.want.Deleted || !l.seen.Lease {
 		return nil
 	}
 	for name, pod := range l.pods {
@@ -36,10 +39,10 @@ func (w *work) upkeep(ctx context.Context, l *look) error {
 			}
 		}
 	}
-	if !l.seen.Shared {
+	if l.want.Paused || !l.seen.Shared {
 		return nil // The first step of a group makes these in its order.
 	}
-	if err := w.ensure(ctx, l.group, objects.CABundle(l.group, string(l.shared.bundle))); err != nil {
+	if err := w.keepBundle(ctx, l); err != nil {
 		return err
 	}
 	for _, service := range objects.Services(l.group) {
@@ -62,6 +65,23 @@ func (w *work) upkeep(ctx context.Context, l *look) error {
 		return err
 	}
 	return w.memory.attempt("monitor", l.seen.Now, func() error { return w.monitor(ctx, l) })
+}
+
+// keepBundle keeps the ConfigMap with the CA. What the operator remembers of its content can be older than a change that
+// people made, so any difference only makes the next look decide again.
+func (w *work) keepBundle(ctx context.Context, l *look) error {
+	config := &corev1.ConfigMap{}
+	err := w.Direct.Get(ctx, types.NamespacedName{Namespace: w.key.Namespace, Name: objects.CAConfigMap(l.group.Name)}, config)
+	switch {
+	case client.IgnoreNotFound(err) != nil:
+		return failure("read", config, err)
+	case err != nil || config.Data[objects.CAKey] != string(l.shared.bundle):
+		w.memory.shared = nil
+		return nil
+	case metav1.IsControlledBy(config, l.group):
+		return nil
+	}
+	return w.ensure(ctx, l.group, objects.CABundle(l.group, string(l.shared.bundle)))
 }
 
 func (w *work) monitor(ctx context.Context, l *look) error {
@@ -173,7 +193,8 @@ func (w *work) compareCertificates(ctx context.Context, l *look) {
 	want := string(l.shared.leaf.Raw)
 	for name, r := range l.readings {
 		pod := l.pods[name]
-		if pod == nil || r.Err != nil && r.Err.Failure != server.BadCertificate {
+		// A pod that mounts another Secret gets the new one with its settings.
+		if pod == nil || r.Err != nil && r.Err.Failure != server.BadCertificate || objects.MountedTLSSecret(pod.Spec) != objects.TLSSecret(l.group) {
 			continue
 		}
 		s := w.memory.shown[pod.UID]
@@ -188,6 +209,9 @@ func (w *work) compareCertificates(ctx context.Context, l *look) {
 			s.raw, s.since = want, time.Time{}
 		case s.since.IsZero():
 			s.since = l.seen.Now
+		case r.Err == nil && l.seen.Now.Sub(s.since) >= certificateLate && !l.want.Paused:
+			// It does not see the new files by itself. If this does not help either, it has to start again.
+			w.memory.servers.ReloadTLS(ctx, r)
 		}
 		w.memory.shown[pod.UID] = s
 	}

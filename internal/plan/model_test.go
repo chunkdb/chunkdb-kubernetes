@@ -130,6 +130,8 @@ func (w *world) missing() string {
 			return name + " is not healthy"
 		case p.template.Revision != w.want.Revision || set.Template.Revision != w.want.Revision:
 			return name + " has old settings"
+		case p.renew:
+			return name + " has to start again"
 		case set.Template.Start.Create:
 			return name + " could create a group"
 		case w.claims[name].Labels.GroupID == "" || w.claims[name].Labels.NextMember < w.rec.NextMember:

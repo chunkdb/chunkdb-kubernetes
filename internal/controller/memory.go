@@ -28,6 +28,8 @@ type Servers interface {
 	Certificate(ctx context.Context, member server.Target) (*x509.Certificate, error)
 	// CreateUsers makes them on the leader.
 	CreateUsers(ctx context.Context, leader server.Reading, passwords server.Passwords) server.Result
+	// ReloadTLS makes a member read its certificate again.
+	ReloadTLS(ctx context.Context, member server.Reading) server.Result
 	// Change runs a step of the planner on the leader of the reading that the planner decided with.
 	Change(ctx context.Context, leader server.Reading, step plan.Step) server.Result
 }
@@ -56,20 +58,30 @@ func (s servers) Change(ctx context.Context, leader server.Reading, step plan.St
 type memory struct {
 	turn sync.Mutex
 	uid  types.UID
+	// epoch is the number of corrections of the clock that the notes of time in here know.
+	epoch int64
 
 	servers  Servers
 	shared   *shared
 	sharedAt time.Time
-	users    bool
-	stale    int // turns in a row that ended because something changed
-	refusal  plan.Refusal
-	moves    map[types.UID]move
-	failures map[string]*failed
+	// certificateAt is when the operator last looked for a new certificate in the Secret.
+	certificateAt time.Time
+	users         bool
+	stale         int // turns in a row that ended because something changed
+	refusal       plan.Refusal
+	moves         map[types.UID]move
+	failures      map[string]*failed
 	// none has the kinds of other operators of which no object is left, because the spec wants none.
 	none map[schema.GroupVersionKind]bool
 	// signs are what the operator saw of the pods over time.
 	signs map[types.UID]signs
 	shown map[types.UID]shown
+	// renewed has the last cause that started a member again although its settings were right.
+	renewed map[string]renewal
+	// waits has the pods whose volume has to be mounted anew after it has grown, and since when.
+	waits map[types.UID]time.Time
+	// fixed has the claims whose storage cannot grow, and the size that it refused.
+	fixed map[types.UID]int64
 	// last is the step before, and repeats how often it came in a row.
 	last    string
 	repeats int
@@ -92,11 +104,29 @@ type move struct {
 	at   time.Time
 }
 
+// restart forgets everything with a time in it. After a correction of the clock the old times mean nothing.
+func (m *memory) restart(epoch int64) {
+	if m.epoch == epoch {
+		return
+	}
+	fresh := newMemory(m.uid)
+	m.epoch, m.sharedAt, m.certificateAt = epoch, time.Time{}, time.Time{}
+	m.moves, m.signs, m.shown, m.failures, m.written, m.waits = fresh.moves, fresh.signs, fresh.shown, fresh.failures, fresh.written, fresh.waits
+}
+
 // signs of one pod, by the clock of the operator.
 type signs struct {
 	silent   time.Time // since when its server gives no answer
+	word     string    // what the kubelet says about the container of the server
+	wrote    time.Time // when the operator last saw this change
 	deleting time.Time // since when it is being deleted
 	full     time.Time // when a silent server last got the whole time for an answer
+}
+
+// renewal is why a pod had to go.
+type renewal struct {
+	why string
+	pod types.UID
 }
 
 // shown is the certificate that a server showed last.
@@ -112,7 +142,8 @@ type writing struct {
 
 func newMemory(uid types.UID) *memory {
 	return &memory{uid: uid, moves: map[types.UID]move{}, failures: map[string]*failed{}, written: map[string]writing{}, told: map[string]string{},
-		none: map[schema.GroupVersionKind]bool{}, signs: map[types.UID]signs{}, shown: map[types.UID]shown{}}
+		none: map[schema.GroupVersionKind]bool{}, signs: map[types.UID]signs{}, shown: map[types.UID]shown{},
+		waits: map[types.UID]time.Time{}, renewed: map[string]renewal{}, fixed: map[types.UID]int64{}}
 }
 
 // progress is the last time when the operator saw a pod or its server move.
@@ -138,6 +169,8 @@ func (m *memory) forget(present map[types.UID]bool) {
 	maps.DeleteFunc(m.moves, func(uid types.UID, _ move) bool { return !present[uid] })
 	maps.DeleteFunc(m.signs, func(uid types.UID, _ signs) bool { return !present[uid] })
 	maps.DeleteFunc(m.shown, func(uid types.UID, _ shown) bool { return !present[uid] })
+	maps.DeleteFunc(m.waits, func(uid types.UID, _ time.Time) bool { return !present[uid] })
+	maps.DeleteFunc(m.fixed, func(uid types.UID, _ int64) bool { return !present[uid] })
 }
 
 // watch notes whether a pod answers and whether it is being deleted.
@@ -149,11 +182,32 @@ func (m *memory) watch(pod *corev1.Pod, answered bool, now time.Time) signs {
 	case s.silent.IsZero():
 		s.silent = now
 	}
+	if word := wordOf(pod); s.word != word {
+		if s.word != "" {
+			s.wrote = now
+		}
+		s.word = word
+	}
 	if s.deleting.IsZero() && !pod.DeletionTimestamp.IsZero() {
 		s.deleting = now
 	}
 	m.signs[pod.UID] = s
 	return s
+}
+
+// wordOf is what a kubelet says about the container of the server. It changes with each start and each end.
+func wordOf(pod *corev1.Pod) string {
+	for _, status := range pod.Status.ContainerStatuses {
+		if status.Name != objects.ServerContainer {
+			continue
+		}
+		reason := ""
+		if status.State.Waiting != nil {
+			reason = status.State.Waiting.Reason
+		}
+		return fmt.Sprint(status.ContainerID, " ", status.RestartCount, " ", status.State.Running != nil, " ", reason)
+	}
+	return "none"
 }
 
 const (

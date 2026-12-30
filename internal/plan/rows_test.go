@@ -663,6 +663,13 @@ func TestRows(t *testing.T) {
 			s.seen.Record.Update = &Update{From: "v1", To: "v2", Reads: 1}
 			s.seen.Record.LogVersion = 2
 		}, expect{kind: StepWait, reason: ReasonRollbackRefused, decide: true}},
+		{"Rollback", "refused for a feature that the old image does not know", whole(3), func(s *scene) {
+			s.image("v2", "r2", Release{2, 1, 0})
+			s.updated("world-0", "world-1", "world-2")
+			s.image("v1", "r3", Release{2, 0, 0})
+			s.seen.Record.Update = &Update{From: "v1", To: "v2", Reads: 1, Knows: 127}
+			s.seen.Record.LogFeatures = 255
+		}, expect{kind: StepWait, reason: ReasonRollbackRefused, decide: true}},
 		{"Rollback", "an older version that nobody ran", whole(3), func(s *scene) { s.image("v0", "r0", Release{1, 9, 0}) },
 			expect{kind: StepWait, reason: ReasonDowngradeRefused, decide: true}},
 
@@ -840,6 +847,9 @@ func TestRows(t *testing.T) {
 			s.stopped("world-1")
 			s.seen.Members["world-1"].Pod.Evict = true
 			s.seen.Budget = 3
+		}, expect{kind: StepWriteRecord, also: record(func(r Record) bool { return r.Operation.PodUID == "pod-world-1" })}},
+		{"Volumes", "a pod that has to start again", whole(3), func(s *scene) {
+			s.seen.Members["world-1"].Pod.Renew = true
 		}, expect{kind: StepWriteRecord, also: record(func(r Record) bool { return r.Operation.PodUID == "pod-world-1" })}},
 		{"Volumes", "raise the size", whole(3), func(s *scene) { s.want.StorageSize = 20 },
 			expect{kind: StepResizeClaim, member: "world-0"}},

@@ -35,6 +35,11 @@
       "additionalProperties": false,
       "properties": {"install": {"type": "boolean"}}
     },
+    "nodes": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {"read": {"type": "boolean"}}
+    },
     "watchNamespaces": {
       "type": "array",
       "uniqueItems": true,

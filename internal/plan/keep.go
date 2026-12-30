@@ -98,6 +98,7 @@ func (p *planner) sync() bool {
 	v, old := p.view, p.rec
 	rec := old
 	rec.LogVersion = max(rec.LogVersion, v.answer.LogVersion)
+	rec.LogFeatures |= v.answer.LogFeatures
 	rec.Members = maps.Clone(rec.Members)
 	if rec.Members == nil {
 		rec.Members = map[string]MemberRecord{}
@@ -152,7 +153,7 @@ func (p *planner) sync() bool {
 		}
 	}
 	p.rec = rec
-	return rec.Configuration != old.Configuration || rec.LogVersion != old.LogVersion ||
+	return rec.Configuration != old.Configuration || rec.LogVersion != old.LogVersion || rec.LogFeatures != old.LogFeatures ||
 		rec.Release != old.Release ||
 		rec.NextMember != old.NextMember || !maps.Equal(rec.Members, old.Members)
 }
@@ -521,7 +522,7 @@ func (p *planner) noteUpdate(target string) {
 		}
 		// The oldest image that still runs is the one to go back to.
 		if next.Reads == 0 || m.Server.EntryVersion < next.Reads {
-			next.From, next.Reads = m.Pod.Template.Image, m.Server.EntryVersion
+			next.From, next.Reads, next.Knows = m.Pod.Template.Image, m.Server.EntryVersion, m.Server.KnownFeatures
 		}
 	}
 	p.rec.Update = &next

@@ -526,7 +526,9 @@ spec:
                     x-kubernetes-list-type: atomic
                 type: object
               paused:
-                description: Paused stops all changes. The operator only reports.
+                description: |-
+                  Paused stops all changes of the members and their objects. The operator reports, and the Services still follow the
+                  leader.
                 type: boolean
               placement:
                 default: {}
@@ -1320,6 +1322,11 @@ spec:
               leader:
                 description: Leader is the name of the member that leads.
                 type: string
+              logFeatures:
+                description: LogFeatures has the feature bits that the log and the
+                  directories of the group use.
+                format: int64
+                type: integer
               logVersion:
                 description: LogVersion is the newest version of a log entry that
                   the group uses. A server that does not know it cannot start.
@@ -1432,12 +1439,18 @@ spec:
                     x-kubernetes-list-type: set
                   from:
                     type: string
+                  knows:
+                    description: Knows has the feature bits that the old version knows.
+                    format: int64
+                    type: integer
                   reads:
                     description: Reads is the newest version of a log entry that the
                       old version can read.
                     format: int64
                     type: integer
                   rollbackPossible:
+                    description: RollbackPossible is true while the old version can
+                      still read the log, or while a member runs it.
                     type: boolean
                   soak:
                     description: Soak has the updated pods. The pause before the last

@@ -189,3 +189,24 @@ func (s *Simulation) Violations() []string {
 
 // Trace tells what happened.
 func (s *Simulation) Trace() string { return s.w.dump() }
+
+// Hang lets the server of a member stand still until its pod is replaced.
+func (s *Simulation) Hang(member string) {
+	if p := s.w.pods[member]; p != nil {
+		p.proc, p.hung = nil, true
+	}
+}
+
+// UseNewLog lets the group write something that only newer images can read: a new kind of entry, or a feature.
+func (s *Simulation) UseNewLog(feature bool) {
+	l := s.w.leader()
+	version := l.disk.last.version
+	if !feature {
+		version++
+	}
+	s.w.append(l, l.disk.last.cfg, version)
+	if feature {
+		l.disk.last.features |= 1
+	}
+	s.w.settle(l)
+}

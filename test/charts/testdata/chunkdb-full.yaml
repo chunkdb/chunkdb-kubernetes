@@ -18,6 +18,18 @@ metrics:
   enabled: true
   existingSecret: monitor
   podMonitor: {enabled: true, labels: {release: prometheus}}
+backup:
+  enabled: true
+  schedule: "15 */6 * * *"
+  user: saver
+  existingSecret: saver
+  passwordKey: saver.password
+  s3: {endpoint: https://s3.example.com:9000, bucket: maps, prefix: prod/tiles, region: eu-test-1, existingSecret: bucket}
+  retention: {keep: 14, days: 30}
+  timeoutSeconds: 1000000
+  staging: {size: 3Ti, storageClassName: fast}
+  image: {repository: registry.example.com/chunkdb-operator, digest: "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"}
+  resources: {requests: {cpu: "1"}, limits: {memory: 1Gi}}
 resources: {requests: {cpu: "2", memory: 8Gi}, limits: {memory: 8Gi}}
 podLabels: {team: maps}
 podAnnotations: {example.com/note: hello}

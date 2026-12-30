@@ -1,0 +1,193 @@
+{{- if .Values.backup.enabled }}
+{{- $fullname := include "chunkdb.fullname" . }}
+{{- $backup := .Values.backup }}
+{{- if not $backup.existingSecret }}
+{{- fail "backup.enabled needs backup.existingSecret, a Secret with the password of backup.user" }}
+{{- end }}
+{{- if eq (empty $backup.existingClaim) (empty $backup.s3.endpoint) }}
+{{- fail "backup.enabled needs one of backup.existingClaim and backup.s3.endpoint" }}
+{{- end }}
+{{- if and $backup.s3.endpoint (not (and $backup.s3.bucket $backup.s3.existingSecret)) }}
+{{- fail "backup.s3.endpoint needs backup.s3.bucket and backup.s3.existingSecret, a Secret with accessKeyID and secretAccessKey" }}
+{{- end }}
+{{- if eq (toString (get (.Values.flags | default dict) "proxy-protocol")) "v2" }}
+{{- fail "backup.enabled does not work with the flag proxy-protocol, because the job connects without a proxy" }}
+{{- end }}
+{{- /* The disk of the node has to have the space, so the scheduler has to know about it. */ -}}
+{{- $resources := deepCopy ($backup.resources | default dict) }}
+{{- if not $backup.staging.storageClassName }}
+{{- $resources = mustMergeOverwrite (dict "requests" (dict "ephemeral-storage" $backup.staging.size)) $resources }}
+{{- end }}
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  # The name of a CronJob has at most 52 characters.
+  name: {{ $fullname | trunc 45 | trimSuffix "-" }}-backup
+  labels:
+    {{- include "chunkdb.labels" . | nindent 4 }}
+spec:
+  schedule: {{ $backup.schedule | quote }}
+  timeZone: Etc/UTC
+  # A second backup at the same time would only get BUSY from the server.
+  concurrencyPolicy: Forbid
+  # A job that could not start in time, for example without the control plane, starts up to an hour later.
+  startingDeadlineSeconds: 3600
+  successfulJobsHistoryLimit: 1
+  failedJobsHistoryLimit: 1
+  jobTemplate:
+    spec:
+      backoffLimit: 2
+      # Also ends a job whose pod cannot start, which would block all later ones.
+      activeDeadlineSeconds: {{ $backup.timeoutSeconds | int64 }}
+      podFailurePolicy:
+        rules:
+          # 2: wrong settings. 3: the backup is complete, but old ones could not be deleted. A repeat helps with neither.
+          - action: FailJob
+            onExitCodes: {containerName: backup, operator: In, values: [2, 3]}
+      template:
+        metadata:
+          labels:
+            {{- include "chunkdb.backupPodLabels" . | nindent 12 }}
+        spec:
+          restartPolicy: Never
+          automountServiceAccountToken: false
+          enableServiceLinks: false
+          {{- with .Values.imagePullSecrets }}
+          imagePullSecrets:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          securityContext:
+            {{- toYaml .Values.podSecurityContext | nindent 12 }}
+          initContainers:
+            - name: install
+              image: {{ include "chunkdb.backupImage" . | quote }}
+              imagePullPolicy: {{ $backup.image.pullPolicy }}
+              command: [/chunkdb-backup, install, /tools/chunkdb-backup]
+              securityContext:
+                {{- toYaml .Values.securityContext | nindent 16 }}
+              volumeMounts:
+                - name: tools
+                  mountPath: /tools
+          containers:
+            - name: backup
+              # The version of the server also checks its backups.
+              image: {{ include "chunkdb.image" . | quote }}
+              imagePullPolicy: {{ .Values.image.pullPolicy }}
+              command: [/tools/chunkdb-backup, run]
+              args:
+                - --uri
+                - {{ printf "%s://%s@%s/" (ternary "chunks" "chunk" .Values.tls.enabled) $backup.user (include "chunkdb.podAddress" .) | quote }}
+                - --password-file
+                - {{ printf "/run/chunkdb/login/%s" $backup.passwordKey | quote }}
+                {{- if .Values.tls.enabled }}
+                - --ca-file
+                - /run/chunkdb/ca/ca.crt
+                {{- end }}
+                - --staging-dir
+                - /staging
+                {{- if $backup.existingClaim }}
+                - --dir
+                - /backups
+                {{- else }}
+                - --s3-endpoint
+                - {{ $backup.s3.endpoint | quote }}
+                - --s3-bucket
+                - {{ $backup.s3.bucket | quote }}
+                {{- with $backup.s3.prefix }}
+                - --s3-prefix
+                - {{ . | quote }}
+                {{- end }}
+                {{- with $backup.s3.region }}
+                - --s3-region
+                - {{ . | quote }}
+                {{- end }}
+                - --s3-credentials-dir
+                - /run/chunkdb/s3
+                {{- end }}
+                - --keep
+                - {{ $backup.retention.keep | int64 | quote }}
+                - --days
+                - {{ $backup.retention.days | int64 | quote }}
+                - --timeout
+                - {{ $backup.timeoutSeconds | int64 }}s
+                - --result-file
+                - /dev/termination-log
+              terminationMessagePolicy: FallbackToLogsOnError
+              securityContext:
+                {{- toYaml .Values.securityContext | nindent 16 }}
+              {{- with $resources }}
+              resources:
+                {{- toYaml . | nindent 16 }}
+              {{- end }}
+              volumeMounts:
+                - name: tools
+                  mountPath: /tools
+                  readOnly: true
+                - name: staging
+                  mountPath: /staging
+                - name: login
+                  mountPath: /run/chunkdb/login
+                  readOnly: true
+                {{- if .Values.tls.enabled }}
+                - name: ca
+                  mountPath: /run/chunkdb/ca
+                  readOnly: true
+                {{- end }}
+                {{- if $backup.existingClaim }}
+                - name: backups
+                  mountPath: /backups
+                {{- else }}
+                - name: s3
+                  mountPath: /run/chunkdb/s3
+                  readOnly: true
+                {{- end }}
+          {{- with .Values.nodeSelector }}
+          nodeSelector:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          {{- with .Values.tolerations }}
+          tolerations:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          volumes:
+            - name: tools
+              emptyDir: {}
+            - name: staging
+              {{- if $backup.staging.storageClassName }}
+              ephemeral:
+                volumeClaimTemplate:
+                  spec:
+                    accessModes: [ReadWriteOnce]
+                    {{- if ne $backup.staging.storageClassName "-" }}
+                    storageClassName: {{ $backup.staging.storageClassName }}
+                    {{- end }}
+                    resources:
+                      requests:
+                        storage: {{ $backup.staging.size }}
+              {{- else }}
+              emptyDir:
+                sizeLimit: {{ $backup.staging.size }}
+              {{- end }}
+            - name: login
+              secret:
+                secretName: {{ $backup.existingSecret }}
+                defaultMode: 0440
+            {{- if .Values.tls.enabled }}
+            # Only the certificate, not the key of the server.
+            - name: ca
+              secret:
+                secretName: {{ include "chunkdb.tlsSecret" . }}
+                defaultMode: 0440
+                items: [{key: ca.crt, path: ca.crt}]
+            {{- end }}
+            {{- if $backup.existingClaim }}
+            - name: backups
+              persistentVolumeClaim:
+                claimName: {{ $backup.existingClaim }}
+            {{- else }}
+            - name: s3
+              secret:
+                secretName: {{ $backup.s3.existingSecret }}
+                defaultMode: 0440
+            {{- end }}
+{{- end }}

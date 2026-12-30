@@ -32,6 +32,25 @@ app.kubernetes.io/managed-by: {{ .Release.Service }}
 {{- end -}}
 {{- end -}}
 
+{{- define "chunkdb.backupImage" -}}
+{{- if .Values.backup.image.digest -}}
+{{ .Values.backup.image.repository }}@{{ .Values.backup.image.digest }}
+{{- else -}}
+{{ .Values.backup.image.repository }}:{{ .Values.backup.image.tag | default .Chart.Version }}
+{{- end -}}
+{{- end -}}
+
+{{/* The network policy lets these pods in. They must not have the labels of the server, or the Services would choose them. */}}
+{{- define "chunkdb.backupPodLabels" -}}
+chunkdb.eventvoid.dev/backup-of: {{ include "chunkdb.fullname" . }}
+{{- end -}}
+
+{{/* The name in the certificate. It also reaches a server that is not ready. */}}
+{{- define "chunkdb.podAddress" -}}
+{{- $fullname := include "chunkdb.fullname" . -}}
+{{ $fullname }}-0.{{ include "chunkdb.membersService" . }}.{{ .Release.Namespace }}.svc:4242
+{{- end -}}
+
 {{- define "chunkdb.membersService" -}}
 {{ include "chunkdb.fullname" . }}-members
 {{- end -}}

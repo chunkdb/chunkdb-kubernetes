@@ -91,8 +91,7 @@ spec:
           command: [chunkdb_exporter]
           args:
             - --uri
-            # The name in the certificate. Kubernetes sets the host name of the pod.
-            - {{ printf "%s://%s@%s-0.%s.%s.svc:4242/" (ternary "chunks" "chunk" .Values.tls.enabled) .Values.metrics.user $fullname (include "chunkdb.membersService" .) .Release.Namespace | quote }}
+            - {{ printf "%s://%s@%s/" (ternary "chunks" "chunk" .Values.tls.enabled) .Values.metrics.user (include "chunkdb.podAddress" .) | quote }}
             - --password-file
             - {{ printf "/run/chunkdb/monitor/%s" .Values.metrics.passwordKey | quote }}
             {{- if .Values.tls.enabled }}

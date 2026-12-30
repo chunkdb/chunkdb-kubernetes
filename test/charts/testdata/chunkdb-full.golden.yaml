@@ -33,6 +33,171 @@ spec:
   - digital signature
   - server auth
 ---
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  labels:
+    app.kubernetes.io/instance: world
+    app.kubernetes.io/managed-by: Helm
+    app.kubernetes.io/name: chunkdb
+    app.kubernetes.io/version: "2.1"
+    helm.sh/chart: chunkdb-0.1.0
+  name: tiles-backup
+spec:
+  concurrencyPolicy: Forbid
+  failedJobsHistoryLimit: 1
+  jobTemplate:
+    metadata: {}
+    spec:
+      activeDeadlineSeconds: 1000000
+      backoffLimit: 2
+      podFailurePolicy:
+        rules:
+        - action: FailJob
+          onExitCodes:
+            containerName: backup
+            operator: In
+            values:
+            - 2
+            - 3
+      template:
+        metadata:
+          labels:
+            chunkdb.eventvoid.dev/backup-of: tiles
+        spec:
+          automountServiceAccountToken: false
+          containers:
+          - args:
+            - --uri
+            - chunks://saver@tiles-0.tiles-members.maps.svc:4242/
+            - --password-file
+            - /run/chunkdb/login/saver.password
+            - --ca-file
+            - /run/chunkdb/ca/ca.crt
+            - --staging-dir
+            - /staging
+            - --s3-endpoint
+            - https://s3.example.com:9000
+            - --s3-bucket
+            - maps
+            - --s3-prefix
+            - prod/tiles
+            - --s3-region
+            - eu-test-1
+            - --s3-credentials-dir
+            - /run/chunkdb/s3
+            - --keep
+            - "14"
+            - --days
+            - "30"
+            - --timeout
+            - 1000000s
+            - --result-file
+            - /dev/termination-log
+            command:
+            - /tools/chunkdb-backup
+            - run
+            image: registry.example.com/chunkdb:2.1
+            imagePullPolicy: Always
+            name: backup
+            resources:
+              limits:
+                memory: 1Gi
+              requests:
+                cpu: "1"
+                memory: 256Mi
+            securityContext:
+              allowPrivilegeEscalation: false
+              capabilities:
+                drop:
+                - ALL
+              readOnlyRootFilesystem: true
+            terminationMessagePolicy: FallbackToLogsOnError
+            volumeMounts:
+            - mountPath: /tools
+              name: tools
+              readOnly: true
+            - mountPath: /staging
+              name: staging
+            - mountPath: /run/chunkdb/login
+              name: login
+              readOnly: true
+            - mountPath: /run/chunkdb/ca
+              name: ca
+              readOnly: true
+            - mountPath: /run/chunkdb/s3
+              name: s3
+              readOnly: true
+          enableServiceLinks: false
+          imagePullSecrets:
+          - name: registry
+          initContainers:
+          - command:
+            - /chunkdb-backup
+            - install
+            - /tools/chunkdb-backup
+            image: registry.example.com/chunkdb-operator@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
+            imagePullPolicy: IfNotPresent
+            name: install
+            resources: {}
+            securityContext:
+              allowPrivilegeEscalation: false
+              capabilities:
+                drop:
+                - ALL
+              readOnlyRootFilesystem: true
+            volumeMounts:
+            - mountPath: /tools
+              name: tools
+          nodeSelector:
+            disk: ssd
+          restartPolicy: Never
+          securityContext:
+            fsGroup: 999
+            fsGroupChangePolicy: OnRootMismatch
+            runAsGroup: 999
+            runAsNonRoot: true
+            runAsUser: 999
+            seccompProfile:
+              type: RuntimeDefault
+          tolerations:
+          - key: database
+            operator: Exists
+          volumes:
+          - emptyDir: {}
+            name: tools
+          - ephemeral:
+              volumeClaimTemplate:
+                metadata: {}
+                spec:
+                  accessModes:
+                  - ReadWriteOnce
+                  resources:
+                    requests:
+                      storage: 3Ti
+                  storageClassName: fast
+            name: staging
+          - name: login
+            secret:
+              defaultMode: 288
+              secretName: saver
+          - name: ca
+            secret:
+              defaultMode: 288
+              items:
+              - key: ca.crt
+                path: ca.crt
+              secretName: tiles-tls
+          - name: s3
+            secret:
+              defaultMode: 288
+              secretName: bucket
+  schedule: 15 */6 * * *
+  startingDeadlineSeconds: 3600
+  successfulJobsHistoryLimit: 1
+  timeZone: Etc/UTC
+status: {}
+---
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
@@ -57,6 +222,12 @@ spec:
   - from:
     - ipBlock:
         cidr: 192.0.2.0/24
+    ports:
+    - port: chunkdb
+  - from:
+    - podSelector:
+        matchLabels:
+          chunkdb.eventvoid.dev/backup-of: tiles
     ports:
     - port: chunkdb
   - from:

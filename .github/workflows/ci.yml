@@ -82,6 +82,9 @@ jobs:
               echo '---'
               helm template tiles charts/chunkdb --kube-version "$version" --values test/charts/testdata/chunkdb-full.yaml
               echo '---'
+              helm template maps charts/chunkdb --kube-version "$version" \
+                --set backup.enabled=true --set backup.existingSecret=saver --set backup.existingClaim=backups
+              echo '---'
               helm template operator charts/chunkdb-operator --kube-version "$version"
               cat internal/objects/testdata/*.golden.yaml
             } | "$RUNNER_TEMP/kubeconform" -strict -summary -kubernetes-version "$version" \
@@ -129,14 +132,17 @@ jobs:
       # Until 2.0.0 is published there is no image to pull.
       - name: Build the server image
         run: docker build --tag chunkdb:e2e .sources/chunkdb
+      - name: Build the image for backups
+        run: docker build --tag chunkdb-operator:e2e .
       - name: Create the cluster
         run: |
           GOBIN="$RUNNER_TEMP" go install sigs.k8s.io/kind@v0.33.0
           "$RUNNER_TEMP/kind" create cluster --wait 3m \
             --image kindest/node:v1.37.0@sha256:a1ed56cfb0e7b93589bdf97c8cd566405a265939e3620fc4f5de89adff580ae5
-          "$RUNNER_TEMP/kind" load docker-image chunkdb:e2e
-      - name: Install, write, install again and read
+          "$RUNNER_TEMP/kind" load docker-image chunkdb:e2e chunkdb-operator:e2e
+      - name: Install, write, install again, back up and read
         env:
           CHUNKDB_IMAGE: chunkdb:e2e
+          BACKUP_IMAGE: chunkdb-operator:e2e
           CHUNK_CLI: ${{ runner.temp }}/chunk-cli
         run: test/e2e/chart.sh

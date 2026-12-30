@@ -2,6 +2,8 @@
 
 Run [chunkdb](https://github.com/chunkdb/chunkdb), a database for grid data, in a Kubernetes cluster.
 
+This repository is in development and has no release yet. The first one comes with chunkdb 2.0.
+
 | Path | Content |
 |---|---|
 | `charts/chunkdb` | Helm chart for one standalone server with its own volume. |

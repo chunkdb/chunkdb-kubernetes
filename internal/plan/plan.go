@@ -210,6 +210,13 @@ func (p *planner) warnings() []Warning {
 	}
 	for _, name := range p.names {
 		m := p.seen.Members[name]
+		if p.unreachable(name) {
+			text := "the node does not report; ask for a replacement if it does not come back"
+			if m.Pod.Deleting {
+				text = "the node does not report, so nobody stops the pod; ask for a replacement if it does not come back"
+			}
+			add(ReasonNodeUnknown, name, "%s", text)
+		}
 		if c := m.Claim; c != nil {
 			if c.Fixed && c.Size < p.want.StorageSize && c.Labels.RetiredAt.IsZero() {
 				add(ReasonVolumeFixed, name, "the storage cannot grow, so the volume keeps its size")
@@ -222,7 +229,11 @@ func (p *planner) warnings() []Warning {
 			}
 		}
 	}
-	for _, name := range p.members() {
+	names := p.members()
+	if len(names) == 0 && p.rec.GroupID != "" {
+		names = slices.DeleteFunc(slices.Clone(p.names), p.left) // Nobody knows the voters.
+	}
+	for _, name := range names {
 		m := p.seen.Members[name]
 		switch {
 		case p.number(name) < 0:
@@ -234,8 +245,8 @@ func (p *planner) warnings() []Warning {
 		case p.healthy(name):
 		case p.empty(name):
 			add(ReasonVolumeEmpty, name, "the server runs on an empty volume; ask for a replacement if the old one is lost")
-		case m.Pod != nil && m.Pod.Process == ProcessUnknown:
-			add(ReasonNodeUnknown, name, "the node does not report; ask for a replacement if it does not come back")
+		case p.unreachable(name):
+			// It is in the list already.
 		default:
 			add(ReasonMemberAway, name, "the member does not take part")
 		}

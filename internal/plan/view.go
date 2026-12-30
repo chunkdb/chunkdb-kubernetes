@@ -22,6 +22,9 @@ type view struct {
 	voters map[string]string // name to identity
 	learn  map[string]string
 	joint  bool
+	// changes are the changes of the members that are on their way. While there
+	// is one, no pod stops and no other change begins.
+	changes []string
 }
 
 func identities(peers []Peer) map[string]string {
@@ -30,6 +33,30 @@ func identities(peers []Peer) map[string]string {
 		m[p.Name] = p.Identity
 	}
 	return m
+}
+
+// moving describes each change that blocks. Only a kind and a state that the
+// planner knows to be harmless do not block.
+func moving(s *Server) []string {
+	var out []string
+	for _, c := range s.Changes {
+		if c.Kind == "replace" && c.State == ChangeWaiting {
+			continue
+		}
+		if c.Kind == "" || c.State == "" {
+			out = append(out, "one that the leader does not explain")
+			continue
+		}
+		text := c.Kind + " " + c.Member.Name
+		if c.Successor.Name != "" {
+			text += " with " + c.Successor.Name
+		}
+		out = append(out, text+" ("+string(c.State)+")")
+	}
+	if len(out) == 0 && len(s.Incoming) > 0 {
+		out = append(out, "new voters")
+	}
+	return out
 }
 
 func majority(n int) int { return n/2 + 1 }
@@ -49,7 +76,7 @@ func (p *planner) lead() *view {
 		v := &view{
 			leader: name, term: s.Term, answer: s,
 			voters: identities(s.Voters), learn: identities(s.Learners),
-			joint: len(s.Incoming) > 0,
+			joint: len(s.Incoming) > 0, changes: moving(s),
 		}
 		if !p.confirmed(v, v.voters) || v.joint && !p.confirmed(v, identities(s.Incoming)) {
 			continue
@@ -169,10 +196,40 @@ func (p *planner) quorumWith(voters []string) bool {
 	return len(voters) > 0 && p.able(voters) >= majority(len(voters))
 }
 
-// allows is true if the group can take a change to these voters. The change
-// itself needs a majority of the present voters too.
-func (p *planner) allows(next []string) bool {
-	return p.quorumWith(p.voters()) && p.quorumWith(next)
+// works is true if a member confirms writes now, also if its pod has to go and
+// waits for a node that does not report. Nobody knows for how long. So it
+// counts when a change makes the group stronger, and never before a stop. A
+// pod that is gone does not count: the server can have stopped after its answer.
+func (p *planner) works(name string) bool {
+	return p.healthy(name) || p.held(name) && p.seen.Members[name].Pod != nil && p.counted(name) && p.follows(p.view, name, p.identity(name))
+}
+
+// held is true if nobody stops the server of a member although its pod is
+// gone or has to go.
+func (p *planner) held(name string) bool {
+	pod := p.seen.Members[name].Pod
+	return p.number(name) >= 0 && (pod == nil || pod.Deleting && p.unreachable(name))
+}
+
+// working is true if a majority of the voters confirms writes now.
+func (p *planner) working(voters []string) bool {
+	n := 0
+	for _, name := range voters {
+		if p.works(name) {
+			n++
+		}
+	}
+	return len(voters) > 0 && n >= majority(len(voters))
+}
+
+// allows is true if the group can take a change to these voters that takes
+// one of them out. The change itself needs a majority of the present voters
+// too. If a voter goes that can stay, only healthy ones count.
+func (p *planner) allows(out string, next []string) bool {
+	if p.counted(out) && !p.held(out) {
+		return p.quorumWith(p.voters()) && p.quorumWith(next)
+	}
+	return p.working(p.voters()) && p.working(next)
 }
 
 // voters returns the voters without some names, in a fixed order.
@@ -200,7 +257,7 @@ func (p *planner) tolerated() int {
 // safe is true if the group keeps its majority while name is away. The count
 // of the leader must allow it too.
 func (p *planner) safe(name string) bool {
-	if p.view == nil || p.view.joint || p.counted(name) && p.view.answer.Tolerated < 1 {
+	if p.view == nil || len(p.view.changes) > 0 || p.counted(name) && p.view.answer.Tolerated < 1 {
 		return false
 	}
 	return p.able(p.voters(name)) >= majority(len(p.view.voters))
@@ -242,14 +299,14 @@ func (p *planner) down(name string) bool {
 // no other member can have a vote that nobody noted yet.
 func (p *planner) sole(name string) bool {
 	if p.view != nil {
-		return p.voter(name) && len(p.view.voters) == 1 && !p.view.joint
+		return p.voter(name) && len(p.view.voters) == 1 && len(p.view.changes) == 0
 	}
 	for other := range p.rec.Members {
 		if other != name && !p.left(other) {
 			return false
 		}
 	}
-	return len(p.known) == 1 && has(p.known, name)
+	return len(p.known) == 1 && has(p.known, name) && len(p.next) == 0
 }
 
 // lost is true if the only claim of a member is gone or has no volume.

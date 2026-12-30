@@ -14,8 +14,12 @@ func (p *planner) choose() Decision {
 	if n > p.want.Members {
 		return p.shrink()
 	}
-	worst := ""
+	worst, stays := "", ""
 	for _, name := range p.voters() {
+		if p.unfit(name) && p.bound(name) {
+			stays = name
+			continue
+		}
 		if p.unfit(name) && (worst == "" || p.down(name) && !p.down(worst)) {
 			worst = name
 		}
@@ -41,6 +45,9 @@ func (p *planner) choose() Decision {
 	if d, ok := p.tidy(); ok {
 		return d
 	}
+	if d, ok := p.ending(); ok {
+		return d
+	}
 	if blocked {
 		return d
 	}
@@ -48,6 +55,9 @@ func (p *planner) choose() Decision {
 		if !p.healthy(name) {
 			return wait(ReasonMemberAway, "%s does not take part", name)
 		}
+	}
+	if stays != "" {
+		return p.noHeir(stays)
 	}
 	for _, name := range p.voters() {
 		if p.number(name) < 0 {
@@ -104,7 +114,7 @@ func (p *planner) pending() []string {
 
 // canGrow is true if the group can take one more healthy voter. A majority of
 // the present voters and the new one are a majority of the next voters.
-func (p *planner) canGrow() bool { return p.quorumWith(p.voters()) }
+func (p *planner) canGrow() bool { return p.working(p.voters()) }
 
 // sweep takes away members that the group does not list and nobody needs.
 func (p *planner) sweep() (Decision, bool) {
@@ -203,7 +213,7 @@ func (p *planner) shrink() Decision {
 			return 0
 		case p.unfit(name):
 			return 1
-		case p.down(name):
+		case p.down(name) || p.held(name):
 			return 2
 		case name != p.view.leader:
 			return 3
@@ -212,7 +222,7 @@ func (p *planner) shrink() Decision {
 	}
 	slices.SortStableFunc(names, func(a, b string) int { return rank(a) - rank(b) })
 	for _, name := range names {
-		if p.allows(p.voters(name)) {
+		if p.allows(name, p.voters(name)) && !p.bound(name) {
 			return p.start(Operation{Kind: OperationShrink, Target: name})
 		}
 	}
@@ -230,7 +240,7 @@ func (p *planner) leave(op Operation) Decision {
 	if len(p.view.voters) <= p.want.Members {
 		return p.finish("%s stays", name)
 	}
-	if !p.allows(p.voters(name)) {
+	if !p.allows(name, p.voters(name)) {
 		return p.finish("%s cannot leave now", name)
 	}
 	return p.takeOut(op)
@@ -261,16 +271,20 @@ func (p *planner) silence(name string) (Decision, bool) {
 		return d, true
 	}
 	if pod := p.seen.Members[name].Pod; p.empty(name) || pod != nil && pod.Process == ProcessRunning {
-		return wait(ReasonStopping, "the server of %s stops", name), true
+		d := wait(ReasonStopping, "the server of %s stops", name)
+		if p.held(name) {
+			d = wait(ReasonStopping, "nobody can stop the empty server of %s, because its node does not report; it would join again under its old name", name)
+			d.Stalled = true
+		}
+		return d, true
 	}
 	return Decision{}, false
 }
 
-// handOver moves the leadership away from the target. It prefers a healthy
-// voter that already has the wanted settings. A foreign member never gets the
-// leadership.
-func (p *planner) handOver(op Operation) Decision {
-	best := ""
+// heir chooses who can lead instead of a member. It prefers a healthy voter
+// that already has the wanted settings. A foreign member never gets the
+// leadership, because the operator can lose the way to the group behind it.
+func (p *planner) heir(name string) (best, foreign string) {
 	better := func(a, b string) bool {
 		if x, y := p.unfit(a), p.unfit(b); x != y {
 			return y
@@ -282,26 +296,51 @@ func (p *planner) handOver(op Operation) Decision {
 		y, _ := p.connected(b)
 		return x.Lag < y.Lag
 	}
-	foreign := ""
-	for _, name := range p.voters(op.Target) {
+	for _, other := range p.voters(name) {
 		switch {
-		case !p.healthy(name):
-		case p.number(name) < 0:
-			foreign = name
-		case best == "" || better(name, best):
-			best = name
+		case !p.healthy(other):
+		case p.number(other) < 0:
+			foreign = other
+		case best == "" || better(other, best):
+			best = other
 		}
 	}
-	if best == "" && p.othersUnfit(op.Target) {
-		return p.finish("nobody can take over from %s until another voter has its successor", op.Target)
+	return best, foreign
+}
+
+// bound is true if a member leads and nobody can lead instead. Other work can
+// change that, so nothing begins that needs a hand-over.
+func (p *planner) bound(name string) bool {
+	best, _ := p.heir(name)
+	return name == p.view.leader && !p.sole(name) && best == ""
+}
+
+// noHeir says why a leader has to stay. The advice to take a foreign member
+// out comes only if the server would do it.
+func (p *planner) noHeir(name string) Decision {
+	_, foreign := p.heir(name)
+	if foreign == "" {
+		return p.risk("%s leads and nobody can take over", name)
 	}
-	if best == "" && foreign != "" {
-		// The operator can lose the way to the group behind a foreign leader.
+	if p.allows(foreign, p.voters(foreign)) {
 		return decide(ReasonForeignMember, "%s leads and only %s could take over, which the operator does not manage; take %s out",
-			op.Target, foreign, foreign)
+			name, foreign, foreign)
 	}
+	var away []string
+	for _, other := range p.voters(name) {
+		if !p.healthy(other) {
+			away = append(away, other)
+		}
+	}
+	return p.risk("%s leads and only %s could take over, which the operator does not manage; "+
+		"wait for these members or ask for their replacement: %s", name, foreign, list(away))
+}
+
+// handOver moves the leadership away from the target.
+func (p *planner) handOver(op Operation) Decision {
+	best, _ := p.heir(op.Target)
 	if best == "" {
-		return p.risk("%s leads and nobody can take over", op.Target)
+		return p.finish("nobody can take over from %s now", op.Target)
 	}
 	d := act(p.statement(StepTransfer, op.Target, best), "hand the leadership from %s to %s", op.Target, best)
 	d.Stalled = p.overdue(op.Since)
@@ -341,7 +380,7 @@ func (p *planner) replace(op Operation) Decision {
 	}
 	if p.voter(name) {
 		// The successor has a vote of its own, so the old one just leaves.
-		if !p.allows(p.voters(old)) {
+		if !p.allows(old, p.voters(old)) {
 			// Another voter has failed meanwhile, and it may need a successor first.
 			return p.finish("%s cannot leave now", old)
 		}
@@ -360,7 +399,7 @@ func (p *planner) replace(op Operation) Decision {
 	case p.sole(old):
 		// Nobody else can lead, so both vote for a moment.
 		return act(p.statement(StepAddMember, name, ""), "give %s its vote", name)
-	case !p.allows(append(p.voters(old), name)):
+	case !p.allows(old, append(p.voters(old), name)):
 		return p.risk("%s cannot take over from %s now", name, old)
 	case old == p.view.leader:
 		return p.handOver(op)
@@ -421,9 +460,12 @@ func (p *planner) renew() (Decision, bool) {
 		return d, true
 	}
 	for _, name := range names {
-		if p.mayStop(name) {
+		if p.mayStop(name) && !p.bound(name) {
 			return p.start(Operation{Kind: OperationRestart, Target: name}), true
 		}
+	}
+	if l := p.view.leader; p.bound(l) && len(names) == 1 && names[0] == l {
+		return p.noHeir(l), true
 	}
 	return p.risk("no member can restart now"), true
 }
@@ -481,9 +523,16 @@ func (p *planner) soak(last string) (Decision, bool) {
 	return Decision{}, false
 }
 
-// mayStop is the check before every stop of a voter.
+// mayStop is the check before every stop of a voter. One that is down may stop
+// if the others are a majority, or if its process does not run at all. A server
+// that has just come back can be the one that the others need.
 func (p *planner) mayStop(name string) bool {
-	return p.intact(name) && (p.down(name) || p.safe(name) || p.sole(name))
+	if !p.intact(name) {
+		return false
+	}
+	pod := p.seen.Members[name].Pod
+	idle := pod == nil || pod.Process == ProcessStopped || p.able(p.voters(name)) >= majority(len(p.view.voters))
+	return p.down(name) && idle || p.safe(name) || p.sole(name)
 }
 
 func (p *planner) restart(op Operation) Decision {

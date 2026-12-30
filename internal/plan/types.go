@@ -225,6 +225,10 @@ type Server struct {
 	// Configuration is the index of the last change of the members.
 	Configuration              uint64
 	Voters, Incoming, Learners []Peer
+	// Changes are the pending_changes of a leader. If a leader does not send
+	// them, the reader puts one empty Change here, because an unknown change
+	// blocks as every other one does.
+	Changes []Change
 	// Progress is what a leader knows about the other members.
 	Progress []Progress
 	// Tolerated is failures_tolerated of a leader.
@@ -233,6 +237,32 @@ type Server struct {
 	// EntryVersion is the newest log entry version that the binary reads.
 	// LogVersion is the newest one that the log uses. Zero means unknown.
 	EntryVersion, LogVersion uint64
+}
+
+// ChangeState says how far a change of the members is.
+type ChangeState string
+
+const (
+	// ChangeProposed is in the log of the leader and not committed.
+	ChangeProposed ChangeState = "proposed"
+	// ChangeJoint needs a majority of the present and of the next voters.
+	ChangeJoint ChangeState = "joint"
+	// ChangeWaiting is a replacement whose member still copies the data. It
+	// blocks nothing.
+	ChangeWaiting ChangeState = "waiting"
+)
+
+// Change is a change of the members that is not complete.
+type Change struct {
+	// Kind is join, add, remove or replace.
+	Kind  string
+	State ChangeState
+	// Member is the member that the change is about. In a replacement it
+	// loses its vote to Successor.
+	Member    Peer
+	Successor Peer
+	// From is from_configuration, or zero if the leader does not know it.
+	From uint64
 }
 
 // Peer is a member in the list of a group.

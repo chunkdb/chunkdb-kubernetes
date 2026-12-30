@@ -27,13 +27,6 @@ func (p *planner) keep() Decision {
 	if p.sync() {
 		return p.write("note the members of the group")
 	}
-	if p.view.joint {
-		d := wait(ReasonJointChange, "the group changes its members")
-		if op := p.rec.Operation; op != nil {
-			d.Stalled = p.overdue(op.Since)
-		}
-		return d
-	}
 	for _, name := range p.names {
 		if p.voter(name) || p.learner(name) {
 			if c := p.seen.Members[name].Claim; c != nil && (c.Labels.GroupID == "" || !c.Labels.RetiredAt.IsZero()) {
@@ -46,11 +39,17 @@ func (p *planner) keep() Decision {
 	if d, ok := p.revive(); ok {
 		return d
 	}
-	if l := p.view.leader; !p.healthy(l) {
-		d := wait(ReasonStopping, "the leader %s stops or has just started", l)
-		if pod := p.seen.Members[l].Pod; pod != nil {
-			d.Stalled = p.overdue(pod.ProgressAt)
+	if n := p.budget(); len(p.view.changes) > 0 && n != p.seen.Budget {
+		return act(Step{Kind: StepSetBudget, MinAvailable: n}, "keep %d voters while the members change", n)
+	}
+	if len(p.view.changes) > 0 {
+		d := wait(ReasonJointChange, "the group changes its members: %s", list(p.view.changes))
+		if op := p.rec.Operation; op != nil {
+			d.Stalled = p.overdue(op.Since)
 		}
+		return d
+	}
+	if d, ok := p.ending(); ok && !d.Stalled {
 		return d
 	}
 	if n := p.budget(); n != p.seen.Budget {
@@ -69,6 +68,29 @@ func (p *planner) keep() Decision {
 		return p.operate()
 	}
 	return p.choose()
+}
+
+// ending is for a leader that stops. If its pod is gone or cannot stop, because
+// its node does not report, the server can lead for ever, and it can also be
+// gone at any moment. So another voter leads if the rest is a majority. If not,
+// the answer is stalled, and work that makes the group stronger goes on.
+func (p *planner) ending() (Decision, bool) {
+	l := p.view.leader
+	if p.healthy(l) {
+		return Decision{}, false
+	}
+	if !p.held(l) {
+		return wait(ReasonStopping, "the leader %s stops or has just started", l), true
+	}
+	if best, _ := p.heir(l); best != "" && p.able(p.voters(l)) >= majority(len(p.view.voters)) {
+		return act(p.statement(StepTransfer, l, best), "hand the leadership from %s to %s, because nobody stops its server", l, best), true
+	}
+	if p.seen.Members[l].Pod == nil {
+		return wait(ReasonStopping, "the leader %s has no pod any more", l), true
+	}
+	d := wait(ReasonQuorumAtRisk, "nobody stops the server of the leader %s, and too few healthy voters could go on without it", l)
+	d.Stalled = true
+	return d, true
 }
 
 // sync brings the record up to the view and reports a difference.
@@ -174,6 +196,9 @@ func (p *planner) revive() (Decision, bool) {
 		listed := p.voter(name)
 		if p.view == nil {
 			listed = !p.left(name)
+		} else if p.view.joint {
+			// The change cannot end without the next voters.
+			listed = listed || has(identities(p.view.answer.Incoming), name)
 		}
 		op := p.rec.Operation
 		// A set that was stopped before the removal of its member stays so.
@@ -303,18 +328,24 @@ func (p *planner) peers(name string) []string {
 }
 
 // budget is the number of voters that a drain must leave alone. It counts only
-// pods, so foreign voters are not in it.
+// pods, so foreign voters are not in it. While the members change, the larger
+// one of both sets counts.
 func (p *planner) budget() int {
 	n := 0
-	for name := range p.view.voters {
-		if p.number(name) >= 0 {
-			n++
+	next := identities(p.view.answer.Incoming)
+	for _, voters := range []map[string]string{p.view.voters, next} {
+		managed := 0
+		for name := range voters {
+			if p.number(name) >= 0 {
+				managed++
+			}
 		}
+		n = max(n, managed)
 	}
 	switch {
-	case len(p.view.voters) == 1:
+	case max(len(p.view.voters), len(next)) == 1:
 		return 0
-	case p.rec.Operation != nil || p.rec.Bootstrap != nil || p.tolerated() == 0:
+	case p.rec.Operation != nil || p.rec.Bootstrap != nil || len(p.view.changes) > 0 || p.tolerated() == 0:
 		return n
 	}
 	return n - 1
@@ -511,7 +542,10 @@ func (p *planner) bring(name string, learner bool) (d Decision, ready bool) {
 	if p.learner(name) && p.counted(name) && m.Pod != nil && !m.Pod.Deleting && m.Pod.Started {
 		// The leader can give it a vote at any moment, so it is no longer
 		// touched. But the operator asks for no vote on an old word.
-		return wait(ReasonJoining, "the leader counts %s, but it does not answer the operator", name), false
+		d := wait(ReasonJoining, "the leader counts %s, but it does not answer the operator", name)
+		op := p.rec.Operation
+		d.Stalled = p.overdue(m.Pod.ProgressAt) && (op == nil || p.overdue(op.Since))
+		return d, false
 	}
 	use, no, ok := p.settings(name)
 	if !ok {

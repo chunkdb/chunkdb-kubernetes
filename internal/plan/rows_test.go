@@ -155,6 +155,9 @@ func (s *scene) adopted() {
 	s.seen.Record = Record{GroupID: group, NextMember: s.seen.Record.NextMember, Members: members}
 }
 
+// changes is what the leader reports as on its way.
+func (s *scene) changes(changes ...Change) { s.seen.Members["world-0"].Server.Changes = changes }
+
 // silence is a kubelet that does not report, while the server works.
 func (s *scene) silence(name string) {
 	s.member(name, func(m *Member) { m.Pod.Process, m.Pod.Ready = ProcessUnknown, false })
@@ -873,10 +876,53 @@ func TestRows(t *testing.T) {
 			s.member("world-2", func(m *Member) { m.Set.Template.Image, m.Set.Template.Revision = "v2", "r2" })
 			s.member("world-1", func(m *Member) { m.Pod.Deleting = true })
 		}, expect{kind: StepWriteRecord, also: cleared}},
+		{"Stop", "a leader that nobody stops hands over", whole(3), func(s *scene) {
+			s.silence("world-0")
+			s.member("world-0", func(m *Member) { m.Pod.Deleting, m.Pod.ProgressAt = true, noon })
+		}, expect{kind: StepTransfer, member: "world-0", to: "world-1"}},
+		{"Stop", "or says that it cannot", whole(3), func(s *scene) {
+			s.silence("world-0")
+			s.member("world-0", func(m *Member) { m.Pod.Deleting, m.Pod.ProgressAt = true, noon })
+			s.away("world-1")
+			s.seen.Budget = 3
+		}, expect{kind: StepWait, reason: ReasonQuorumAtRisk, stall: true}},
+		{"Stop", "but a lost voter gets its successor meanwhile", whole(3), func(s *scene) {
+			s.silence("world-0")
+			s.member("world-0", func(m *Member) { m.Pod.Deleting = true })
+			s.away("world-1")
+			s.member("world-1", func(m *Member) { m.Claim = nil })
+			s.seen.Budget = 3
+		}, expect{kind: StepWriteRecord, also: operation(OperationReplace, "world-1", "world-3")}},
+		{"Stop", "the same if its pod is gone", whole(3), func(s *scene) {
+			s.member("world-0", func(m *Member) { m.Pod = nil })
+		}, expect{kind: StepTransfer, member: "world-0", to: "world-1"}},
+		{"Foreign member", "no advice that the server would refuse", whole(3), func(s *scene) {
+			s.elect("world-0", 3, s.peers("world-0", "world-1", "laptop"))
+			delete(s.seen.Members, "world-2")
+			delete(s.seen.Record.Members, "world-2")
+			s.seen.Record.Members["laptop"] = MemberRecord{Identity: "id-laptop", Listed: true, Voter: true}
+			s.away("world-1")
+			s.member("world-0", func(m *Member) { m.Replace = true })
+			s.seen.Budget = 2
+		}, expect{kind: StepWait, reason: ReasonMemberAway}},
+		{"Foreign member", "not for an upgrade of the leader either", whole(1), func(s *scene) {
+			s.want.Members = 3
+			s.image("v2", "r2", Release{2, 1, 0})
+			s.elect("world-0", 3, s.peers("world-0", "laptop", "desk"))
+			for _, name := range []string{"laptop", "desk"} {
+				s.seen.Record.Members[name] = MemberRecord{Identity: "id-" + name, Listed: true, Voter: true}
+			}
+			s.seen.Members["world-0"].Server.Progress[1].Connected = false
+			s.seen.Budget = 1
+		}, expect{kind: StepWait, reason: ReasonQuorumAtRisk, also: func(t *testing.T, d Decision) {
+			if strings.Contains(d.Message, "take") && !strings.Contains(d.Message, "replacement: desk") {
+				t.Errorf("the message is %q", d.Message)
+			}
+		}}},
 		{"Stop", "nothing begins while the leader itself stops", whole(3), func(s *scene) {
 			upgrade(s)
 			s.member("world-0", func(m *Member) { m.Pod.Deleting = true })
-		}, expect{kind: StepWait, reason: ReasonStopping, stall: true}},
+		}, expect{kind: StepWait, reason: ReasonStopping}},
 		{"Replace a lost member", "not while the present voters have no majority", whole(2), func(s *scene) {
 			s.joined("world-3", 2)
 			s.seen.Record.NextMember = 4
@@ -943,7 +989,7 @@ func TestRows(t *testing.T) {
 			s.member("world-0", func(m *Member) { m.Replace = true })
 			s.work(Operation{Kind: OperationReplace, Target: "world-0", Successor: "world-3"})
 			s.seen.Budget = 2
-		}, expect{kind: StepWait, reason: ReasonForeignMember, decide: true}},
+		}, expect{kind: StepWriteRecord, also: cleared}},
 		{"Replace a lost member", "a leader keeps its place while another voter needs a successor more", whole(3), func(s *scene) {
 			s.elect("world-0", 3, s.peers("world-0", "world-1", "laptop"))
 			delete(s.seen.Members, "world-2")
@@ -972,6 +1018,22 @@ func TestRows(t *testing.T) {
 				m.Server.Incoming = s.peers("world-0", "world-1")
 			})
 		}, expect{kind: StepWait, reason: ReasonMajorityLost, decide: true}},
+		{"Foreign member", "a person decides if nobody else could lead", whole(1), func(s *scene) {
+			s.want.Members = 3
+			s.elect("world-0", 3, s.peers("world-0", "laptop", "desk"))
+			for _, name := range []string{"laptop", "desk"} {
+				s.seen.Record.Members[name] = MemberRecord{Identity: "id-" + name, Listed: true, Voter: true}
+			}
+			s.member("world-0", func(m *Member) { m.Replace = true })
+			s.seen.Budget = 0
+		}, expect{kind: StepWait, reason: ReasonForeignMember, decide: true}},
+		{"Stop", "a member that has just come back may be needed", whole(3), func(s *scene) {
+			upgrade(s)
+			s.member("world-1", func(m *Member) { m.Pod.Deleting = true })
+			s.away("world-2")
+			s.member("world-2", func(m *Member) { m.Pod.Process = ProcessRunning })
+			s.work(Operation{Kind: OperationRestart, Target: "world-2"})
+		}, expect{kind: StepWriteRecord, also: cleared}},
 		{"Foreign member", "but not against a newer term", whole(3), func(s *scene) {
 			s.elect("world-0", 3, s.peers("world-0", "world-1", "laptop"))
 			delete(s.seen.Members, "world-2")
@@ -1153,9 +1215,10 @@ func TestRows(t *testing.T) {
 			s.member("world-3", func(m *Member) { m.Server, m.Pod.Template.Revision = nil, "r0" })
 			s.work(Operation{Kind: OperationGrow, Target: "world-3"})
 			s.seen.Budget = 3
-		}, expect{kind: StepWait, reason: ReasonJoining}},
+			s.seen.Record.Operation.Since = noon.Add(-time.Hour)
+		}, expect{kind: StepWait, reason: ReasonJoining, stall: true}},
 		{"Volumes", "a voter that came back with another identity has lost its data", whole(3), func(s *scene) {
-			s.away("world-1")
+			s.stopped("world-1")
 			s.member("world-1", func(m *Member) { m.Server = &Server{State: ServerRemoved, GroupID: group, Identity: "id-new"} })
 			s.seen.Budget = 3
 		}, expect{kind: StepWait, reason: ReasonMemberAway, also: func(t *testing.T, d Decision) {
@@ -1281,7 +1344,7 @@ func TestRows(t *testing.T) {
 			}
 			new := s.seen.Members["world-2"].Server
 			new.Leads, new.Fenced = true, false
-			new.Progress = []Progress{{Name: "world-1", Identity: "id-world-1", Connected: true}, {Name: "world-0", Identity: "id-world-0"}}
+			new.Progress = []Progress{{Name: "world-1", Identity: "id-world-1", Connected: true, Matched: 100}, {Name: "world-0", Identity: "id-world-0"}}
 			s.seen.Budget = 3
 		}, expect{kind: StepWriteRecord, also: operation(OperationRestart, "world-0", "")}},
 		{"Contradiction", "a leader that nobody confirms", whole(3), func(s *scene) {
@@ -1295,9 +1358,60 @@ func TestRows(t *testing.T) {
 		{"Contradiction", "volumes of two groups", whole(3), func(s *scene) {
 			s.seen.Members["world-2"].Claim.Labels.GroupID = "another"
 		}, expect{kind: StepWait, reason: ReasonTwoGroups, decide: true}},
+		{"Change on its way", "no pod stops while somebody removes a voter", whole(3), func(s *scene) {
+			upgrade(s)
+			s.updated()
+			s.work(Operation{Kind: OperationRestart, Target: "world-2"})
+			s.member("world-2", func(m *Member) { m.Set.Template.Image, m.Set.Template.Revision = "v2", "r2" })
+			s.changes(Change{Kind: "remove", State: ChangeProposed, Member: Peer{"world-1", "id-world-1"}, From: 5})
+		}, expect{kind: StepWait, reason: ReasonJointChange, also: func(t *testing.T, d Decision) {
+			if !strings.Contains(d.Message, "remove world-1 (proposed)") {
+				t.Errorf("the message is %q", d.Message)
+			}
+		}}},
+		{"Change on its way", "no change begins", whole(5), func(s *scene) {
+			s.want.Members = 3
+			s.work(Operation{Kind: OperationShrink, Target: "world-4"})
+			s.changes(Change{Kind: "join", State: ChangeProposed, Member: Peer{"laptop", "id-laptop"}})
+		}, expect{kind: StepWait, reason: ReasonJointChange}},
+		{"Change on its way", "the budget is full meanwhile", whole(3), func(s *scene) {
+			s.changes(Change{Kind: "remove", State: ChangeJoint, Member: Peer{"world-1", "id-world-1"}})
+		}, expect{kind: StepSetBudget}},
+		{"Change on its way", "an unknown state blocks", whole(3), func(s *scene) {
+			s.changes(Change{Kind: "replace", State: "parked", Member: Peer{"world-1", "id-world-1"}})
+			s.seen.Budget = 3
+		}, expect{kind: StepWait, reason: ReasonJointChange}},
+		{"Change on its way", "an unknown kind blocks", whole(3), func(s *scene) {
+			s.changes(Change{Kind: "merge", State: ChangeWaiting, Member: Peer{"world-1", "id-world-1"}})
+			s.seen.Budget = 3
+		}, expect{kind: StepWait, reason: ReasonJointChange}},
+		{"Change on its way", "so does a leader that does not send the field", whole(3), func(s *scene) {
+			s.changes(Change{})
+			s.seen.Budget = 3
+		}, expect{kind: StepWait, reason: ReasonJointChange}},
+		{"Change on its way", "a replacement that waits blocks nothing", whole(3), func(s *scene) {
+			upgrade(s)
+			s.changes(Change{Kind: "replace", State: ChangeWaiting, Member: Peer{"world-1", "id-world-1"}, Successor: Peer{"world-1", "id-new"}})
+		}, expect{kind: StepWriteRecord, also: operation(OperationRestart, "world-2", "")}},
+		{"Change on its way", "a voter with a second one on its way is not the only one", whole(1), func(s *scene) {
+			s.adopted()
+			upgrade(s)
+			s.member("world-0", func(m *Member) {
+				m.Server.Leads, m.Server.Leader = false, ""
+				m.Server.Incoming = s.peers("world-0", "world-1")
+			})
+		}, expect{kind: StepWait, reason: ReasonMajorityLost, decide: true}},
+		{"Change on its way", "the set of a next voter comes back", whole(3), func(s *scene) {
+			s.joined("world-3", 3)
+			s.seen.Record.NextMember = 4
+			s.member("world-3", func(m *Member) { m.Set, m.Pod, m.Server = nil, nil, nil })
+			s.changes(Change{Kind: "replace", State: ChangeJoint, Member: Peer{"world-1", "id-world-1"}, Successor: Peer{"world-3", "id-world-3"}})
+			s.seen.Members["world-0"].Server.Incoming = s.peers("world-0", "world-2", "world-3")
+		}, expect{kind: StepApplySet, member: "world-3"}},
 		{"Contradiction", "the members change", whole(3), func(s *scene) {
 			upgrade(s)
 			s.seen.Members["world-0"].Server.Incoming = s.peers("world-0", "world-1")
+			s.seen.Budget = 3
 		}, expect{kind: StepWait, reason: ReasonJointChange}},
 	}
 	for _, row := range rows {

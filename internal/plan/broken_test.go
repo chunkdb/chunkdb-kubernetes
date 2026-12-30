@@ -300,7 +300,7 @@ var faults = []planted{
 	{"gives a vote although too few voters are healthy", "quorum", func(want Desired, seen Observed) Decision {
 		d := Next(want, seen)
 		p := &planner{want: want, seen: seen, rec: seen.Record}
-		if p.view = p.lead(); d.Reason != ReasonQuorumAtRisk || p.view == nil || p.view.joint || p.canGrow() {
+		if p.view = p.lead(); d.Reason != ReasonQuorumAtRisk || p.view == nil || len(p.view.changes) > 0 || p.canGrow() {
 			return d
 		}
 		for _, name := range sorted(p.view.learn) {
@@ -311,6 +311,27 @@ var faults = []planted{
 		}
 		return d
 	}, func(w *world) { w.slow = 40 }},
+	{"does not see a change on its way", "changing", func(want Desired, seen Observed) Decision {
+		return Next(want, change(seen, func(_ string, m *Member) {
+			if m.Server != nil {
+				s := *m.Server
+				s.Changes, s.Incoming = nil, nil
+				m.Server = &s
+			}
+		}))
+	}, nil},
+	{"waits for ever for a leader that nobody stops", "progress", func(want Desired, seen Observed) Decision {
+		d := Next(want, seen)
+		if d.Step.Kind == StepTransfer && seen.Members[d.Step.Member].Pod != nil && seen.Members[d.Step.Member].Pod.Deleting {
+			d.Step, d.Stalled = Step{Kind: StepWait}, true
+		}
+		return d
+	}, func(w *world) { w.want.Members, w.trap = 3, true }},
+	{"does not say that a node is away", "told", func(want Desired, seen Observed) Decision {
+		d := Next(want, seen)
+		d.Warnings, d.Stalled = nil, false
+		return d
+	}, nil},
 	{"counts a pod that is being deleted", "quorum", func(want Desired, seen Observed) Decision {
 		op := seen.Record.Operation
 		return Next(want, change(seen, func(name string, m *Member) {

@@ -483,6 +483,58 @@ func (w *world) found(p *proc) {
 	p.leads, p.leader, p.conn = true, p.name, map[string]contact{}
 }
 
+// changes lists what pending_changes has: a joint change that is committed,
+// the first entries that are not, and the replacements that wait.
+func (d *disk) changes() []Change {
+	out := []Change{}
+	if c := d.commit.cfg; len(c.incoming) > 0 {
+		out = append(out, between(c, c, ChangeJoint))
+	}
+	var after []*entry
+	for e := d.last; e.at() > d.commit.at(); e = e.prev {
+		after = append(after, e)
+	}
+	slices.Reverse(after)
+	for _, e := range after {
+		if e.cfg != e.prev.cfg && len(e.prev.cfg.incoming) == 0 {
+			out = append(out, between(e.prev.cfg, e.cfg, ChangeProposed))
+		}
+	}
+	for _, p := range d.last.cfg.learners {
+		for _, old := range d.last.cfg.voters {
+			if d.last.cfg.replaces[p.Identity] == old.Identity && d.commit.cfg.lists(p.Identity) && len(d.last.cfg.incoming) == 0 {
+				out = append(out, Change{Kind: "replace", State: ChangeWaiting, Member: old, Successor: p})
+			}
+		}
+	}
+	return out
+}
+
+func between(before, after *config, state ChangeState) Change {
+	c := Change{State: state, From: before.index}
+	old, next := before.voters, after.incoming
+	if len(next) == 0 {
+		old, next = before.learners, after.learners
+	}
+	for _, p := range old {
+		if !slices.Contains(next, p) {
+			c.Kind, c.Member = "remove", p
+		}
+	}
+	for _, p := range next {
+		switch {
+		case slices.Contains(old, p):
+		case c.Kind == "remove":
+			c.Kind, c.Successor = "replace", p
+		case len(after.incoming) == 0:
+			c.Kind, c.Member = "join", p
+		default:
+			c.Kind, c.Member = "add", p
+		}
+	}
+	return c
+}
+
 // answer is the reply to SHOW REPLICATION GROUP.
 func (p *proc) answer() *Server {
 	d, image := p.disk, images[p.pod.template.Image]
@@ -507,6 +559,7 @@ func (p *proc) answer() *Server {
 	s.Configuration, s.LogVersion = cfg.index, d.commit.version
 	s.Voters, s.Incoming, s.Learners = cfg.voters, cfg.incoming, cfg.learners
 	if p.leads {
+		s.Changes = d.changes()
 		for _, peer := range cfg.everyone() {
 			if c, ok := p.conn[peer.Identity]; ok {
 				s.Progress = append(s.Progress, Progress{Name: peer.Name, Identity: peer.Identity, Connected: c.ok, Matched: c.matched, Lag: c.lag})
@@ -546,7 +599,10 @@ func (w *world) statement(s Step) error {
 		return nil
 	}
 	cfg := l.disk.last.cfg
-	if !w.steady(l) || cfg.index != s.Configuration {
+	if !w.steady(l) {
+		return fmt.Errorf("membership_pending")
+	}
+	if cfg.index != s.Configuration {
 		return fmt.Errorf("configuration_changed")
 	}
 	find := func(peers []Peer, name string) (Peer, bool) {

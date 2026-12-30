@@ -6,6 +6,7 @@ import (
 	"runtime"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"testing"
 )
 
@@ -22,8 +23,8 @@ const rounds = 500
 const patient = 60
 
 // play runs one history: a wild part, and a calm part in which the group must
-// reach the wanted state.
-func play(seed uint64, next func(Desired, Observed) Decision, shape func(*world)) *world {
+// reach the wanted state. It ends early when enough is set.
+func play(seed uint64, next func(Desired, Observed) Decision, shape func(*world), enough *atomic.Bool) *world {
 	w := newWorld(seed, next)
 	if shape != nil {
 		shape(w)
@@ -36,15 +37,24 @@ func play(seed uint64, next func(Desired, Observed) Decision, shape func(*world)
 		for range w.rnd.IntN(4) {
 			w.operator(false)
 		}
-		if len(w.violations) > 0 {
+		if len(w.violations) > 0 || enough.Load() {
 			return w
 		}
 	}
 	w.log("---- the failures stop ----")
+	// Some nodes never come back. People then ask for replacements.
+	w.ruins = w.chance(40)
 	for n := range w.nodes {
-		w.nodes[n] = nodeUp
+		if !w.ruins || w.chance(40) {
+			w.nodes[n] = nodeUp
+		}
 	}
-	for len(w.nodes) < 14 {
+	if l := w.leader(); l != nil && !l.pod.foreign && (w.trap || w.ruins && w.chance(20)) {
+		w.log("the kubelet of the leader %s dies, and its pod is deleted", l.name)
+		w.nodes[l.pod.node], w.ruins = nodeSilent, true
+		w.stop(l.pod)
+	}
+	for len(w.nodes) < 20 {
 		w.nodes = append(w.nodes, nodeUp)
 	}
 	clear(w.deaf)
@@ -71,7 +81,7 @@ func play(seed uint64, next func(Desired, Observed) Decision, shape func(*world)
 		if same > patient {
 			break
 		}
-		if len(w.violations) > 0 || w.reached() {
+		if len(w.violations) > 0 || w.reached() || enough.Load() {
 			return w
 		}
 		if w.last.Step.Kind == StepNone {
@@ -79,11 +89,14 @@ func play(seed uint64, next func(Desired, Observed) Decision, shape func(*world)
 			return w
 		}
 	}
-	switch why := w.hopeless(); {
-	case why == "":
+	// Whatever does not end in the wanted state has told a person.
+	why := w.hopeless()
+	told := w.last.NeedsDecision || w.last.Stalled || len(w.last.Warnings) > 0
+	switch {
+	case why == "" || w.last.Step.Kind.acts() && !w.last.Stalled:
 		w.describe()
-		w.fail("progress", "still at %s %s (%s) after the last failure: %s", w.last.Step.Kind, w.last.Reason, w.last.Message, w.missing())
-	case !w.last.NeedsDecision && !w.last.Stalled && !w.obscure():
+		w.fail("progress", "still at %s %s (%s) after the last failure: %s; %s", w.last.Step.Kind, w.last.Reason, w.last.Message, w.missing(), why)
+	case !told:
 		w.describe()
 		w.fail("told", "%s, but the planner says %s (%s)", why, w.last.Reason, w.last.Message)
 	}
@@ -132,6 +145,11 @@ func (w *world) hopeless() string {
 		return "a wiped founder made another group"
 	}
 	cfg := w.config()
+	if w.ruins {
+		if why := w.ruined(cfg); why != "" {
+			return why
+		}
+	}
 	if cfg == nil {
 		if b := w.rec.Bootstrap; b != nil && b.Mode != BootstrapAdopt {
 			c := w.claims[b.Founder]
@@ -160,24 +178,40 @@ func (w *world) hopeless() string {
 	return ""
 }
 
-// obscure is true if the planner cannot know that the group is lost: it says
-// who is silent, or the servers do not show a change that is on its way.
-func (w *world) obscure() bool {
-	if w.last.Reason != ReasonNoLeader {
-		return false
+// ruined says what the broken nodes make impossible.
+func (w *world) ruined(cfg *config) string {
+	works := func(name string) bool {
+		p := w.pods[name]
+		return p != nil && p.node >= 0 && (w.nodes[p.node] == nodeUp || w.talks(p.node) && p.proc != nil && !p.deleting)
 	}
-	for _, name := range w.facts().voters {
-		if !w.answers(w.pods[name]) {
-			return true
+	if b := w.rec.Bootstrap; cfg == nil && b != nil && !works(b.Founder) {
+		return "the founder is on a broken node"
+	}
+	if w.rec.GroupID == "" && w.rec.Bootstrap == nil {
+		return "objects of an earlier group are on a broken node"
+	}
+	for _, name := range sorted(w.pods) {
+		if p := w.pods[name]; p.proc != nil && p.disk().group == "" && p.deleting && w.nodes[p.node] == nodeSilent {
+			return "nobody can stop the empty server of " + name
 		}
 	}
-	return w.acked != nil && w.config() != w.acked.cfg
+	if cfg != nil && !cfg.quorum(func(p Peer) bool {
+		pod := w.pods[p.Name]
+		if c := w.claims[p.Name]; c != nil && c.Deleting && pod != nil && pod.proc == nil {
+			return false
+		}
+		return works(p.Name) && w.disks[pod.claim] != nil && w.disks[pod.claim].id == p.Identity
+	}) {
+		return "too few voters have their data and a node that works"
+	}
+	return ""
 }
 
 func forSeeds(from, n uint64, next func(Desired, Observed) Decision, shape func(*world), done func(uint64, *world) bool) {
 	var wg sync.WaitGroup
 	var mu sync.Mutex
-	seed, stop := from, false
+	var stop atomic.Bool
+	seed := from
 	for range runtime.GOMAXPROCS(0) {
 		wg.Add(1)
 		go func() {
@@ -186,14 +220,16 @@ func forSeeds(from, n uint64, next func(Desired, Observed) Decision, shape func(
 				mu.Lock()
 				mine := seed
 				seed++
-				if stop || mine >= from+n {
+				if stop.Load() || mine >= from+n {
 					mu.Unlock()
 					return
 				}
 				mu.Unlock()
-				w := play(mine, next, shape)
+				w := play(mine, next, shape, &stop)
 				mu.Lock()
-				stop = done(mine, w) || stop
+				if !stop.Load() && done(mine, w) {
+					stop.Store(true)
+				}
 				mu.Unlock()
 			}
 		}()
@@ -203,7 +239,7 @@ func forSeeds(from, n uint64, next func(Desired, Observed) Decision, shape func(
 
 func TestModel(t *testing.T) {
 	if *oneSeed != 0 {
-		w := play(*oneSeed, Next, nil)
+		w := play(*oneSeed, Next, nil, new(atomic.Bool))
 		t.Log("\n" + w.dump())
 		for _, v := range w.violations {
 			t.Errorf("%s: %s", v.check, v.text)
@@ -251,7 +287,7 @@ func TestNonsense(t *testing.T) {
 	var before *world
 	kinds := map[StepKind]int{}
 	for seed := uint64(1); seed <= 15; seed++ {
-		w := play(seed, Next, nil)
+		w := play(seed, Next, nil, new(atomic.Bool))
 		if before == nil {
 			before = w
 			continue

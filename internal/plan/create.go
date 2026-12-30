@@ -118,7 +118,7 @@ func (p *planner) found() Decision {
 	if p.lost(b.Founder) {
 		// It may have made the group before, so the others are asked first.
 		return p.search(b, decide(ReasonFounderLost, "the volume of the founder %s is gone, and nobody else knows a group; "+
-			"use another name or delete these claims: %s", b.Founder, list(p.held())))
+			"use another name or delete these claims: %s", b.Founder, list(p.owners())))
 	}
 	if d, ok := p.trim(b); ok {
 		return d
@@ -224,8 +224,8 @@ func (p *planner) restore(b Bootstrap) Decision {
 	return act(Step{Kind: StepRunRestore, Member: b.Founder, UID: m.Claim.UID}, "restore the backup on %s", b.Founder)
 }
 
-// held lists the members whose claims exist.
-func (p *planner) held() []string {
+// owners lists the members whose claims exist.
+func (p *planner) owners() []string {
 	var out []string
 	for _, name := range p.names {
 		if p.seen.Members[name].Claim != nil {

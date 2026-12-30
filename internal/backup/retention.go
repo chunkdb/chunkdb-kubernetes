@@ -1,6 +1,7 @@
 package backup
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -51,8 +52,8 @@ func pairs(objects []store.Object) (complete []position, alone map[string]store.
 // Each deleted backup is read first: the store must hold a sound record of this program for it.
 // The record goes before the data, so an interruption leaves an incomplete backup and not a broken one.
 //
-// A standalone server has only its clock to order backups. One that is dated after made comes from a time when this clock was ahead.
-// It says nothing about its age, so it neither counts nor goes. People have to decide.
+// A standalone server has only its clock to order backups. One that is dated after made is from a faster run at the same time,
+// or its date is in the future because the clock was ahead. It neither counts nor goes.
 func (j *Job) prune(ctx context.Context, made Record, began time.Time) error {
 	objects, err := j.Store.List(ctx, made.Origin.folder())
 	if err != nil {
@@ -76,7 +77,9 @@ func (j *Job) prune(ctx context.Context, made Record, began time.Time) error {
 	sound := 0
 	for _, candidate := range candidates {
 		if made.Origin.Kind == KindServer && candidate.created.After(latest) {
-			j.Log("left alone: %s is dated after the new backup, so the clock was wrong; delete it if you do not need it", candidate.name)
+			if candidate.created.After(j.Now().Add(clockTolerance)) {
+				j.Log("left alone: %s has a date in the future, so a clock was wrong when it was made", candidate.name)
+			}
 			continue
 		}
 		if sound >= j.Retention.Keep && j.Retention.Days > 0 && candidate.created.After(young) {
@@ -113,38 +116,66 @@ func (j *Job) sweep(ctx context.Context, origin Origin) error {
 	if err != nil {
 		return err
 	}
+	var data, uploads []string
 	_, alone := pairs(objects)
 	for name, object := range alone {
-		if !object.Modified.Before(limit) {
-			continue
+		if object.Modified.Before(limit) {
+			data = append(data, name)
 		}
+	}
+	unfinished, err := j.Store.Unfinished(ctx, origin.folder())
+	if err != nil {
+		return err
+	}
+	for _, upload := range unfinished {
+		name, isData := strings.CutSuffix(upload.Key, dataEnding)
+		if !isData {
+			name = strings.TrimSuffix(upload.Key, recordEnding)
+		}
+		if _, ok := parseName(name); ok && upload.Modified.Before(limit) {
+			uploads = append(uploads, upload.Key)
+		}
+	}
+	if len(data)+len(uploads) == 0 {
+		return nil
+	}
+	// With another clock than that of the store, the files of a running job look old.
+	if err := j.askStoreClock(ctx, origin); err != nil {
+		return err
+	}
+	for _, name := range data {
 		if _, err := j.Store.Stat(ctx, name+recordEnding); !errors.Is(err, store.ErrNotFound) {
 			if err != nil {
 				return err
 			}
 			continue
 		}
-		if err := j.Store.Delete(ctx, object.Key); err != nil {
+		if err := j.Store.Delete(ctx, name+dataEnding); err != nil {
 			return err
 		}
 		j.Log("deleted the incomplete backup %s", name)
 	}
-	uploads, err := j.Store.Unfinished(ctx, origin.folder())
+	for _, key := range uploads {
+		if err := j.Store.Discard(ctx, key); err != nil {
+			return fmt.Errorf("unfinished upload: %w", err)
+		}
+		j.Log("deleted the unfinished upload of %s", key)
+	}
+	return nil
+}
+
+// askStoreClock compares the clock of the store by the time that it gives to a new object. The object is empty, so it also fits
+// into a full volume, and it has the name of a backup without a record, so a later sweep removes it if this run is killed.
+func (j *Job) askStoreClock(ctx context.Context, origin Origin) error {
+	from := j.Now()
+	key := newName(origin, from, random()) + dataEnding
+	defer j.takeBack(ctx, key)
+	if err := j.Store.Put(ctx, key, bytes.NewReader(nil), 0); err != nil {
+		return err
+	}
+	object, err := j.Store.Stat(ctx, key)
 	if err != nil {
 		return err
 	}
-	for _, upload := range uploads {
-		name, isData := strings.CutSuffix(upload.Key, dataEnding)
-		if !isData {
-			name = strings.TrimSuffix(upload.Key, recordEnding)
-		}
-		if _, ok := parseName(name); !ok || !upload.Modified.Before(limit) {
-			continue
-		}
-		if err := j.Store.Discard(ctx, upload.Key); err != nil {
-			return fmt.Errorf("unfinished upload: %w", err)
-		}
-		j.Log("deleted the unfinished upload of %s", upload.Key)
-	}
-	return nil
+	return sameClock("the store", object.Modified, from, j.Now())
 }

@@ -69,12 +69,15 @@ func (j *Job) Run(ctx context.Context) (Record, error) {
 // clockTolerance is what the clocks of the server, the store and this job can differ.
 const clockTolerance = 15 * time.Minute
 
+// errClock means that a clock is wrong, so nothing may be deleted.
+var errClock = errors.New("nothing is deleted")
+
 // sameClock compares a moment of another clock with the time in which it was, by this clock. Old backups are found by their time,
 // so with a wrong clock nobody knows which ones are old.
 func sameClock(whose string, moment, from, to time.Time) error {
 	if moment.Before(from.Add(-clockTolerance)) || moment.After(to.Add(clockTolerance)) {
-		return fmt.Errorf("the clock of %s says %s and the clock of this job %s, so nothing is deleted",
-			whose, moment.UTC().Format(time.RFC3339), to.UTC().Format(time.RFC3339))
+		return fmt.Errorf("the clock of %s says %s and the clock of this job %s, so %w",
+			whose, moment.UTC().Format(time.RFC3339), to.UTC().Format(time.RFC3339), errClock)
 	}
 	return nil
 }
@@ -115,7 +118,9 @@ func (j *Job) backUp(ctx context.Context) (made Record, began time.Time, doubt, 
 		return fail(fmt.Errorf("staging: %w", err))
 	}
 	if doubt = sameClock("the server", record.CreatedAt, began, staged); doubt == nil {
-		if err := j.sweep(ctx, record.Origin); err != nil {
+		if err := j.sweep(ctx, record.Origin); errors.Is(err, errClock) {
+			doubt = err
+		} else if err != nil {
 			// Remains only take space.
 			j.Log("remains of interrupted backups stay: %v", err)
 		}
@@ -159,20 +164,24 @@ func describe(file *os.File, streamed Streamed, checked Checked) (Record, error)
 	if _, err := file.Seek(0, io.SeekStart); err != nil {
 		return Record{}, err
 	}
-	var random [8]byte
-	_, _ = rand.Read(random[:])
 	return Record{
-		Format: recordFormat, Name: newName(origin, checked.CreatedAt, hex.EncodeToString(random[:])),
+		Format: recordFormat, Name: newName(origin, checked.CreatedAt, random()),
 		SizeBytes: size, SHA256: hex.EncodeToString(digest.Sum(nil)),
 		CreatedAt: checked.CreatedAt, Origin: origin, Tables: checked.Tables,
 	}, nil
+}
+
+func random() string {
+	var bits [8]byte
+	_, _ = rand.Read(bits[:])
+	return hex.EncodeToString(bits[:])
 }
 
 // publish uploads the data, then the record, and at the end reads both back.
 func (j *Job) publish(ctx context.Context, record Record, file *os.File) error {
 	uploadErr := j.Store.Put(ctx, record.DataKey(), file, record.SizeBytes)
 	if errors.Is(uploadErr, store.ErrNotDurable) {
-		j.takeBack(ctx, record.Name, record.DataKey())
+		j.takeBack(ctx, record.DataKey())
 		return fmt.Errorf("upload: %w", uploadErr)
 	}
 	// If only the answer was lost, the object is there. It appears whole or not at all, and no other run uses its name.
@@ -181,7 +190,7 @@ func (j *Job) publish(ctx context.Context, record Record, file *os.File) error {
 		err = fmt.Errorf("the store has %d bytes instead of %d", found.Size, record.SizeBytes)
 	}
 	if err != nil {
-		j.takeBack(ctx, record.Name, record.DataKey())
+		j.takeBack(ctx, record.DataKey())
 		return fmt.Errorf("upload: %w", errors.Join(uploadErr, err))
 	}
 
@@ -193,7 +202,7 @@ func (j *Job) publish(ctx context.Context, record Record, file *os.File) error {
 	uploadErr = j.Store.Put(ctx, record.Name+recordEnding, bytes.NewReader(data), int64(len(data)))
 	if errors.Is(uploadErr, store.ErrNotDurable) {
 		// The record goes first, so that no data is missing in a backup that looks complete.
-		j.takeBack(ctx, record.Name, record.Name+recordEnding, record.DataKey())
+		j.takeBack(ctx, record.Name+recordEnding, record.DataKey())
 		return fmt.Errorf("upload: %w", uploadErr)
 	}
 	// From here on the data stays, because the record may be there. A later run removes it if it is not.
@@ -208,12 +217,12 @@ func (j *Job) publish(ctx context.Context, record Record, file *os.File) error {
 }
 
 // takeBack removes objects of this run in their order. It also works after the end of ctx.
-func (j *Job) takeBack(ctx context.Context, name string, keys ...string) {
+func (j *Job) takeBack(ctx context.Context, keys ...string) {
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
 	defer cancel()
 	for _, key := range keys {
 		if err := errors.Join(j.Store.Delete(ctx, key), j.Store.Discard(ctx, key)); err != nil {
-			j.Log("%s of the failed backup %s stays: %v", key, name, err)
+			j.Log("%s stays: %v", key, err)
 			return
 		}
 	}

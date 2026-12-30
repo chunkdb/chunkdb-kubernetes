@@ -75,13 +75,13 @@ server-5d0c1f6c2f9e4b0f9f5a7f3f0a1b2c3d/20261230T030000Z-9f3a2b1c8d7e6f50.json
 - A copy of a volume has the same ID as the original. If you run both, give each its own bucket, prefix or claim.
 - Backups hold all data and the password verifiers of all users, and they are not encrypted by the job. Limit who can read them.
 
-The job deletes old backups only after it has stored a new one. If the clocks of the server, the job and the store differ by more than 15 minutes, it deletes nothing and fails with exit code 3. It never deletes the newest one, does not count incomplete ones, and leaves files alone that it did not write. It removes what an interrupted job left behind once that is older than `backup.timeoutSeconds` and one hour.
+The job deletes old backups only after it has stored a new one. If the clocks of the server, the job and the store differ by more than 15 minutes, it deletes nothing and fails with exit code 3. On a volume claim the time of a file is usually the clock of the node on which the job runs, so there the job can compare only the server with itself. It never deletes the newest one, does not count incomplete ones, and leaves files alone that it did not write. It removes what an interrupted job left behind once that is older than `backup.timeoutSeconds` and one hour.
 
-The time in a name is the clock of the server. If that clock was ahead for a while, later backups have an earlier time in their names. The job then neither counts nor deletes the backups with the later time, and its log names them. Delete them yourself once you have enough newer ones. `backup.retention.days` trusts the clocks, `backup.retention.keep` only counts, so keep at least a few backups by number.
+The time in a name is the clock of the server. If that clock was ahead for a while, later backups have an earlier time in their names. While such a time is in the future, the job neither counts nor deletes that backup, and its log names it. You can delete it yourself once the job has made as many backups after the correction as you want to keep. `backup.retention.days` trusts the clocks, `backup.retention.keep` only counts, so keep at least a few backups by number.
 
 ## Restore
 
-1. Choose the newest backup that has both files, and download the `.ckst` file. Compare the time in the names with the time at which the store got the files. If they do not agree, the clock of the server was wrong, and the time of the store counts.
+1. Choose the newest backup that has both files, and download the `.ckst` file. Compare the time in the names with the time at which the store got the files. If they do not agree, a clock was wrong. In a bucket the time of the store counts. On a volume claim it can be just as wrong, so look at the data after the restore.
 2. Compare the output of `sha256sum` with `sha256` in the `.json` file.
 3. Restore it with the `chunkdb_restore` of your server version, as [Back up and restore data](https://github.com/chunkdb/chunkdb/blob/main/docs/BACKUP.md#2-verify-and-restore) describes.
 

@@ -477,6 +477,73 @@ func TestRetryAfterAKill(t *testing.T) {
 	}
 }
 
+// The faster of two runs has the newest backup. The slower one keeps it and says nothing about it.
+func TestTheSlowerOfTwoRuns(t *testing.T) {
+	slow, fast := newBench(t), newBench(t)
+	fast.store, fast.Store = slow.store, slow.store
+	var other Record
+	slow.store.before = func(operation, key string) error {
+		if operation == "put" && strings.HasSuffix(key, ".ckst") {
+			slow.store.before = nil
+			fast.at(start.Add(30 * time.Minute))
+			other = fast.run(t)
+			slow.store.now = start.Add(40 * time.Minute)
+		}
+		return nil
+	}
+	record := slow.run(t)
+	slow.wantComplete(t, record.Name, other.Name)
+	if log := slow.log.String(); strings.Contains(log, other.Name) {
+		t.Errorf("the log speaks about the backup of the other run:\n%s", log)
+	}
+}
+
+// The server and the job are a year ahead, so the data of a running job looks old. Only the store knows better.
+func TestSweepAsksTheClockOfTheStore(t *testing.T) {
+	b := newBench(t)
+	living := "server-" + directory + "/20261230T030000Z-0123456789abcdef.ckst"
+	uploading := "server-" + directory + "/20261230T030000Z-fedcba9876543210.ckst"
+	b.store.add(living, []byte("x"), start)
+	b.store.uploads[uploading] = store.Object{Key: uploading, Modified: start}
+	ahead := start.AddDate(1, 0, 0)
+	b.Now, b.checked.CreatedAt = func() time.Time { return ahead }, ahead
+	record, err := b.Run(t.Context())
+	if !errors.Is(err, ErrRetention) || !strings.Contains(err.Error(), "the clock of the store") {
+		t.Errorf("no reason: %v", err)
+	}
+	if want := []string{living, record.Name + ".ckst", record.Name + ".json"}; !slices.Equal(b.store.keys(), want) || len(b.store.uploads) != 1 {
+		t.Errorf("objects %q, uploads %v", b.store.keys(), b.store.uploads)
+	}
+}
+
+// A record that is not durable goes before its data. If it cannot go, the data stays with it.
+func TestTheRecordGoesFirst(t *testing.T) {
+	for _, refused := range []bool{false, true} {
+		b := newBench(t)
+		b.store.after = on("put", ".json", store.ErrNotDurable)
+		var order []string
+		b.store.before = func(operation, key string) error {
+			if operation == "delete" {
+				order = append(order, filepath.Ext(key))
+				if refused {
+					return errStore
+				}
+			}
+			return nil
+		}
+		if _, err := b.Run(t.Context()); !errors.Is(err, store.ErrNotDurable) {
+			t.Error(err)
+		}
+		want, left := []string{".json", ".ckst"}, 0
+		if refused {
+			want, left = []string{".json"}, 2
+		}
+		if !slices.Equal(order, want) || len(b.store.keys()) != left {
+			t.Errorf("refused %t: deleted in the order %q, left %q", refused, order, b.store.keys())
+		}
+	}
+}
+
 func TestTwoRunsAtOnce(t *testing.T) {
 	first, second := newBench(t), newBench(t)
 	second.store, second.Store = first.store, first.store
@@ -672,7 +739,7 @@ func TestRetentionAfterAClockThatWasAhead(t *testing.T) {
 		right = append(right, b.run(t).Name)
 		b.wantComplete(t, append(slices.Clone(ahead), right[max(0, i-1):]...)...)
 	}
-	if !strings.Contains(b.log.String(), "is dated after the new backup") {
+	if !strings.Contains(b.log.String(), "has a date in the future") {
 		t.Errorf("the log gives no reason:\n%s", b.log.String())
 	}
 }

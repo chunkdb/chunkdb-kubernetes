@@ -41,7 +41,13 @@ func TestMain(m *testing.M) {
 		os.Exit(m.Run())
 	}
 	request := call{Args: os.Args[1:]}
-	if slices.Contains(request.Args, "-") {
+	if i := slices.Index(request.Args, "--patch-file"); i >= 0 {
+		patch, err := os.ReadFile(request.Args[i+1])
+		if err != nil {
+			panic(err)
+		}
+		request.Stdin = string(patch)
+	} else if slices.Contains(request.Args, "-") {
 		stdin, err := io.ReadAll(os.Stdin)
 		if err != nil {
 			panic(err)
@@ -71,6 +77,8 @@ type pod struct {
 	running   bool
 	ready     bool
 	connected bool // the group counts on the member
+	waiting   bool // the server looks for its group
+	joins     bool // the server knows no users yet
 	starts    int  // reads until a new pod is ready, or 0 if it does not start on its own
 }
 
@@ -193,6 +201,9 @@ func (g *group) answer(request call, line string) answer {
 		}
 		return answer{Out: fmt.Sprintf("%d|%s|%s|%s|", pod.uid, map[bool]string{true: "True", false: "False"}[pod.ready],
 			pod.revision, text(pod.running, "2026-01-01T00:00:00Z"))}
+	case args[0] == "exec" && strings.Contains(line, "chunkdb-healthcheck started"):
+		pod := g.pods[number(args[1])]
+		return answer{Out: "the server has not started: phase " + map[bool]string{true: "waiting", false: "serving"}[pod.waiting] + "\n"}
 	case args[0] == "exec":
 		return g.metrics(request, number(args[slices.Index(args, "-c")-1]))
 	case args[0] == "create" && args[1] == "--raw" && strings.HasSuffix(args[2], "/eviction"),
@@ -225,7 +236,7 @@ func (g *group) answer(request call, line string) answer {
 }
 
 func (g *group) metrics(request call, at int) answer {
-	if g.refuse || (g.secret != "" && request.Stdin != g.secret) {
+	if g.refuse || g.pods[at].joins || (g.secret != "" && request.Stdin != g.secret) {
 		return answer{Out: "chunkdb_up 0\nfailure level=ERROR error=\"AUTH_FAILED\"\n"}
 	}
 	pod := g.pods[at]
@@ -253,36 +264,42 @@ func (g *group) metrics(request call, at int) answer {
 	return answer{Out: out.String()}
 }
 
+// environment makes the handler the kubectl of a script. Its sleep takes no time.
+func environment(t *testing.T, handle func(call) answer) []string {
+	t.Helper()
+	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		var received call
+		if err := json.NewDecoder(request.Body).Decode(&received); err != nil {
+			t.Error(err)
+		}
+		if err := json.NewEncoder(writer).Encode(handle(received)); err != nil {
+			t.Error(err)
+		}
+	}))
+	t.Cleanup(server.Close)
+	tools := t.TempDir()
+	self, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(self, filepath.Join(tools, "kubectl")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(tools, "sleep"), []byte("#!/bin/sh\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	return append(os.Environ(), "PATH="+tools+string(os.PathListSeparator)+os.Getenv("PATH"), stubVariable+"="+server.URL,
+		// The race detector waits for a second at each exit otherwise.
+		"GORACE=atexit_sleep_ms=0")
+}
+
 // run starts the script and returns what it printed and whether it succeeded.
 func (g *group) run(timeout string, args ...string) (string, bool) {
 	g.t.Helper()
 	g.removed = nil
-	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
-		var received call
-		if err := json.NewDecoder(request.Body).Decode(&received); err != nil {
-			g.t.Error(err)
-		}
-		if err := json.NewEncoder(writer).Encode(g.handle(received)); err != nil {
-			g.t.Error(err)
-		}
-	}))
-	defer server.Close()
-	tools := g.t.TempDir()
-	self, err := os.Executable()
-	if err != nil {
-		g.t.Fatal(err)
-	}
-	if err := os.Symlink(self, filepath.Join(tools, "kubectl")); err != nil {
-		g.t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(tools, "sleep"), []byte("#!/bin/sh\n"), 0o755); err != nil {
-		g.t.Fatal(err)
-	}
 	script := filepath.Join("..", "..", "scripts", "restart-group.sh")
 	command := exec.CommandContext(g.t.Context(), "bash", append(append([]string{script, "--timeout", timeout}, args...), "maps", "g")...)
-	command.Env = append(os.Environ(), "PATH="+tools+string(os.PathListSeparator)+os.Getenv("PATH"), stubVariable+"="+server.URL,
-		// The race detector waits for a second at each exit otherwise.
-		"GORACE=atexit_sleep_ms=0")
+	command.Env = environment(g.t, g.handle)
 	output, err := command.CombinedOutput()
 	return string(output), err == nil
 }
@@ -423,6 +440,54 @@ func TestRepairsPodsThatDoNotRun(t *testing.T) {
 	g.expect("g-0 g-2 g-1")
 }
 
+// The first members run with a wrong certificate and never find each other.
+func TestRepairsServersWithoutAGroup(t *testing.T) {
+	g := newGroup(t, 3)
+	for _, pod := range g.pods {
+		pod.ready, pod.connected, pod.waiting = false, false, true
+	}
+	g.expect("g-2 g-1 g-0")
+
+	// Members without a leader are another matter: somebody has to look.
+	g = newGroup(t, 3)
+	for _, pod := range g.pods {
+		pod.ready, pod.connected = false, false
+	}
+	g.expectFailure("", "no member leads with a majority")
+}
+
+func TestAnotherUpgradeMeanwhile(t *testing.T) {
+	g := newGroup(t, 3)
+	g.fault = func(int, string) (bool, bool) {
+		if len(g.removed) == 2 {
+			g.target = "newest"
+		}
+		return false, false
+	}
+	// The model gives the second pod the old target or the new one, but at the end all have the new one.
+	output, ok := g.run("60")
+	if !ok {
+		t.Fatal(output)
+	}
+	for number, pod := range g.pods {
+		if pod.revision != "newest" || !pod.ready {
+			t.Errorf("g-%d is %+v:\n%s", number, *pod, output)
+		}
+	}
+
+	// Nothing has to restart any more after the way back.
+	g = newGroup(t, 3)
+	g.fault = func(int, string) (bool, bool) {
+		if len(g.removed) == 1 {
+			g.target = "old"
+		}
+		return false, false
+	}
+	if output, ok := g.run("60"); !ok || strings.Join(g.removed, " ") != "g-2 g-2" {
+		t.Errorf("restarted %v, want g-2 twice:\n%s", g.removed, output)
+	}
+}
+
 // A wrong login of the readiness check makes all members not ready, while the group counts on each of them.
 func TestRepairsMembersThatAreOnlyNotReady(t *testing.T) {
 	g := newGroup(t, 3)
@@ -461,6 +526,13 @@ func TestLogin(t *testing.T) {
 		return false, false
 	}
 	g.expect("g-2 g-1 g-0", "--user", "monitor", "--password-file", file)
+}
+
+// A server that joins knows no users, and the others still take the login.
+func TestLoginBesideAJoiningServer(t *testing.T) {
+	g := newGroup(t, 3)
+	g.pods[0].ready, g.pods[0].connected, g.pods[0].joins = false, false, true
+	g.expect("g-0 g-2 g-1")
 }
 
 func TestUsage(t *testing.T) {

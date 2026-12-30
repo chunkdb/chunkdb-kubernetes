@@ -45,8 +45,8 @@ group:
   # The ID of the group, which SHOW REPLICATION GROUP prints as group_id. Set it once the group runs. Then no server can create another group,
   # also if all volumes are lost.
   id: ""
-  # Set it to true for one upgrade to correct a wrong ID.
-  changeID: false
+  # To correct a wrong ID, set id to the right one and this to the wrong one.
+  replacesID: ""
   # The secret that admits a server to the group. Without existingSecret the first install makes a Secret with a random one.
   # Set it, and auth.existingSecret, if a tool renders the chart without access to the cluster. The chart refuses a group otherwise.
   peerSecret:

@@ -80,7 +80,7 @@
         "enabled": {"type": "boolean"},
         "members": {"description": "An even number tolerates no more failures than the odd one below it.", "enum": [3, 5, 7]},
         "id": {"type": "string", "pattern": "^([0-9a-f]{32})?$"},
-        "changeID": {"type": "boolean"},
+        "replacesID": {"type": "string", "pattern": "^([0-9a-f]{32})?$"},
         "peerSecret": {
           "type": "object",
           "additionalProperties": false,

@@ -252,7 +252,7 @@ script_refuses "does not know the ID" --all
 wrong=${group//[0-9a-f]/a}
 helm upgrade "$release" charts/chunkdb "${chart[@]}" --set group.id="$wrong"
 script_refuses "but the ID of the group is $group" --all
-helm upgrade "$release" charts/chunkdb "${chart[@]}" --set group.changeID=true
+helm upgrade "$release" charts/chunkdb "${chart[@]}" --set group.replacesID="$wrong"
 scripts/restart-group.sh "$namespace" "$name"
 writes_go_on "a wrong ID"
 
@@ -271,11 +271,36 @@ awk '/^```sh$/ {block = ""; inside = 1; next} /^```$/ {if (inside && block ~ /ar
     sed "s/-n maps/-n $namespace/g" > "$work/rotation.sh"
 grep -q "arrived step2" "$work/rotation.sh" || fail "the guide has no commands for the peer secret"
 secret_before=$(kube get "secret/$name-peer" -o jsonpath='{.data.secret}')
-(cd "$work/rotation" && bash -euo pipefail "$work/rotation.sh")
+peer_secret() { kube get "secret/$name-peer" -o go-template='{{.data.secret | base64decode}}'; }
+# One member after another logs in to the others and takes their logins: while the pods still have different files, and when all have the same.
+last_peer_secret=$(peer_secret)
+new_logins() {
+    local now pod uid_before sent accepted
+    now=$(peer_secret)
+    # Pods can have the last value and this one at the same time, so each has to accept what the other sends.
+    for sent in "$(head -n 1 <<< "$now")|$last_peer_secret" "$(head -n 1 <<< "$last_peer_secret")|$now"; do
+        accepted=$(head -n 2 <<< "${sent#*|}")
+        grep -qxF -- "${sent%%|*}" <<< "$accepted" || fail "members with the last peer secret and the new one would lose each other"
+    done
+    last_peer_secret=$now
+    pod=$name-0
+    if [[ $(leader) == "$pod" ]]; then pod=$name-1; fi
+    uid_before=$(uid "pod/$pod")
+    kube delete pod "$pod" --wait=false
+    eventually 120 "a new pod $pod" replaced "pod/$pod" "$uid_before"
+    ready_members 3
+    eventually 60 "the logins of $pod with the new file" tolerates 1
+    writes_go_on "a login with the changed peer secret"
+}
+sed -i.plain "s/ && arrived \([a-z0-9]*\)/ \&\& new_logins \&\& arrived \1 \&\& new_logins/" "$work/rotation.sh"
+[[ $(grep -o new_logins "$work/rotation.sh" | wc -l) -eq 6 ]] || fail "the commands of the guide have other steps than this test"
+(
+    cd "$work/rotation"
+    # shellcheck disable=SC1091
+    source "$work/rotation.sh"
+)
 if [[ $(kube get "secret/$name-peer" -o jsonpath='{.data.secret}') == "$secret_before" ]]; then fail "the peer secret did not change"; fi
-# New connections between the members have to use the new one.
-scripts/restart-group.sh --all "$namespace" "$name"
-eventually 120 "the group tolerates one failure" tolerates 1
+[[ $(peer_secret | wc -l) -eq 1 ]] || fail "the old peer secret is still accepted"
 writes_go_on "a new peer secret"
 
 step "replace a lost volume with the steps of the guide"

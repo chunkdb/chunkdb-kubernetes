@@ -29,7 +29,7 @@ Then the servers still keep the group safe: they create no group beside another 
 {{- if $group.enabled -}}
 {{- /* A list from a cluster is never empty, also if it has no items. */ -}}
 {{- if and (not (and .Values.auth.existingSecret $group.peerSecret.existingSecret)) (not (lookup "apps/v1" "StatefulSet" .Release.Namespace "")) -}}
-{{- fail "The chart is rendered without access to the cluster, so each time it would make a new peer secret and a new password, and members with different secrets lose each other. Set group.peerSecret.existingSecret and auth.existingSecret to Secrets of yours." -}}
+{{- fail "The chart is rendered without access to the cluster, so each time it would make a new peer secret and a new password, and members with different secrets lose each other. Set group.peerSecret.existingSecret and auth.existingSecret to Secrets of yours. To look at the objects of the chart with access to the cluster, use --dry-run=server." -}}
 {{- end -}}
 {{- if not .Values.tls.enabled -}}
 {{- fail "group.enabled needs tls.enabled, because the members of a group talk to each other only over TLS" -}}
@@ -86,8 +86,8 @@ Then the servers still keep the group safe: they create no group beside another 
 {{- if and $id (not $group.id) -}}
 {{- fail (printf "group.id is %s and cannot go. Set it, for example with --reuse-values." $id) -}}
 {{- end -}}
-{{- if and $id (ne $id $group.id) (not $group.changeID) -}}
-{{- fail (printf "group.id is %s and cannot change. If it was wrong, correct it with group.changeID=true." $id) -}}
+{{- if and $id (ne $id $group.id) (ne $id $group.replacesID) -}}
+{{- fail (printf "group.id is %s and cannot change. If it was wrong, name it in group.replacesID." $id) -}}
 {{- end -}}
 {{- /* Members with different peer secrets lose each other, so another Secret has to begin with the present line and change after that. */ -}}
 {{- range $volume := $set.spec.template.spec.volumes -}}

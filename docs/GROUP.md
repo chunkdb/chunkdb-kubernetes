@@ -43,7 +43,7 @@ helm -n maps upgrade world charts/chunkdb --reuse-values --set group.id=<group_i
 scripts/restart-group.sh maps world-chunkdb
 ```
 
-The script compares the ID with that of the group before it restarts a healthy member. If you set a wrong one, correct it with `--set group.id=<right ID> --set group.changeID=true` and run the script again.
+The script compares the ID with that of the group before it restarts a healthy member. If you set a wrong one, correct it with `--set group.id=<right ID> --set group.replacesID=<wrong ID>` and run the script again.
 
 ## Connect
 
@@ -84,7 +84,15 @@ Do not use `helm rollback` for a group. It skips the checks of the chart and bri
 
 ### Repair a group whose pods do not start
 
-A wrong flag or image can keep one pod or all of them from starting. Correct the values with `helm upgrade` and run the script. It replaces a pod at once if its server does not run or if the leader has lost it, because the group does not count on such a member. All these pods can go together. A member that runs waits until the group can lose it. The claims stay, so no data is lost.
+A wrong flag or image can keep one pod or all of them from starting. Correct the values with `helm upgrade` and run the script. It replaces a pod that is not ready at once if its server does not run, still looks for its group, or is lost to the leader, because the group does not count on it. All these pods can go together. Every other member waits until the group can lose it. The claims stay, so no data is lost.
+
+A member whose pod is ready can lose the others too, for example with a wrong peer secret or behind a broken network. The script then waits and names `failures_tolerated`. Read the logs of the members and repair the cause first.
+
+If members run but none leads, for example because all of them restarted with a wrong certificate, the script stops with `no member leads with a majority`. Make sure of it in the logs of all members. The group takes no writes then, and a restart of all members loses nothing, because each acknowledged write is on the volumes of a majority. Correct the values with `helm upgrade`, and restart all pods together:
+
+```sh
+kubectl -n maps delete pod world-chunkdb-0 world-chunkdb-1 world-chunkdb-2
+```
 
 The same repairs pods that `kubectl scale` has added, after you have set `group.members` to their number.
 
@@ -140,17 +148,23 @@ A larger volume needs the steps for [one server](../README.md#restart-upgrade-an
 ```sh
 (umask 077 && openssl rand -hex 24 > admin.password)
 chunk-cli --uri chunks://admin@localhost:4242/ --tls-ca ca.crt --new-password-file admin.password "ALTER USER admin PASSWORD"
-kubectl -n maps patch secret world-chunkdb-admin --type merge \
-  -p "{\"data\":{\"password\":\"$(tr -d '\n' < admin.password | base64 | tr -d '\n')\"}}"
+(umask 077 && printf '{"data":{"password":"%s"}}' "$(tr -d '\n' < admin.password | base64 | tr -d '\n')" > patch.json)
+kubectl -n maps patch secret world-chunkdb-admin --type merge --patch-file patch.json
+rm patch.json
 ```
 
 **Peer secret.** Anybody who has it can add a server and read all data. Members send the first line of the file and accept the first two, so change it in three steps. Finish each step on all members before the next one, or they lose each other.
 
 ```sh
 umask 077
-kubectl -n maps get secret world-chunkdb-peer -o go-template='{{.data.secret | base64decode}}' | head -n 1 > old
+# The Secret of the chart has no newline at its end, so echo adds one.
+echo "$(kubectl -n maps get secret world-chunkdb-peer -o go-template='{{.data.secret | base64decode}}' | head -n 1)" > old
 openssl rand -base64 32 > new
-put() { kubectl -n maps patch secret world-chunkdb-peer --type merge -p "{\"data\":{\"secret\":\"$(base64 < "$1" | tr -d '\n')\"}}"; }
+put() {
+  if [ "$(grep -c . "$1")" -ne "$2" ]; then echo "$1 does not have $2 lines, so do not go on" >&2; return 1; fi
+  printf '{"data":{"secret":"%s"}}' "$(base64 < "$1" | tr -d '\n')" > patch.json
+  kubectl -n maps patch secret world-chunkdb-peer --type merge --patch-file patch.json
+}
 arrived() {
   want=$(openssl dgst -sha256 -r "$1" | cut -d ' ' -f 1)
   for n in 0 1 2; do
@@ -158,13 +172,13 @@ arrived() {
     echo "world-chunkdb-$n has it"
   done
 }
-cat old new > step1; put step1; arrived step1
-cat new old > step2; put step2; arrived step2
-put new; arrived new
-rm old new step1 step2
+cat old new > step1 && put step1 2 && arrived step1 &&
+  cat new old > step2 && put step2 2 && arrived step2 &&
+  put new 1 && arrived new &&
+  rm old new step1 step2 patch.json
 ```
 
-`arrived` compares the file in each pod with yours, so it also waits for a file that Kubernetes has not delivered yet. That can take two minutes. Go on only when all members have it. You can check the same on the servers: `peer_secret_digests` in `SHOW REPLICATION GROUP` has two digests on every member after the first step, the same two in the other order after the second, and only the new one after the third.
+The last commands are one chain, so nothing follows a step that failed. `arrived` compares the file in each pod with yours, so it also waits for a file that Kubernetes has not delivered yet. That can take two minutes. Go on only when all members have it. You can check the same on the servers: `peer_secret_digests` in `SHOW REPLICATION GROUP` has two digests on every member after the first step, the same two in the other order after the second, and only the new one after the third.
 
 A later `helm upgrade` keeps your change of a Secret that the chart made.
 

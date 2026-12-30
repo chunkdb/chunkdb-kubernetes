@@ -122,7 +122,7 @@ func TestGroupRefusedValues(t *testing.T) {
 			}
 		})
 	}
-	const without = "rendered without access to the cluster"
+	const without = "use --dry-run=server"
 	for _, values := range []string{groupValues, groupValues + "auth: {existingSecret: people}", groupValues + "  peerSecret: {existingSecret: peers}"} {
 		if _, stderr, err := helm(t, "chunkdb", values); err == nil || !strings.Contains(stderr, without) {
 			t.Errorf("error %v, want one with %q:\n%s", err, without, stderr)
@@ -285,8 +285,9 @@ func TestChecksInTheCluster(t *testing.T) {
 		"peer secret lost":             {without[secret](known, "-peer"), upgrade, groupValues + "  id: " + groupID, "-peer is missing"},
 		"peer secret lost, reinstall":  {without[secret](without[set](known, ""), "-peer"), install, groupValues, "-peer does not"},
 		"password lost, reinstall":     {without[secret](without[set](known, ""), "-admin"), install, groupValues, "-admin with its first password does not"},
-		"wrong ID corrected":           {known, upgrade, groupValues + "  id: " + strings.Repeat("a", 32) + "\n  changeID: true", ""},
-		"ID dropped with changeID":     {known, upgrade, groupValues + "  changeID: true", "cannot go"},
+		"wrong ID corrected":           {known, upgrade, groupValues + "  id: " + strings.Repeat("a", 32) + "\n  replacesID: " + groupID, ""},
+		"wrong ID, another one named":  {known, upgrade, groupValues + "  id: " + strings.Repeat("a", 32) + "\n  replacesID: " + strings.Repeat("b", 32), "group.id is " + groupID},
+		"ID dropped, but named":        {known, upgrade, groupValues + "  replacesID: " + groupID, "cannot go"},
 		"own peer secret, same":        {append(slices.Clone(known), peer(known, 0)), upgrade, moved, ""},
 		"own peer secret, second line": {append(slices.Clone(known), peer(known, 1)), upgrade, moved, ""},
 		"own peer secret, other value": {append(slices.Clone(known), peer(known, 2)), upgrade, moved, "has another peer secret than"},
@@ -355,8 +356,7 @@ func TestGroupNotes(t *testing.T) {
 	}
 	for kind, warned := range map[string]bool{"ClusterIP": false, "LoadBalancer": true, "NodePort": true} {
 		command := exec.CommandContext(t.Context(), path, "install", "world", filepath.Join("..", "..", "charts", "chunkdb"),
-			"--namespace", "maps", "--dry-run=client", "--values", "-")
-		command.Env = append(os.Environ(), "KUBECONFIG=/dev/null")
+			"--namespace", "maps", "--dry-run=server", "--disable-openapi-validation", "--kubeconfig", cluster(t), "--values", "-")
 		command.Stdin = strings.NewReader(ownSecrets + "service: {type: " + kind + "}")
 		output, err := command.CombinedOutput()
 		if err != nil {

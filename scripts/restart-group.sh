@@ -10,7 +10,8 @@
 # That is the first administrator with the password in the Secret of the chart. If this password has changed, give a user with
 # MONITOR or ADMIN and a file with the password. No password appears on a command line.
 #
-# A pod whose server does not run, or that the leader has lost, is replaced at once, because the group does not count on it.
+# A pod that is not ready is replaced at once if its server does not run, still looks for its group, or is lost to the leader,
+# because the group does not count on it. A ready member that the leader has lost holds the script up: read its log.
 # If nothing moves for the timeout (default 1800 seconds), the script stops with status 1 and touches no other member.
 # It is safe to run it again.
 set -euo pipefail
@@ -150,7 +151,7 @@ if ! echo "${metrics:-}" | grep -q "^chunkdb_up 1"; then echo "failure $(tail -n
 # Finds the leader and what it says: real_id, tolerated and connected, the names of the other members that it reaches.
 # It is unknown while no member leads with a majority.
 read_group() {
-    local number pod line info role fenced count names said=
+    local number pod line info role fenced count names said= refused= answered=
     for ((number = 0; number < members; number++)); do
         pod=$name-$number
         look "$pod" || return 1
@@ -160,15 +161,14 @@ read_group() {
         else
             repeat exec "$pod" -c chunkdb -- sh -c "$probe" sh "$admin" "$mounted" "$service.$namespace.svc" || { said=$reason; continue; }
         fi
+        [[ $answer != *"chunkdb_up 1"* ]] || answered=1
         info= role= fenced= count= names=' '
         while IFS= read -r line; do
             case $line in
                 failure*)
                     said="$pod: ${line#failure }"
-                    case $line in
-                        *AUTH_FAILED* | *auth_failed*)
-                            fail "$pod refuses the login${user:+ of $user}. Give a user with --user and --password-file. $said" ;;
-                    esac
+                    # A server that joins knows no users of the group yet, so another one can still take the login.
+                    case $line in *AUTH_FAILED* | *auth_failed*) refused=$said ;; esac
                     ;;
                 chunkdb_group_info\{*) info=${line#*group_id=\"}; info=${info%%\"*} ;;
                 'chunkdb_group_role{role="leader"} 1') role=leader ;;
@@ -182,6 +182,9 @@ read_group() {
             return 0
         fi
     done
+    if [[ -n $refused && -z $answered ]]; then
+        fail "No server takes the login${user:+ of $user}. Give a user with --user and --password-file. $refused"
+    fi
     reason="no member leads with a majority${said:+, $said}"
     return 1
 }
@@ -192,7 +195,7 @@ check_id() {
     if [[ -z $group_id ]]; then
         fail "The chart does not know the ID of the group. Set group.id=$real_id with helm upgrade, then run this script again."
     elif [[ $group_id != "$real_id" ]]; then
-        fail "group.id is $group_id, but the ID of the group is $real_id. Correct it with helm upgrade and group.changeID=true, then run this script again."
+        fail "group.id is $group_id, but the ID of the group is $real_id. Correct it with helm upgrade, group.id=$real_id and group.replacesID=$group_id, then run this script again."
     fi
 }
 
@@ -233,43 +236,72 @@ until repeat get poddisruptionbudget "$name" -o name; do
     pause
 done
 
-# The pods that have to restart, highest number first, with their UIDs of now.
-todo=()
-old=()
-for ((number = members - 1; number >= 0; number--)); do
-    pod=$name-$number
-    until look "$pod"; do pause; done
-    if [[ -z $uid ]]; then
-        continue  # Kubernetes makes it from the present template.
-    elif [[ $revision != "$target" || (-n $all && $ready == True) ]]; then
-        todo+=("$pod")
-        old+=("$uid")
-    fi
-done
+# Whether a server that is not ready still looks for its group. It is no member then, and nobody counts on it.
+waits_for_group() {
+    # shellcheck disable=SC2016
+    repeat exec "$1" -c chunkdb -- sh -c 'chunkdb-healthcheck started 2>&1 || true' || return 2
+    [[ $answer == *"phase waiting"* ]]
+}
 
-drop() {
-    unset "todo[$1]" "old[$1]"
-    todo=(${todo[@]+"${todo[@]}"})
-    old=(${old[@]+"${old[@]}"})
+# With --all also the pods that are ready now. A pod in $removed is on its way out.
+first=' '
+removed=' '
+if [[ -n $all ]]; then
+    for ((number = 0; number < members; number++)); do
+        until look "$name-$number"; do pause; done
+        if [[ -n $uid && $ready == True ]]; then first+="$uid "; fi
+    done
+fi
+
+# Reads the StatefulSet again, because somebody can change it meanwhile, and lists the pods that have to restart: highest number first.
+plan() {
+    local number pod
+    read_set || return 1
+    todo=()
+    old=()
+    missing=
+    for ((number = members - 1; number >= 0; number--)); do
+        pod=$name-$number
+        look "$pod" || return 1
+        if [[ -z $uid || $removed == *" $uid "* ]]; then
+            missing=$pod
+        elif [[ $revision != "$target" || $first == *" $uid "* ]]; then
+            todo+=("$pod")
+            old+=("$uid")
+        elif [[ $ready != True ]]; then
+            missing=$pod
+        fi
+    done
+}
+todo=() old=() missing=
+
+take() {
+    "$@" || return 1
+    removed+="$3 "
     progress
 }
 
 # Does one thing for one of the pods in the list, or returns 1 with the reason why not.
 one_step() {
-    local i pod unready=() best= seen=
+    local i pod status unready=() best=
     for ((i = 0; i < ${#todo[@]}; i++)); do
         pod=${todo[i]}
         look "$pod" || return 1
-        if [[ $uid != "${old[i]}" ]]; then drop "$i"; return 0; fi
+        if [[ $uid != "${old[i]}" ]]; then return 0; fi
         if [[ $ready == True ]]; then
             [[ -n $best ]] || best=$i
         elif [[ -z $running ]]; then
-            # Nobody can count on a server that does not run. All such pods go, because a new group needs all of them to start.
-            delete "$pod" "$uid" "because its server does not run" || return 1
-            drop "$i"
-            return 0
+            # All such pods go without a pause, because a new group needs all of them to start.
+            take delete "$pod" "$uid" "because its server does not run"
+            return
         else
-            unready+=("$i")
+            status=0
+            waits_for_group "$pod" || status=$?
+            case $status in
+                0) take delete "$pod" "${old[i]}" "because its server still looks for the group"; return ;;
+                1) unready+=("$i") ;;
+                *) return 1 ;;
+            esac
         fi
     done
 
@@ -278,35 +310,26 @@ one_step() {
     for i in ${unready[@]+"${unready[@]}"}; do
         pod=${todo[i]}
         if [[ $connected != *" $pod "* ]]; then
-            delete "$pod" "${old[i]}" "because the leader $leader does not reach it" || return 1
-            drop "$i"
-            return 0
+            take delete "$pod" "${old[i]}" "because the leader $leader does not reach it"
+            return
         fi
     done
 
     # From here on the group counts on the member, so everybody else has to be there.
-    for ((i = 0; i < members; i++)); do
-        look "$name-$i" || return 1
-        if [[ $ready != True && -n $uid && $revision == "$target" ]]; then seen=$name-$i; fi
-        if [[ -z $uid ]]; then seen=$name-$i; fi
-    done
-    if [[ -n $seen ]]; then
-        reason="$seen is up to date and not ready. See: kubectl -n $namespace describe pod $seen, and its log"
+    if [[ -n $missing ]]; then
+        reason="$missing is up to date and not ready. See: kubectl -n $namespace describe pod $missing, and its log"
         return 1
     fi
     enough || return 1
     if [[ ${#unready[@]} -gt 0 ]]; then
         # The budget refuses this one while several pods are not ready, but the leader says that the group can lose it.
         i=${unready[0]}
-        delete "${todo[i]}" "${old[i]}" "which is not ready, while the group tolerates $tolerated" || return 1
+        take delete "${todo[i]}" "${old[i]}" "which is not ready, while the group tolerates $tolerated" || return 1
     else
         i=$best
-        evict "${todo[i]}" "${old[i]}" || return 1
+        take evict "${todo[i]}" "${old[i]}" || return 1
     fi
-    pod=${todo[i]}
-    uid=${old[i]}
-    drop "$i"
-    wait_back "$pod" "$uid"
+    wait_back "${todo[i]}" "${old[i]}"
 }
 
 wait_back() {
@@ -318,15 +341,32 @@ wait_back() {
     echo "$pod is back, and the group tolerates $tolerated"
 }
 
-while [[ ${#todo[@]} -gt 0 ]]; do
-    if ! one_step; then pause; fi
-done
+# The end needs one look in which no pod has to restart, all are ready and the group is whole.
+# Nobody may have changed the StatefulSet since the look.
+finished() {
+    local wanted
+    if [[ -n $missing ]]; then
+        reason="$missing is not ready. See: kubectl -n $namespace describe pod $missing, and its log"
+        return 1
+    fi
+    wanted=$target
+    enough || return 1
+    check_id
+    read_set || return 1
+    if [[ $target != "$wanted" ]]; then
+        reason="$name has changed meanwhile"
+        return 1
+    fi
+}
 
-# Also after a run in which there was nothing to do, the answer is only good if the group is.
-for ((number = 0; number < members; number++)); do
-    until back "$name-$number" ""; do pause; done
-    progress
+while :; do
+    if ! plan; then pause; continue; fi
+    if [[ ${#todo[@]} -gt 0 ]]; then
+        one_step || pause
+    elif finished; then
+        break
+    else
+        pause
+    fi
 done
-until enough; do pause; done
-check_id
 echo "all $members members are up to date and ready, and the group tolerates $tolerated"

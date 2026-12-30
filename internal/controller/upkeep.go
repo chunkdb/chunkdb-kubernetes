@@ -52,6 +52,9 @@ func (w *work) upkeep(ctx context.Context, l *look) error {
 	} else if _, err := w.ensure(ctx, l.group, policy); err != nil {
 		return err
 	}
+	if err := w.memory.attempt("backups", l.seen.Now, func() error { return w.scheduleBackups(ctx, l) }); err != nil {
+		return err
+	}
 	return w.memory.attempt("monitor", l.seen.Now, func() error { return w.monitor(ctx, l) })
 }
 

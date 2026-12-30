@@ -31,6 +31,7 @@ func (w *work) report(ctx context.Context, l *look, d plan.Decision, stop, aside
 	}
 	group := l.group.DeepCopy()
 	group.Status = *w.statusOf(l, rec, d, trouble)
+	w.reportBackups(ctx, l, &group.Status)
 	w.events(l, d, trouble)
 	if equality.Semantic.DeepEqual(group.Status, l.group.Status) {
 		return nil
@@ -151,12 +152,6 @@ func (w *work) conditions(l *look, s *v1beta1.ChunkdbGroupStatus, rec plan.Recor
 		set(v1beta1.ConditionNeedsDecision, true, string(d.Reason), d.Message)
 	default:
 		set(v1beta1.ConditionNeedsDecision, false, "NoQuestion", "the operator asks nothing")
-	}
-
-	if l.group.Spec.Backup != nil {
-		set(v1beta1.ConditionBackupRecent, false, reasonNotBuilt, "this version of the operator makes no backups; use the schedule of the chart chunkdb as a pattern")
-	} else {
-		meta.RemoveStatusCondition(&s.Conditions, v1beta1.ConditionBackupRecent)
 	}
 }
 

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Tests the operator in a kind cluster with three workers: it creates a group while its own pods are deleted, keeps the
-# status and the Services after the loss of a leader, and takes the volumes of a deleted group over.
+# status and the Services after the loss of a leader, makes backups, and takes the volumes of a deleted group over.
 #
 # Needs kubectl, helm and jq, and three images that the cluster has.
 #   CHUNKDB_IMAGE         the server image, default chunkdb:e2e
@@ -65,6 +65,8 @@ other_leader() { [[ -n $(leader) && $(leader) != "$1" ]]; }
 # The pods behind a Service, by name.
 behind() { kube get endpointslices -l "kubernetes.io/service-name=$1" -o json | jq -r '[.items[].endpoints[]? | select(.conditions.ready) | .targetRef.name] | sort | join(" ")'; }
 serves() { [[ $(behind "$1") == "$2" ]]; }
+schedules_backups() { kube get cronjob world-backup > /dev/null 2>&1; }
+last_backup() { [[ $(status '.lastBackup.name // empty') == group-"$(status .groupID)"/* ]]; }
 leads_service() { [[ -n $(leader) && $(behind world-leader) == "$(leader)-0" ]]; }
 pods_gone() { [[ -z $(kube get pods -l chunkdb.eventvoid.dev/group=world -o name) ]]; }
 claims() { kube get pvc -l chunkdb.eventvoid.dev/group=world -o jsonpath='{.items[*].metadata.uid}'; }
@@ -155,6 +157,67 @@ for number in {11..20}; do write "$number"; done
 eventually 300 "a healthy group" healthy
 check_blocks 20
 
+step "back up to a claim, and restore into an empty volume"
+kube apply -f - <<EOF
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata: {name: backups}
+spec:
+  accessModes: [ReadWriteOnce]
+  resources: {requests: {storage: 1Gi}}
+EOF
+kube patch chunkdbgroup world --type=merge -p '{"spec": {"backup": {"schedule": "0 0 1 1 *", "destination": {"claimName": "backups"}}}}'
+eventually 60 "the CronJob for backups" schedules_backups
+kube create job backup-now --from=cronjob/world-backup
+kube wait job/backup-now --for=condition=complete --timeout=5m
+eventually 60 "the backup in the status" last_backup
+eventually 60 "the condition for backups" condition BackupRecent True
+backup=$(status .lastBackup.name)
+kube apply -f - <<EOF
+apiVersion: v1
+kind: Pod
+metadata: {name: restore}
+spec:
+  restartPolicy: Never
+  automountServiceAccountToken: false
+  hostname: other-0-0
+  securityContext: {runAsNonRoot: true, runAsUser: 999, runAsGroup: 999, fsGroup: 999, seccompProfile: {type: RuntimeDefault}}
+  initContainers:
+    - name: install
+      image: $operator_image
+      command: [/chunkdb-restore, install, /tools/chunkdb-restore]
+      securityContext: {allowPrivilegeEscalation: false, readOnlyRootFilesystem: true, capabilities: {drop: [ALL]}}
+      volumeMounts: [{name: tools, mountPath: /tools}]
+  containers:
+    - name: restore
+      image: $image
+      command: [bash, -euc]
+      args:
+        - |
+          for _ in 1 2; do
+              /tools/chunkdb-restore run --name "$backup" --dir /backups --data-dir /restored/data --require-host other-0-0 \
+                  --admin-user admin --admin-password-file /run/admin/password
+          done
+          chunkdb_verify --data-dir /restored/data
+          test -z "\$(find /backups -name '*.hold')"
+      securityContext: {allowPrivilegeEscalation: false, readOnlyRootFilesystem: true, capabilities: {drop: [ALL]}}
+      volumeMounts:
+        - {name: tools, mountPath: /tools, readOnly: true}
+        - {name: backups, mountPath: /backups}
+        - {name: restored, mountPath: /restored}
+        - {name: admin, mountPath: /run/admin, readOnly: true}
+  volumes:
+    - {name: tools, emptyDir: {}}
+    - {name: restored, emptyDir: {}}
+    - {name: backups, persistentVolumeClaim: {claimName: backups}}
+    - {name: admin, secret: {secretName: world-admin, defaultMode: 0440}}
+EOF
+if ! kube wait pod/restore --for=jsonpath='{.status.phase}'=Succeeded --timeout=3m; then
+    kube logs restore >&2
+    exit 1
+fi
+kube logs restore
+
 step "the other replica of the operator takes over"
 kubectl -n "$operators" rollout status deployment/operator-chunkdb-operator --timeout=3m
 eventually 60 "a replica has the lease" holder_changed ""
@@ -180,7 +243,7 @@ eventually 60 "a connection to the leader" answers
 check_blocks 20
 
 step "no password in the status, the events or the logs"
-seen=$(kube get chunkdbgroups,events,statefulsets,configmaps -o yaml; kubectl -n "$operators" logs -l app.kubernetes.io/instance=operator --tail=-1)
+seen=$(kube get chunkdbgroups,events,statefulsets,configmaps,cronjobs,jobs -o yaml; kubectl -n "$operators" logs -l app.kubernetes.io/instance=operator --tail=-1)
 for name in $(kube get secrets -l chunkdb.eventvoid.dev/group=world -o name); do
     for value in $(kube get "$name" -o json | jq -r '.data | (.password, .secret) | select(. != null) | @base64d'); do
         if grep -qF -- "$value" <<< "$seen"; then fail "a value of $name is visible"; fi

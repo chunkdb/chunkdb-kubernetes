@@ -21,6 +21,7 @@ import (
 	"time"
 
 	appsv1 "k8s.io/api/apps/v1"
+	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
 	networkingv1 "k8s.io/api/networking/v1"
 	policyv1 "k8s.io/api/policy/v1"
@@ -127,6 +128,9 @@ func newRig(t testing.TB, seed uint64, spec v1beta1.ChunkdbGroupSpec) *rig {
 				r.uids++
 				o.SetUID(types.UID(fmt.Sprintf("uid-%d", r.uids)))
 			}
+			if job, ok := o.(*batchv1.CronJob); ok {
+				job.CreationTimestamp = metav1.NewTime(r.sim.Now())
+			}
 			if claim, ok := o.(*corev1.PersistentVolumeClaim); ok {
 				claim.Finalizers = []string{"kubernetes.io/pvc-protection"}
 			}
@@ -196,7 +200,7 @@ func (r *rig) restart() {
 	r.reconciler = &controller.Reconciler{
 		Client: cached, Direct: direct, Events: r.events, Clock: controller.ClockOf(r.sim.Now), Random: rand.Reader,
 		Connect:  func(server.Config) (controller.Servers, error) { return &simServers{r}, nil },
-		Operator: objects.Operator{Namespace: "operators", PodLabels: map[string]string{"app": "operator"}, ClusterDomain: "cluster.local"},
+		Operator: objects.Operator{Namespace: "operators", PodLabels: map[string]string{"app": "operator"}, Image: "example/operator:1", ClusterDomain: "cluster.local"},
 	}
 }
 
@@ -616,7 +620,8 @@ func (r *rig) collect() {
 }
 
 func (r *rig) lists() []client.ObjectList {
-	return []client.ObjectList{&appsv1.StatefulSetList{}, &corev1.ServiceList{}, &corev1.ConfigMapList{}, &policyv1.PodDisruptionBudgetList{}, &networkingv1.NetworkPolicyList{}}
+	return []client.ObjectList{&appsv1.StatefulSetList{}, &corev1.ServiceList{}, &corev1.ConfigMapList{}, &policyv1.PodDisruptionBudgetList{}, &networkingv1.NetworkPolicyList{},
+		&batchv1.CronJobList{}}
 }
 
 // copy is what a cache has that gets no news for a while.
@@ -1036,12 +1041,16 @@ func TestControllerRights(t *testing.T) {
 		}
 	}
 
-	spec := minimal(3)
+	spec := withBackups()
 	spec.Volumes.OnDelete = v1beta1.DeleteVolumes
 	spec.Monitoring = v1beta1.Monitoring{Exporter: true, PodMonitor: true}
 	r := newRig(t, 1, spec)
 	r.until("a healthy group", 60, r.healthy)
+	r.turns()
+	r.finish("one", 1, "failed")
+	r.turns()
 	r.change(func(g *v1beta1.ChunkdbGroup) {
+		g.Spec.Backup = nil
 		g.Spec.Monitoring.PodMonitor = false
 		g.Spec.NetworkPolicy.Enabled = new(bool)
 	})
@@ -1059,7 +1068,7 @@ func TestControllerRights(t *testing.T) {
 	}
 	// The cache lists and watches. The recorder writes events. cert-manager and changes by people need the others.
 	for _, known := range []string{"create events", "patch events", "update chunkdbgroups/finalizers", "get certificates", "create certificates",
-		"update certificates", "update podmonitors", "update services", "update configmaps", "update networkpolicies", "delete poddisruptionbudgets"} {
+		"update certificates", "update podmonitors", "update services", "update configmaps", "update networkpolicies", "update cronjobs", "delete poddisruptionbudgets"} {
 		if !given[known] {
 			t.Errorf("the right to %s is used or not given", known)
 		}

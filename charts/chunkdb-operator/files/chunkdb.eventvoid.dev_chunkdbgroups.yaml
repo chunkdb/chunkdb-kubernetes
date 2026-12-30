@@ -159,6 +159,40 @@ spec:
                     maxLength: 128
                     minLength: 1
                     type: string
+                  staging:
+                    default: {}
+                    description: Staging is the volume that holds a backup while it
+                      is made. It goes with the pod of the job.
+                    properties:
+                      className:
+                        description: 'ClassName is the storage class. Default: the
+                          one of the members.'
+                        maxLength: 253
+                        minLength: 1
+                        type: string
+                      size:
+                        anyOf:
+                        - type: integer
+                        - type: string
+                        description: 'Size needs more than twice the size of a backup.
+                          Default: the size of the volume of a member.'
+                        pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
+                        x-kubernetes-int-or-string: true
+                        x-kubernetes-validations:
+                        - message: the size is a quantity above zero, such as 20Gi
+                          rule: isQuantity(string(self)) && quantity(string(self)).isGreaterThan(quantity('0'))
+                    type: object
+                  timeout:
+                    default: 6h
+                    description: Timeout limits one try. The job with its repeats
+                      has 10 minutes more.
+                    maxLength: 32
+                    pattern: ^([0-9]+(\.[0-9]+)?(ms|s|m|h))+$
+                    type: string
+                    x-kubernetes-validations:
+                    - message: timeout is at least one minute and at most 168 hours
+                      rule: duration(self) >= duration('1m') && duration(self) <=
+                        duration('168h')
                 required:
                 - destination
                 - schedule

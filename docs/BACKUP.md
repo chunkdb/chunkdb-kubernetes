@@ -83,7 +83,7 @@ server-5d0c1f6c2f9e4b0f9f5a7f3f0a1b2c3d/20261230T030000Z-9f3a2b1c8d7e6f50.json
 - A copy of a volume has the same ID as the original. If you run both, give each its own bucket, prefix or claim.
 - Backups hold all data and the password verifiers of all users, and they are not encrypted by the job. Limit who can read them.
 
-The job deletes old backups only after it has stored a new one. If the clocks of the server, the job and the store differ by more than 15 minutes, it deletes nothing and fails with exit code 3. On a volume claim the time of a file is usually the clock of the node on which the job runs, so there the job can compare only the server with itself. It never deletes the newest one, does not count incomplete ones, and leaves files alone that it did not write. It removes what an interrupted job left behind once that is older than `backup.timeoutSeconds` and one hour.
+The job deletes old backups only after it has stored a new one. If the clocks of the server, the job and the store differ by more than 15 minutes, it deletes nothing and fails with exit code 3. On a volume claim the time of a file is usually the clock of the node on which the job runs, so there the job can compare only the server with itself. It never deletes the newest one or one that a restore reads now, does not count incomplete ones, and leaves files alone that it did not write. It removes what an interrupted job left behind once that is older than `backup.timeoutSeconds` and one hour.
 
 The time in a name is the clock of the server. If that clock was ahead for a while, later backups have an earlier time in their names. While such a time is in the future, the job neither counts nor deletes that backup, and its log names it. You can delete it yourself once the job has made as many backups after the correction as you want to keep. `backup.retention.days` trusts the clocks, `backup.retention.keep` only counts, so keep at least a few backups by number.
 
@@ -94,6 +94,25 @@ The time in a name is the clock of the server. If that clock was ahead for a whi
 3. Restore it with the `chunkdb_restore` of your server version, as [Back up and restore data](https://github.com/chunkdb/chunkdb/blob/main/docs/BACKUP.md#2-verify-and-restore) describes.
 
 Try this from time to time, before you need it.
+
+### Restore inside the cluster
+
+The image of the operator has the program `chunkdb-restore`. It downloads one backup, compares the SHA-256 sum, restores it with `chunkdb_restore` and sets an administrator. Run it in the image of the server, on the empty volume of the server that will use the data:
+
+```sh
+chunkdb-restore run \
+  --name group-3a78d434c7124ad8a8baa1b094e8b041/20261230T030000Z-t4-i18211-9f3a2b1c8d7e6f50 \
+  --dir /backups --data-dir /var/lib/chunkdb/data \
+  --admin-user admin --admin-password-file /run/chunkdb/admin/password
+```
+
+- `--name` is the path of the backup without an ending. For a bucket, use the flags `--s3-endpoint`, `--s3-bucket`, `--s3-prefix` and `--s3-credentials-dir`.
+- The volume needs space for two copies of the backup and the file itself. `--staging-dir` puts the file on another volume.
+- The data directory gets its name only when everything is done. A repeat after a failure starts again, and a repeat after a success changes nothing. A directory with other data is refused.
+- The pod needs the host name of the pod that will run the server, because a server refuses a directory that another host wrote. Set `hostname` in the pod, and check it with `--require-host`.
+- While it downloads, a file with the ending `.hold` beside the backup keeps the scheduled jobs from deleting it. If the program may not write there, it says so and goes on.
+
+Then start the server as [All members are lost](https://github.com/chunkdb/chunkdb/blob/main/docs/backup/replication-group.md#all-members-are-lost) describes from its step 4 on.
 
 ## Get an alert when backups stop
 

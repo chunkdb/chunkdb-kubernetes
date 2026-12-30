@@ -27,6 +27,7 @@ spec:
         - --leader-elect
         - --pod-labels=app.kubernetes.io/name=chunkdb-operator,app.kubernetes.io/instance=world
         - --cluster-domain=cluster.local
+        - --image=ghcr.io/chunkdb/chunkdb-operator:0.1.0
         - --watch-namespaces=maps,tiles
         - --health-probe-bind-address=:8081
         - --metrics-bind-address=:8080
@@ -170,6 +171,25 @@ rules:
   - watch
   - patch
 - apiGroups:
+  - batch
+  resources:
+  - cronjobs
+  verbs:
+  - get
+  - list
+  - watch
+  - create
+  - update
+  - delete
+- apiGroups:
+  - batch
+  resources:
+  - jobs
+  verbs:
+  - get
+  - list
+  - watch
+- apiGroups:
   - policy
   resources:
   - poddisruptionbudgets
@@ -283,6 +303,25 @@ rules:
   - list
   - watch
   - patch
+- apiGroups:
+  - batch
+  resources:
+  - cronjobs
+  verbs:
+  - get
+  - list
+  - watch
+  - create
+  - update
+  - delete
+- apiGroups:
+  - batch
+  resources:
+  - jobs
+  verbs:
+  - get
+  - list
+  - watch
 - apiGroups:
   - policy
   resources:

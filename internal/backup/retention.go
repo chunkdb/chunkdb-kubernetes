@@ -20,6 +20,25 @@ type Retention struct {
 	Days int
 }
 
+// holdFor is how long a hold protects a backup. A restore ends its download earlier, or its hold is a remain.
+const holdFor = 48 * time.Hour
+
+// held returns the backups that a restore reads now, and the holds that are too old.
+func held(objects []store.Object, now time.Time) (names map[string]bool, old []string) {
+	names = map[string]bool{}
+	for _, object := range objects {
+		name, ok := heldName(object.Key)
+		switch {
+		case !ok:
+		case object.Modified.Add(holdFor).After(now):
+			names[name] = true
+		default:
+			old = append(old, object.Key)
+		}
+	}
+	return names, old
+}
+
 // pairs returns the names in a folder that have both files, and those that have only the data.
 func pairs(objects []store.Object) (complete []position, alone map[string]store.Object) {
 	records := map[string]bool{}
@@ -73,6 +92,7 @@ func (j *Job) prune(ctx context.Context, made Record, began time.Time) error {
 		}
 	}
 	slices.SortFunc(candidates, func(a, b position) int { return b.compare(a) })
+	reading, _ := held(objects, j.Now())
 	young := j.Now().Add(-time.Duration(j.Retention.Days) * 24 * time.Hour)
 	sound := 0
 	for _, candidate := range candidates {
@@ -97,14 +117,40 @@ func (j *Job) prune(ctx context.Context, made Record, began time.Time) error {
 		if sound <= j.Retention.Keep || record.Name == made.Name {
 			continue
 		}
-		if err := j.Store.Delete(ctx, record.Name+recordEnding); err != nil {
+		if reading[record.Name] {
+			j.Log("kept for now: a restore reads %s", record.Name)
+			continue
+		}
+		if err := j.remove(ctx, record); err != nil {
 			return err
 		}
-		if err := j.Store.Delete(ctx, record.DataKey()); err != nil {
-			return err
-		}
-		j.Log("deleted the old backup %s", record.Name)
 	}
+	return nil
+}
+
+// remove deletes a backup, unless a restore began to read it just now. A restore writes its hold first and looks for the
+// record then, and this looks for a hold after the record is gone. So either the restore finds no record, or this finds
+// the hold and puts the record back.
+func (j *Job) remove(ctx context.Context, record Record) error {
+	data, err := j.Store.Get(ctx, record.Name+recordEnding, maxRecordBytes)
+	if err != nil {
+		return err
+	}
+	if err := j.Store.Delete(ctx, record.Name+recordEnding); err != nil {
+		return err
+	}
+	objects, err := j.Store.List(ctx, record.Name+".")
+	if err != nil {
+		return err
+	}
+	if reading, _ := held(objects, j.Now()); reading[record.Name] {
+		j.Log("kept for now: a restore reads %s", record.Name)
+		return j.Store.Put(ctx, record.Name+recordEnding, bytes.NewReader(data), int64(len(data)))
+	}
+	if err := j.Store.Delete(ctx, record.DataKey()); err != nil {
+		return err
+	}
+	j.Log("deleted the old backup %s", record.Name)
 	return nil
 }
 
@@ -118,8 +164,10 @@ func (j *Job) sweep(ctx context.Context, origin Origin) error {
 	}
 	var data, uploads []string
 	_, alone := pairs(objects)
+	reading, oldHolds := held(objects, j.Now())
 	for name, object := range alone {
-		if object.Modified.Before(limit) {
+		// A retention that was killed can have taken the record while a restore still reads the data.
+		if object.Modified.Before(limit) && !reading[name] {
 			data = append(data, name)
 		}
 	}
@@ -136,7 +184,7 @@ func (j *Job) sweep(ctx context.Context, origin Origin) error {
 			uploads = append(uploads, upload.Key)
 		}
 	}
-	if len(data)+len(uploads) == 0 {
+	if len(data)+len(uploads)+len(oldHolds) == 0 {
 		return nil
 	}
 	// With another clock than that of the store, the files of a running job look old.
@@ -154,6 +202,12 @@ func (j *Job) sweep(ctx context.Context, origin Origin) error {
 			return err
 		}
 		j.Log("deleted the incomplete backup %s", name)
+	}
+	for _, key := range oldHolds {
+		if err := j.Store.Delete(ctx, key); err != nil {
+			return err
+		}
+		j.Log("deleted the old mark of a restore %s", key)
 	}
 	for _, key := range uploads {
 		if err := j.Store.Discard(ctx, key); err != nil {

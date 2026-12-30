@@ -63,6 +63,8 @@ type Operator struct {
 	// Namespace and PodLabels choose the pods of the operator, which connect to the members.
 	Namespace string
 	PodLabels map[string]string
+	// Image of the operator. It also has the program that makes backups.
+	Image string
 	// ClusterDomain is the domain of the cluster, such as cluster.local.
 	ClusterDomain string
 }

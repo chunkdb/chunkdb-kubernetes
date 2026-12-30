@@ -67,6 +67,8 @@ type memory struct {
 	written map[string]writing
 	// told is the last thing that an event said for each kind of event.
 	told map[string]string
+	// backups is what the operator has read of the backup jobs.
+	backups backupMemory
 }
 
 // failed is a step that did not work. Its next try waits longer each time, while the operator goes on looking.

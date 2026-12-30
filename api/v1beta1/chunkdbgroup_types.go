@@ -419,6 +419,34 @@ type Backup struct {
 	// +kubebuilder:default={}
 	// +optional
 	Retention Retention `json:"retention,omitempty"`
+
+	// Timeout limits one try. The job with its repeats has 10 minutes more.
+	// +kubebuilder:default="6h"
+	// +kubebuilder:validation:MaxLength=32
+	// +kubebuilder:validation:XValidation:rule="duration(self) >= duration('1m') && duration(self) <= duration('168h')",message="timeout is at least one minute and at most 168 hours"
+	// +kubebuilder:validation:Type=string
+	// +kubebuilder:validation:Pattern=`^([0-9]+(\.[0-9]+)?(ms|s|m|h))+$`
+	// +optional
+	Timeout *metav1.Duration `json:"timeout,omitempty"`
+
+	// Staging is the volume that holds a backup while it is made. It goes with the pod of the job.
+	// +kubebuilder:default={}
+	// +optional
+	Staging Staging `json:"staging,omitempty"`
+}
+
+// Staging is a temporary volume.
+type Staging struct {
+	// Size needs more than twice the size of a backup. Default: the size of the volume of a member.
+	// +kubebuilder:validation:XValidation:rule="isQuantity(string(self)) && quantity(string(self)).isGreaterThan(quantity('0'))",message="the size is a quantity above zero, such as 20Gi"
+	// +optional
+	Size *resource.Quantity `json:"size,omitempty"`
+
+	// ClassName is the storage class. Default: the one of the members.
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=253
+	// +optional
+	ClassName *string `json:"className,omitempty"`
 }
 
 // Retention keeps a backup that either rule keeps.

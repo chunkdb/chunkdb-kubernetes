@@ -1,0 +1,9 @@
+auth: {existingSecret: people}
+tls: {enabled: true, certManager: {issuerRef: {name: ca}}}
+group:
+  enabled: true
+  id: 3a78d434c7124ad8a8baa1b094e8b041
+  peerSecret: {existingSecret: peers}
+  probe: {existingSecret: probe}
+flags: {workers: 16, replication-handover-ms: 10000}
+metrics: {enabled: true, existingSecret: monitor}

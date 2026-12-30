@@ -21,7 +21,7 @@ spec:
       port: {{ .Values.service.port }}
       targetPort: chunkdb
 ---
-# Gives the pod its own name, also while it is not ready.
+# Gives each pod its own name, also while it is not ready.
 apiVersion: v1
 kind: Service
 metadata:

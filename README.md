@@ -6,7 +6,7 @@ This repository is in development and has no release yet. The first one comes wi
 
 | Path | Content |
 |---|---|
-| `charts/chunkdb` | Helm chart for one standalone server with its own volume. |
+| `charts/chunkdb` | Helm chart for one standalone server, or for a [replication group](docs/GROUP.md) of three or more servers. Each server has its own volume. |
 | `charts/chunkdb-operator` | Helm chart for the operator and its resource `ChunkdbGroup`, which describes a replication group. The operator itself is not ready yet, so this chart does not run a group. |
 
 You need Kubernetes 1.35 or later, Helm 3 or 4, and a storage class. The chart uses the image of server version 2.0.0. Until that version is published, build the image from the server repository, push it to a registry of yours, and set `image.repository` and `image.tag`.
@@ -55,7 +55,11 @@ The pod runs as user 999 with a read-only root file system and without a token f
 helm upgrade world charts/chunkdb --reuse-values --set tls.enabled=true --set tls.certManager.issuerRef.name=my-issuer
 ```
 
-The server reads a renewed certificate after the statement `RELOAD TLS` or a restart. Run one of them after each renewal and before the old certificate ends.
+The server takes a renewed certificate by itself, about 10 seconds after Kubernetes has put it into the pod.
+
+## Run a group
+
+Three servers keep the same data. The group goes on when one of them fails, and a restart does not stop it. See [Run a replication group](docs/GROUP.md).
 
 ## Export metrics
 
@@ -88,7 +92,7 @@ helm upgrade world charts/chunkdb --reuse-values --set persistence.size=50Gi
 
 ## Development
 
-Run `go generate ./...` after a change in `api/`, and `go test ./internal/objects ./test/charts -update` after a wanted change of the objects. `test/e2e/chart.sh` tests the chart in a kind cluster.
+Run `go generate ./...` after a change in `api/`, and `go test ./internal/objects ./test/charts -update` after a wanted change of the objects. `test/e2e/chart.sh` and `test/e2e/group.sh` test the chart in a kind cluster.
 
 ## License
 

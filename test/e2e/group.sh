@@ -1,0 +1,276 @@
+#!/usr/bin/env bash
+# Tests a group of the chart chunkdb in a kind cluster with three workers. A client writes one block after another all the time,
+# while members are deleted, killed, restarted, replaced and added. At the end every member must have every acknowledged write.
+#
+# Needs kubectl, helm, openssl and jq, and two images that the cluster has.
+#   CHUNKDB_IMAGE         the server image, default chunkdb:e2e
+#   CHUNKDB_CLIENT_IMAGE  the same image with chunk-cli in it, default chunkdb-client:e2e
+set -euo pipefail
+cd "$(dirname "$0")/../.."
+
+image=${CHUNKDB_IMAGE:-chunkdb:e2e}
+client_image=${CHUNKDB_CLIENT_IMAGE:-chunkdb-client:e2e}
+namespace=chunkdb-group
+release=world
+name=world-chunkdb
+domain=$name-members.$namespace.svc
+
+context=$(kubectl config current-context)
+if [[ $context != kind-* ]]; then
+    echo "The present context is $context. This test runs only in a kind cluster." >&2
+    exit 1
+fi
+
+work=$(mktemp -d)
+kube() { kubectl -n "$namespace" "$@"; }
+finish() {
+    local status=$?
+    if [[ $status != 0 ]]; then
+        echo "--- failed, the state of the cluster:" >&2
+        kube get all,pvc,poddisruptionbudgets -o wide >&2 || true
+        kube get events --sort-by=.lastTimestamp >&2 || true
+        for pod in $(kube get pods -o name); do
+            echo "--- $pod" >&2
+            kube describe "$pod" >&2 || true
+            kube logs "$pod" --all-containers --tail=100 >&2 || true
+            kube logs "$pod" --all-containers --previous --tail=100 >&2 || true
+        done
+        kube exec client -- sh -c 'tail -n 20 /tmp/errors' >&2 || true
+    fi
+    rm -rf "$work"
+}
+trap finish EXIT
+
+step() { echo "--- $(date -u +%T) $*"; }
+fail() { echo "$*" >&2; exit 1; }
+same() { if [[ $2 != "$3" ]]; then fail "$1: got '$2', want '$3'"; fi; }
+
+# Repeats a check until it passes: eventually SECONDS TEXT COMMAND...
+eventually() {
+    local deadline=$((SECONDS + $1)) text=$2
+    shift 2
+    until "$@"; do
+        if ((SECONDS >= deadline)); then fail "not within the time: $text"; fi
+        sleep 2
+    done
+}
+
+leader_cli() {
+    kube exec client -- chunk-cli --uri "chunks://admin@$name.$namespace.svc:4242/" --tls-ca /run/ca/ca.crt --managed "$@"
+}
+member_cli() {
+    local pod=$1
+    shift
+    kube exec client -- chunk-cli --uri "chunks://admin@$pod.$domain:4242/" --tls-ca /run/ca/ca.crt "$@"
+}
+
+# What the leader reports. Empty while there is none.
+report() {
+    local pod view
+    for pod in $(kube get pods -l app.kubernetes.io/instance="$release" -o jsonpath='{.items[*].metadata.name}'); do
+        view=$(member_cli "$pod" --json "SHOW REPLICATION GROUP" 2>/dev/null) || continue
+        if [[ $(jq -r '.role == "leader" and .writes_fenced == false' <<< "$view" 2>/dev/null) == true ]]; then
+            echo "$view"
+            return
+        fi
+    done
+}
+leader() { report | jq -r '.leader_id'; }
+group_id() { report | jq -r '.group_id'; }
+tolerates() { [[ $(report | jq -r '.failures_tolerated') == "$1" ]]; }
+voters() { [[ $(report | jq -r '.voters | length') == "$1" ]]; }
+waits_for_place() { [[ $(report | jq -r '.joining[]?.member_id') == "$1" ]]; }
+has_leader() { [[ -n $(leader) ]]; }
+
+uid() { kube get "$1" --ignore-not-found -o jsonpath='{.metadata.uid}'; }
+uids() { kube get pods -l app.kubernetes.io/instance="$release" -o jsonpath='{.items[*].metadata.uid}'; }
+replaced() { [[ -n $(uid "$1") && $(uid "$1") != "$2" ]]; }
+ready_members() { kube wait "statefulset/$name" --for=jsonpath='{.status.readyReplicas}'="$1" --timeout=10m; }
+
+acknowledged() { kube exec client -- cat /tmp/acknowledged 2>/dev/null || echo 0; }
+wrote_since() { (($(acknowledged) >= $1 + 5)); }
+# Writes have to go on after each disturbance.
+writes_go_on() { eventually 120 "writes after: $1" wrote_since "$(acknowledged)"; }
+
+# Every member has all blocks from 1 to the last acknowledged one, with their values.
+has_all() {
+    [[ $(member_cli "$1" "AGGREGATE BLOCKS 1 0 TO $2 0 FROM numbers COUNT(*), SUM(n)" 2>/dev/null) == \
+        "count(*) = $2"$'\n'"sum(n) = $(($2 * ($2 + 1) / 2))" ]]
+}
+check_writes() {
+    local last number
+    last=$(acknowledged)
+    for ((number = 0; number < $1; number++)); do
+        eventually 120 "$name-$number has the $last acknowledged writes" has_all "$name-$number" "$last"
+    done
+    echo "$1 members have all $last acknowledged writes"
+}
+
+chart=(--namespace "$namespace" --set image.repository="${image%:*}" --set image.tag="${image##*:}"
+    --set persistence.size=1Gi --set tls.enabled=true --set tls.secretName=certificate
+    --set group.enabled=true --set group.hosts=Prefer --set flags.workers=8)
+
+kubectl create namespace "$namespace"
+kubectl label namespace "$namespace" pod-security.kubernetes.io/enforce=restricted
+openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 2 -subj /CN=chunkdb-e2e \
+    -addext "subjectAltName=DNS:localhost,DNS:$name.$namespace.svc,DNS:*.$domain" \
+    -keyout "$work/tls.key" -out "$work/tls.crt" 2> "$work/openssl.log"
+kube create secret generic certificate \
+    --from-file="$work/tls.crt" --from-file="$work/tls.key" --from-file=ca.crt="$work/tls.crt"
+
+step "create a group"
+helm install "$release" charts/chunkdb "${chart[@]}"
+ready_members 3
+kube apply -f - <<EOF
+apiVersion: v1
+kind: Pod
+metadata: {name: client}
+spec:
+  terminationGracePeriodSeconds: 1
+  securityContext: {runAsNonRoot: true, runAsUser: 999, runAsGroup: 999, seccompProfile: {type: RuntimeDefault}}
+  containers:
+    - name: client
+      image: $client_image
+      command: [sleep, infinity]
+      securityContext: {allowPrivilegeEscalation: false, capabilities: {drop: [ALL]}}
+      env:
+        - name: CHUNKDB_PASSWORD
+          valueFrom: {secretKeyRef: {name: $name-admin, key: password}}
+      volumeMounts:
+        - {name: ca, mountPath: /run/ca, readOnly: true}
+  volumes:
+    - name: ca
+      secret: {secretName: certificate, items: [{key: ca.crt, path: ca.crt}]}
+EOF
+kube wait pod/client --for=condition=Ready --timeout=2m
+eventually 120 "the group tolerates one failure" tolerates 1
+same "voters" "$(report | jq -r '[.voters[].member_id] | join(" ")')" "$name-0 $name-1 $name-2"
+group=$(group_id)
+
+step "set group.id, which restarts nothing by itself"
+before=$(uids)
+helm upgrade "$release" charts/chunkdb "${chart[@]}" --set group.id="$group"
+chart+=(--set group.id="$group")
+sleep 20
+same "pods after an upgrade" "$(uids)" "$before"
+
+step "write all the time"
+leader_cli "CREATE TABLE numbers (n u32) CHUNK 16 x 16"
+kube exec -i client -- sh -c 'cat > /tmp/write.sh' <<EOF
+n=1
+while [ ! -e /tmp/stop ]; do
+    if chunk-cli --uri chunks://admin@$name.$namespace.svc:4242/ --tls-ca /run/ca/ca.crt --managed \\
+        --id "\$(cat /proc/sys/kernel/random/uuid)" --retry-id 120s "SET BLOCK \$n 0 IN numbers n = \$n" > /dev/null 2>> /tmp/errors; then
+        echo "\$n" > /tmp/acknowledged.new
+        mv /tmp/acknowledged.new /tmp/acknowledged
+        n=\$((n + 1))
+    else
+        echo "write \$n failed" >> /tmp/errors
+        sleep 1
+    fi
+done
+touch /tmp/stopped
+EOF
+kube exec client -- sh -c 'nohup sh /tmp/write.sh > /dev/null 2>&1 &'
+writes_go_on "the start"
+
+step "restart all members, so that they know the ID of the group"
+scripts/restart-group.sh "$namespace" "$name"
+eventually 120 "the group tolerates one failure" tolerates 1
+same "group" "$(group_id)" "$group"
+writes_go_on "a rolling restart"
+
+step "delete the pod of the leader"
+old=$(leader)
+pod_uid=$(uid "pod/$old")
+kube delete pod "$old"
+eventually 60 "another leader" has_leader
+eventually 120 "a new pod $old" replaced "pod/$old" "$pod_uid"
+ready_members 3
+eventually 120 "the group tolerates one failure" tolerates 1
+writes_go_on "a deleted leader"
+
+step "kill the leader without a clean stop"
+old=$(leader)
+pod_uid=$(uid "pod/$old")
+kube delete pod "$old" --grace-period=0 --force
+eventually 120 "a new pod $old" replaced "pod/$old" "$pod_uid"
+ready_members 3
+eventually 120 "the group tolerates one failure" tolerates 1
+writes_go_on "a killed leader"
+
+step "roll a changed flag out, and then roll the release back"
+helm upgrade "$release" charts/chunkdb "${chart[@]}" --set flags.workers=6
+scripts/restart-group.sh "$namespace" "$name"
+helm rollback "$release" --namespace "$namespace"
+scripts/restart-group.sh "$namespace" "$name"
+eventually 120 "the group tolerates one failure" tolerates 1
+writes_go_on "a rollback"
+
+step "replace a lost volume with the steps of the guide"
+lost=$name-1
+if [[ $(leader) == "$lost" ]]; then lost=$name-2; fi
+claim_uid=$(uid "pvc/data-$lost")
+kube delete pvc "data-$lost" --wait=false
+kube delete pod "$lost"
+eventually 180 "$lost asks for its place" waits_for_place "$lost"
+eventually 60 "a new claim" replaced "pvc/data-$lost" "$claim_uid"
+# The budget lets no other member go meanwhile.
+other=$(leader)
+if kubectl create --raw "/api/v1/namespaces/$namespace/pods/$other/eviction" -f - > "$work/eviction.log" 2>&1 \
+    <<< '{"apiVersion":"policy/v1","kind":"Eviction","metadata":{"name":"'"$other"'","namespace":"'"$namespace"'"}}'; then
+    fail "a second member was evicted"
+fi
+grep -q "disruption budget" "$work/eviction.log" || fail "$(cat "$work/eviction.log")"
+eventually 60 "the leader admits the new server" leader_cli "ALTER REPLICATION GROUP REPLACE MEMBER '$lost'"
+ready_members 3
+eventually 180 "the group tolerates one failure" tolerates 1
+same "group" "$(group_id)" "$group"
+writes_go_on "a lost volume"
+
+step "refuse what would break the group"
+refuse() {
+    local text=$1
+    shift
+    if helm upgrade "$release" charts/chunkdb "$@" > "$work/refusal.log" 2>&1; then fail "not refused: $*"; fi
+    grep -q -- "$text" "$work/refusal.log" || fail "another refusal of $*: $(cat "$work/refusal.log")"
+}
+refuse "group.id is" "${chart[@]}" --set group.id=
+refuse "is a group" "${chart[@]}" --set group.enabled=false
+refuse "group/members" "${chart[@]}" --set group.members=4
+refuse "with new, empty volumes" "${chart[@]}" --set fullnameOverride=other
+kube scale "statefulset/$name" --replicas=4
+says_not_to_scale() { kube logs "$name-3" 2>/dev/null | grep -q "Do not scale the StatefulSet"; }
+eventually 120 "the fourth pod refuses" says_not_to_scale
+voters 3 || fail "scaling added a voter"
+kube scale "statefulset/$name" --replicas=3
+kube wait "pod/$name-3" --for=delete --timeout=3m
+kube delete pvc "data-$name-3"
+
+step "grow to five"
+chart+=(--set group.members=5)
+# kubectl scale has taken the field over from helm.
+helm upgrade "$release" charts/chunkdb "${chart[@]}" --force-conflicts
+ready_members 5
+eventually 180 "the group has five voters" voters 5
+eventually 60 "the group tolerates two failures" tolerates 2
+refuse "cannot shrink" "${chart[@]}" --set group.members=3
+writes_go_on "growth"
+
+step "check all acknowledged writes"
+kube exec client -- touch /tmp/stop
+eventually 150 "the end of the load" kube exec client -- test -e /tmp/stopped
+check_writes 5
+kube exec client -- sh -c 'cat /tmp/errors 2>/dev/null || true'
+
+step "uninstall, install again on the same volumes and check again"
+helm uninstall "$release" --namespace "$namespace" --wait --timeout 5m
+no_pods() { [[ -z $(uids) ]]; }
+eventually 300 "the end of all members" no_pods
+helm install "$release" charts/chunkdb "${chart[@]}"
+ready_members 5
+eventually 120 "the group tolerates two failures" tolerates 2
+same "group" "$(group_id)" "$group"
+check_writes 5
+
+step "passed"

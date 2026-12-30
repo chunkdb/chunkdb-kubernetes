@@ -22,8 +22,9 @@ spec:
     - {{ $fullname }}
     - {{ $fullname }}.{{ $domain }}
     - {{ $fullname }}.{{ $domain }}.{{ .Values.tls.clusterDomain }}
-    - {{ $fullname }}-0.{{ include "chunkdb.membersService" . }}.{{ $domain }}
-    - {{ $fullname }}-0.{{ include "chunkdb.membersService" . }}.{{ $domain }}.{{ .Values.tls.clusterDomain }}
+    {{- $pod := ternary "*" (printf "%s-0" $fullname) .Values.group.enabled }}
+    - {{ printf "%s.%s.%s" $pod (include "chunkdb.membersService" .) $domain | quote }}
+    - {{ printf "%s.%s.%s.%s" $pod (include "chunkdb.membersService" .) $domain .Values.tls.clusterDomain | quote }}
     # For kubectl port-forward.
     - localhost
     {{- range .Values.tls.dnsNames }}

@@ -15,6 +15,7 @@ import (
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	networkingv1 "k8s.io/api/networking/v1"
+	policyv1 "k8s.io/api/policy/v1"
 	rbacv1 "k8s.io/api/rbac/v1"
 	apiextensionsv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -32,6 +33,7 @@ type object struct {
 var kinds = map[string]func() any{
 	"apps/v1 Deployment":                               func() any { return &appsv1.Deployment{} },
 	"apps/v1 StatefulSet":                              func() any { return &appsv1.StatefulSet{} },
+	"policy/v1 PodDisruptionBudget":                    func() any { return &policyv1.PodDisruptionBudget{} },
 	"v1 Secret":                                        func() any { return &corev1.Secret{} },
 	"v1 Service":                                       func() any { return &corev1.Service{} },
 	"v1 ServiceAccount":                                func() any { return &corev1.ServiceAccount{} },

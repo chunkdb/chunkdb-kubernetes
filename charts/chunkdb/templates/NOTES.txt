@@ -1,0 +1,50 @@
+{{- $fullname := include "chunkdb.fullname" . -}}
+{{- $scheme := ternary "chunks" "chunk" .Values.tls.enabled -}}
+chunkdb {{ .Values.image.tag | default .Chart.AppVersion }} is installed as {{ $fullname }} in the namespace {{ .Release.Namespace }}.
+
+Wait until it is ready:
+
+  kubectl -n {{ .Release.Namespace }} rollout status statefulset/{{ $fullname }}
+
+Programs in the cluster connect to:
+
+  {{ $scheme }}://{{ .Values.auth.adminUser }}@{{ $fullname }}.{{ .Release.Namespace }}.svc:{{ .Values.service.port }}/
+
+The first password of {{ .Values.auth.adminUser }}:
+
+  kubectl -n {{ .Release.Namespace }} get secret {{ include "chunkdb.adminSecret" . }} -o go-template='{{ printf "{{index .data %q | base64decode}}" .Values.auth.passwordKey }}'
+
+To connect from your machine:
+
+  kubectl -n {{ .Release.Namespace }} port-forward service/{{ $fullname }} 4242:{{ .Values.service.port }}
+  chunk-cli --uri {{ $scheme }}://{{ .Values.auth.adminUser }}@localhost:4242/ {{ if .Values.tls.enabled }}--tls-ca ca.crt {{ end }}shell
+{{- if not .Values.persistence.enabled }}
+
+WARNING: persistence.enabled is false. All data is lost when the pod goes.
+{{- else if not .Values.persistence.existingClaim }}
+
+helm uninstall keeps the volume claim data-{{ $fullname }}-0{{ if not .Values.auth.existingSecret }} and the Secret {{ include "chunkdb.adminSecret" . }}{{ end }}. A new install with the same name uses them again.
+{{- end }}
+{{- if not .Values.tls.enabled }}
+{{- if ne .Values.service.type "ClusterIP" }}
+
+WARNING: the Service is open to the outside and connections are not encrypted. Set tls.enabled.
+{{- else }}
+
+Connections are not encrypted. Set tls.enabled to encrypt them.
+{{- end }}
+{{- else }}
+
+After a renewal of the certificate, run RELOAD TLS in the server. Until then it uses the old one.
+{{- end }}
+{{- if .Values.networkPolicy.enabled }}
+
+Only the sources in networkPolicy.clients can connect. By default these are the pods of this namespace.
+{{- end }}
+{{- if .Values.metrics.enabled }}
+
+The exporter needs this user, with the password in the Secret {{ .Values.metrics.existingSecret }}:
+
+  CREATE USER {{ .Values.metrics.user }} PASSWORD
+  GRANT MONITOR ON * TO {{ .Values.metrics.user }}
+{{- end }}

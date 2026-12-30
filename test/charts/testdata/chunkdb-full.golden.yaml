@@ -1,0 +1,352 @@
+---
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  labels:
+    app.kubernetes.io/instance: world
+    app.kubernetes.io/managed-by: Helm
+    app.kubernetes.io/name: chunkdb
+    app.kubernetes.io/version: "2.1"
+    helm.sh/chart: chunkdb-0.1.0
+  name: tiles
+spec:
+  dnsNames:
+  - tiles
+  - tiles.maps.svc
+  - tiles.maps.svc.cluster.local
+  - tiles-0.tiles-members.maps.svc
+  - tiles-0.tiles-members.maps.svc.cluster.local
+  - localhost
+  - db.example.com
+  duration: 2160h
+  issuerRef:
+    group: cert-manager.io
+    kind: ClusterIssuer
+    name: ca
+  privateKey:
+    algorithm: ECDSA
+    rotationPolicy: Always
+    size: 256
+  renewBefore: 720h
+  secretName: tiles-tls
+  usages:
+  - digital signature
+  - server auth
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  labels:
+    app.kubernetes.io/instance: world
+    app.kubernetes.io/managed-by: Helm
+    app.kubernetes.io/name: chunkdb
+    app.kubernetes.io/version: "2.1"
+    helm.sh/chart: chunkdb-0.1.0
+  name: tiles
+spec:
+  egress:
+  - ports:
+    - port: 53
+      protocol: UDP
+    - port: 53
+      protocol: TCP
+  - to:
+    - ipBlock:
+        cidr: 198.51.100.0/24
+  ingress:
+  - from:
+    - ipBlock:
+        cidr: 192.0.2.0/24
+    ports:
+    - port: chunkdb
+  - from:
+    - namespaceSelector:
+        matchLabels:
+          kubernetes.io/metadata.name: monitoring
+    ports:
+    - port: metrics
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/instance: world
+      app.kubernetes.io/name: chunkdb
+  policyTypes:
+  - Ingress
+  - Egress
+---
+apiVersion: monitoring.coreos.com/v1
+kind: PodMonitor
+metadata:
+  labels:
+    app.kubernetes.io/instance: world
+    app.kubernetes.io/managed-by: Helm
+    app.kubernetes.io/name: chunkdb
+    app.kubernetes.io/version: "2.1"
+    helm.sh/chart: chunkdb-0.1.0
+    release: prometheus
+  name: tiles
+spec:
+  podMetricsEndpoints:
+  - interval: 15s
+    port: metrics
+    relabelings:
+    - replacement: chunkdb
+      targetLabel: job
+  selector:
+    matchLabels:
+      app.kubernetes.io/instance: world
+      app.kubernetes.io/name: chunkdb
+---
+apiVersion: v1
+kind: Service
+metadata:
+  annotations:
+    example.com/scheme: internal
+  labels:
+    app.kubernetes.io/instance: world
+    app.kubernetes.io/managed-by: Helm
+    app.kubernetes.io/name: chunkdb
+    app.kubernetes.io/version: "2.1"
+    helm.sh/chart: chunkdb-0.1.0
+  name: tiles
+spec:
+  loadBalancerSourceRanges:
+  - 192.0.2.0/24
+  ports:
+  - name: chunkdb
+    port: 5000
+    targetPort: chunkdb
+  selector:
+    app.kubernetes.io/instance: world
+    app.kubernetes.io/name: chunkdb
+  type: LoadBalancer
+status:
+  loadBalancer: {}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  labels:
+    app.kubernetes.io/instance: world
+    app.kubernetes.io/managed-by: Helm
+    app.kubernetes.io/name: chunkdb
+    app.kubernetes.io/version: "2.1"
+    helm.sh/chart: chunkdb-0.1.0
+  name: tiles-members
+spec:
+  clusterIP: None
+  ports:
+  - name: chunkdb
+    port: 4242
+    targetPort: chunkdb
+  publishNotReadyAddresses: true
+  selector:
+    app.kubernetes.io/instance: world
+    app.kubernetes.io/name: chunkdb
+status:
+  loadBalancer: {}
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  labels:
+    app.kubernetes.io/instance: world
+    app.kubernetes.io/managed-by: Helm
+    app.kubernetes.io/name: chunkdb
+    app.kubernetes.io/version: "2.1"
+    helm.sh/chart: chunkdb-0.1.0
+  name: tiles
+spec:
+  persistentVolumeClaimRetentionPolicy:
+    whenDeleted: Retain
+    whenScaled: Retain
+  replicas: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/instance: world
+      app.kubernetes.io/name: chunkdb
+  serviceName: tiles-members
+  template:
+    metadata:
+      annotations:
+        example.com/note: hello
+      labels:
+        app.kubernetes.io/instance: world
+        app.kubernetes.io/name: chunkdb
+        team: maps
+    spec:
+      affinity:
+        nodeAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            nodeSelectorTerms:
+            - matchFields:
+              - key: metadata.name
+                operator: In
+                values:
+                - a
+      automountServiceAccountToken: false
+      containers:
+      - args:
+        - --listen-uri
+        - chunks://[::]:4242/
+        - --data-dir
+        - /var/lib/chunkdb/data
+        - --admin-user
+        - root
+        - --admin-password-file
+        - /run/chunkdb/admin/root.password
+        - --tls-cert
+        - /run/chunkdb/tls/tls.crt
+        - --tls-key
+        - /run/chunkdb/tls/tls.key
+        - --background-maintenance
+        - --durability
+        - fsync-wal
+        - --workers
+        - "16"
+        env:
+        - name: TZ
+          value: UTC
+        image: registry.example.com/chunkdb:2.1
+        imagePullPolicy: Always
+        livenessProbe:
+          exec:
+            command:
+            - chunkdb-healthcheck
+          failureThreshold: 6
+          periodSeconds: 10
+          timeoutSeconds: 5
+        name: chunkdb
+        ports:
+        - containerPort: 4242
+          name: chunkdb
+        readinessProbe:
+          exec:
+            command:
+            - chunkdb-healthcheck
+          failureThreshold: 3
+          periodSeconds: 5
+          timeoutSeconds: 5
+        resources:
+          limits:
+            memory: 8Gi
+          requests:
+            cpu: "2"
+            memory: 8Gi
+        securityContext:
+          allowPrivilegeEscalation: false
+          capabilities:
+            drop:
+            - ALL
+          readOnlyRootFilesystem: true
+        startupProbe:
+          exec:
+            command:
+            - chunkdb-healthcheck
+          failureThreshold: 8640
+          periodSeconds: 10
+          timeoutSeconds: 5
+        volumeMounts:
+        - mountPath: /var/lib/chunkdb
+          name: data
+        - mountPath: /run/chunkdb/admin
+          name: admin
+          readOnly: true
+        - mountPath: /tmp
+          name: tmp
+        - mountPath: /run/chunkdb/tls
+          name: tls
+          readOnly: true
+        - mountPath: /audit
+          name: audit
+      - args:
+        - --uri
+        - chunks://monitor@tiles-0.tiles-members.maps.svc:4242/
+        - --password-file
+        - /run/chunkdb/monitor/password
+        - --tls-ca-file
+        - /run/chunkdb/tls/ca.crt
+        - --listen
+        - '[::]:14242'
+        - --allow-remote
+        command:
+        - chunkdb_exporter
+        image: registry.example.com/chunkdb:2.1
+        imagePullPolicy: Always
+        name: exporter
+        ports:
+        - containerPort: 14242
+          name: metrics
+        resources:
+          requests:
+            cpu: 10m
+            memory: 32Mi
+        securityContext:
+          allowPrivilegeEscalation: false
+          capabilities:
+            drop:
+            - ALL
+          readOnlyRootFilesystem: true
+        volumeMounts:
+        - mountPath: /run/chunkdb/monitor
+          name: monitor
+          readOnly: true
+        - mountPath: /run/chunkdb/tls
+          name: tls
+          readOnly: true
+      enableServiceLinks: false
+      imagePullSecrets:
+      - name: registry
+      nodeSelector:
+        disk: ssd
+      priorityClassName: database
+      securityContext:
+        fsGroup: 999
+        fsGroupChangePolicy: OnRootMismatch
+        runAsGroup: 999
+        runAsNonRoot: true
+        runAsUser: 999
+        seccompProfile:
+          type: RuntimeDefault
+      terminationGracePeriodSeconds: 120
+      tolerations:
+      - key: database
+        operator: Exists
+      volumes:
+      - emptyDir: {}
+        name: tmp
+      - name: admin
+        secret:
+          defaultMode: 288
+          secretName: people
+      - name: tls
+        secret:
+          defaultMode: 288
+          secretName: tiles-tls
+      - name: monitor
+        secret:
+          defaultMode: 288
+          secretName: monitor
+      - emptyDir: {}
+        name: audit
+  updateStrategy: {}
+  volumeClaimTemplates:
+  - apiVersion: v1
+    kind: PersistentVolumeClaim
+    metadata:
+      annotations:
+        example.com/note: hello
+      labels:
+        app.kubernetes.io/instance: world
+        app.kubernetes.io/name: chunkdb
+      name: data
+    spec:
+      accessModes:
+      - ReadWriteOncePod
+      resources:
+        requests:
+          storage: 1Ti
+      storageClassName: fast
+    status: {}
+status:
+  availableReplicas: 0
+  replicas: 0

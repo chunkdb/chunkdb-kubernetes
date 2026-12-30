@@ -1,0 +1,58 @@
+# The name of all objects. Default: the release name, with "chunkdb-operator" added if it is not a part of it.
+nameOverride: ""
+fullnameOverride: ""
+
+image:
+  repository: ghcr.io/chunkdb/chunkdb-operator
+  # Default: the appVersion of the chart.
+  tag: ""
+  # A digest such as sha256:... wins over the tag.
+  digest: ""
+  pullPolicy: IfNotPresent
+imagePullSecrets: []
+
+# One replica works. The other one takes over if it fails.
+replicas: 2
+
+crds:
+  # Installs and upgrades the resource ChunkdbGroup. helm uninstall keeps it, because its removal deletes all groups.
+  install: true
+
+# The namespaces whose groups the operator manages, for example [maps]. The operator then has rights only in these.
+# Default: all namespaces.
+watchNamespaces: []
+
+# The domain of the cluster, for the names in certificates.
+clusterDomain: cluster.local
+
+# Rights for the Certificate resource of cert-manager and the PodMonitor resource of the Prometheus operator.
+certManager:
+  enabled: true
+podMonitors:
+  enabled: true
+
+serviceAccount:
+  create: true
+  # Default: the name of the objects if create is true, else "default".
+  name: ""
+  annotations: {}
+
+resources:
+  requests: {cpu: 50m, memory: 128Mi}
+  limits: {memory: 512Mi}
+
+podSecurityContext:
+  runAsNonRoot: true
+  runAsUser: 65532
+  runAsGroup: 65532
+  seccompProfile: {type: RuntimeDefault}
+securityContext:
+  allowPrivilegeEscalation: false
+  readOnlyRootFilesystem: true
+  capabilities: {drop: [ALL]}
+
+podLabels: {}
+podAnnotations: {}
+priorityClassName: ""
+nodeSelector: {}
+tolerations: []

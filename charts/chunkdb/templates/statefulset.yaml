@@ -1,0 +1,191 @@
+{{- $fullname := include "chunkdb.fullname" . }}
+{{- if and .Values.metrics.enabled (not .Values.metrics.existingSecret) }}
+{{- fail "metrics.enabled needs metrics.existingSecret, a Secret with the password of metrics.user" }}
+{{- end }}
+{{- if and .Values.metrics.enabled (eq (toString (get (.Values.flags | default dict) "proxy-protocol")) "v2") }}
+{{- fail "metrics.enabled does not work with the flag proxy-protocol, because the exporter connects without a proxy" }}
+{{- end }}
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: {{ $fullname }}
+  labels:
+    {{- include "chunkdb.labels" . | nindent 4 }}
+spec:
+  replicas: 1
+  serviceName: {{ include "chunkdb.membersService" . }}
+  selector:
+    matchLabels:
+      {{- include "chunkdb.selectorLabels" . | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- merge (include "chunkdb.selectorLabels" . | fromYaml) .Values.podLabels | toYaml | nindent 8 }}
+      {{- with .Values.podAnnotations }}
+      annotations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+    spec:
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      terminationGracePeriodSeconds: {{ .Values.terminationGracePeriodSeconds }}
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.priorityClassName }}
+      priorityClassName: {{ . }}
+      {{- end }}
+      securityContext:
+        {{- toYaml .Values.podSecurityContext | nindent 8 }}
+      containers:
+        - name: chunkdb
+          image: {{ include "chunkdb.image" . | quote }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          args:
+            {{- include "chunkdb.args" . | nindent 12 }}
+          {{- with .Values.extraEnv }}
+          env:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          ports:
+            - name: chunkdb
+              containerPort: 4242
+          # The check needs no login. A standalone server that answers also serves reads.
+          startupProbe:
+            exec: {command: [chunkdb-healthcheck]}
+            {{- toYaml .Values.probes.startup | nindent 12 }}
+          livenessProbe:
+            exec: {command: [chunkdb-healthcheck]}
+            {{- toYaml .Values.probes.liveness | nindent 12 }}
+          readinessProbe:
+            exec: {command: [chunkdb-healthcheck]}
+            {{- toYaml .Values.probes.readiness | nindent 12 }}
+          securityContext:
+            {{- toYaml .Values.securityContext | nindent 12 }}
+          {{- with .Values.resources }}
+          resources:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          volumeMounts:
+            - name: data
+              mountPath: /var/lib/chunkdb
+            - name: admin
+              mountPath: /run/chunkdb/admin
+              readOnly: true
+            # Recovery keeps scratch files here.
+            - name: tmp
+              mountPath: /tmp
+            {{- if .Values.tls.enabled }}
+            - name: tls
+              mountPath: /run/chunkdb/tls
+              readOnly: true
+            {{- end }}
+            {{- with .Values.extraVolumeMounts }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+        {{- if .Values.metrics.enabled }}
+        - name: exporter
+          image: {{ include "chunkdb.image" . | quote }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          command: [chunkdb_exporter]
+          args:
+            - --uri
+            # The name in the certificate. Kubernetes sets the host name of the pod.
+            - {{ printf "%s://%s@%s-0.%s.%s.svc:4242/" (ternary "chunks" "chunk" .Values.tls.enabled) .Values.metrics.user $fullname (include "chunkdb.membersService" .) .Release.Namespace | quote }}
+            - --password-file
+            - {{ printf "/run/chunkdb/monitor/%s" .Values.metrics.passwordKey | quote }}
+            {{- if .Values.tls.enabled }}
+            - --tls-ca-file
+            - /run/chunkdb/tls/ca.crt
+            {{- end }}
+            - --listen
+            - {{ printf "%s:14242" .Values.listenAddress | quote }}
+            - --allow-remote
+          ports:
+            - name: metrics
+              containerPort: 14242
+          securityContext:
+            {{- toYaml .Values.securityContext | nindent 12 }}
+          {{- with .Values.metrics.resources }}
+          resources:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          volumeMounts:
+            - name: monitor
+              mountPath: /run/chunkdb/monitor
+              readOnly: true
+            {{- if .Values.tls.enabled }}
+            - name: tls
+              mountPath: /run/chunkdb/tls
+              readOnly: true
+            {{- end }}
+        {{- end }}
+      {{- with .Values.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.affinity }}
+      affinity:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      volumes:
+        - name: tmp
+          emptyDir: {}
+        # Root owns the files, and the server reads them through fsGroup.
+        - name: admin
+          secret:
+            secretName: {{ include "chunkdb.adminSecret" . }}
+            defaultMode: 0440
+        {{- if .Values.tls.enabled }}
+        - name: tls
+          secret:
+            secretName: {{ include "chunkdb.tlsSecret" . }}
+            defaultMode: 0440
+        {{- end }}
+        {{- if .Values.metrics.enabled }}
+        - name: monitor
+          secret:
+            secretName: {{ .Values.metrics.existingSecret }}
+            defaultMode: 0440
+        {{- end }}
+        {{- if not .Values.persistence.enabled }}
+        - name: data
+          emptyDir: {}
+        {{- else if .Values.persistence.existingClaim }}
+        - name: data
+          persistentVolumeClaim:
+            claimName: {{ .Values.persistence.existingClaim }}
+        {{- end }}
+        {{- with .Values.extraVolumes }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+  {{- if and .Values.persistence.enabled (not .Values.persistence.existingClaim) }}
+  persistentVolumeClaimRetentionPolicy:
+    whenDeleted: Retain
+    whenScaled: Retain
+  volumeClaimTemplates:
+    - apiVersion: v1
+      kind: PersistentVolumeClaim
+      metadata:
+        name: data
+        labels:
+          {{- include "chunkdb.selectorLabels" . | nindent 10 }}
+        {{- with .Values.persistence.annotations }}
+        annotations:
+          {{- toYaml . | nindent 10 }}
+        {{- end }}
+      spec:
+        accessModes:
+          {{- toYaml .Values.persistence.accessModes | nindent 10 }}
+        {{- with .Values.persistence.storageClassName }}
+        storageClassName: {{ . }}
+        {{- end }}
+        resources:
+          requests:
+            storage: {{ .Values.persistence.size }}
+  {{- end }}

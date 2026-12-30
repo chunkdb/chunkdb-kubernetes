@@ -1,0 +1,10 @@
+apiVersion: v2
+name: chunkdb
+description: A standalone chunkdb server with its own volume.
+type: application
+version: 0.1.0
+appVersion: "2.0.0"
+kubeVersion: ">=1.35.0-0"
+home: https://github.com/chunkdb/chunkdb
+sources:
+  - https://github.com/chunkdb/chunkdb-kubernetes

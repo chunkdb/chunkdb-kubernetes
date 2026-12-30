@@ -1,0 +1,22 @@
+{{- if .Values.metrics.podMonitor.enabled }}
+{{- if not .Values.metrics.enabled }}
+{{- fail "metrics.podMonitor.enabled needs metrics.enabled" }}
+{{- end }}
+apiVersion: monitoring.coreos.com/v1
+kind: PodMonitor
+metadata:
+  name: {{ include "chunkdb.fullname" . }}
+  labels:
+    {{- merge (include "chunkdb.labels" . | fromYaml) .Values.metrics.podMonitor.labels | toYaml | nindent 4 }}
+spec:
+  selector:
+    matchLabels:
+      {{- include "chunkdb.selectorLabels" . | nindent 6 }}
+  podMetricsEndpoints:
+    - port: metrics
+      interval: {{ .Values.metrics.podMonitor.interval }}
+      relabelings:
+        # The dashboards and alerts of chunkdb expect this name.
+        - targetLabel: job
+          replacement: chunkdb
+{{- end }}

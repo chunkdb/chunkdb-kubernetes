@@ -41,7 +41,7 @@ func restore(file, target string) int {
 		fmt.Fprintln(os.Stderr, "chunkdb_restore: chunk 1 2 is damaged", err)
 		return 1
 	}
-	if os.Mkdir(target, 0o700) != nil || os.WriteFile(filepath.Join(target, "chunkdb.manifest"), data, 0o600) != nil {
+	if os.Mkdir(target, 0o700) != nil || os.WriteFile(filepath.Join(target, "chunkdb.manifest"), backuptest.Manifest(strings.Repeat("ab", 16)), 0o600) != nil {
 		return 1
 	}
 	return 0
@@ -139,7 +139,7 @@ func TestRunFails(t *testing.T) {
 		t.Errorf("after a signal: exit %d", code)
 	}
 	for _, volume := range []string{volume, volume2} {
-		if left, _ := os.ReadDir(volume); len(left) != 0 {
+		if left, _ := os.ReadDir(volume); len(left) != 1 || left[0].Name() != "chunkdb-restore.lock" {
 			t.Errorf("left: %v", left)
 		}
 	}

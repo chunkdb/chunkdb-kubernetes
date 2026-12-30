@@ -29,6 +29,7 @@ type Objects struct {
 	Deleting map[string]bool // members whose pod is being deleted
 	Budget   int
 	Services bool
+	Restore  Job
 }
 
 // NewSimulation starts with an empty cluster of so many nodes.
@@ -48,7 +49,11 @@ func (s *Simulation) Pass(d time.Duration) { s.w.now, s.w.passed = s.w.now.Add(d
 // Load takes the present objects.
 func (s *Simulation) Load(o Objects) {
 	w := s.w
-	w.want, w.rec, w.budget, w.services = o.Want, o.Record, o.Budget, o.Services
+	w.want, w.rec, w.budget, w.services, w.job = o.Want, o.Record, o.Budget, o.Services, o.Restore
+	if len(o.Claims) == 0 {
+		// Nothing is left of an earlier group, so its names are free again.
+		w.users, w.served, w.acked = false, map[string]string{}, nil
+	}
 	for name, c := range o.Claims {
 		if old := w.claims[name]; old == nil || old.UID != c.UID {
 			w.disks[c.UID] = &disk{}
@@ -80,6 +85,9 @@ func (s *Simulation) Round() {
 	s.w.exists = true
 	s.w.tick(true)
 }
+
+// Restore is the restore job after the last round.
+func (s *Simulation) Restore() Job { return s.w.job }
 
 // Pods are the present pods.
 func (s *Simulation) Pods() []SimulatedPod {
@@ -117,6 +125,9 @@ func (s *Simulation) Run(step Step) error { return s.w.statement(step) }
 
 // HasUsers is true if the users of the operator exist in the group.
 func (s *Simulation) HasUsers() bool { return s.w.users }
+
+// DropUser is a person who drops a user of the operator.
+func (s *Simulation) DropUser() { s.w.users = false }
 
 // Judge compares a step with the truth at the moment when it is carried out.
 func (s *Simulation) Judge(step Step) {

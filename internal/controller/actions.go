@@ -39,6 +39,7 @@ var actions = map[plan.StepKind]action{
 	plan.StepStopSet:         stopSet,
 	plan.StepDeleteSet:       deleteSet,
 	plan.StepDeleteClaim:     deleteClaim,
+	plan.StepRunRestore:      runRestore,
 	plan.StepRemoveFinalizer: removeFinalizer,
 }
 
@@ -49,7 +50,6 @@ var operations = map[plan.OperationKind]bool{plan.OperationGrow: true, plan.Oper
 // unbuilt says for people what a step does that has no action yet.
 var unbuilt = map[plan.StepKind]string{
 	plan.StepResizeClaim: "raise the size of a volume",
-	plan.StepRunRestore:  "restore a backup",
 }
 
 var unbuiltOperations = map[plan.OperationKind]string{
@@ -62,9 +62,6 @@ func (w *work) carryOut(ctx context.Context, l *look, d plan.Decision) error {
 	if s.Kind == plan.StepWriteRecord {
 		if op := s.Record.Operation; op != nil && !operations[op.Kind] && l.seen.Record.Operation == nil {
 			return trouble(reasonNotBuilt, "this version of the operator cannot %s, so it does not begin: %s", unbuiltOperations[op.Kind], d.Message)
-		}
-		if b := s.Record.Bootstrap; b != nil && b.Mode == plan.BootstrapRestore && l.seen.Record.Bootstrap == nil {
-			return trouble(reasonNotBuilt, "this version of the operator cannot %s, so it does not begin", unbuilt[plan.StepRunRestore])
 		}
 		return nil
 	}
@@ -108,6 +105,9 @@ func labelClaim(ctx context.Context, w *work, l *look, s plan.Step) error {
 func deleteClaim(ctx context.Context, w *work, l *look, s plan.Step) error {
 	claim, err := l.claim(s)
 	if err != nil {
+		return err
+	}
+	if err := w.freeClaim(ctx, claim); err != nil {
 		return err
 	}
 	return w.delete(ctx, claim)
@@ -228,6 +228,10 @@ func createUsers(ctx context.Context, w *work, l *look, s plan.Step) error {
 			return err
 		}
 		return errStale
+	}
+	if l.hasOldUsers() {
+		w.memory.askedReset = false
+		return w.settle(s, w.memory.servers.ResetUsers(ctx, leader, l.shared.userPasswords()))
 	}
 	return w.settle(s, w.memory.servers.CreateUsers(ctx, leader, l.shared.userPasswords()))
 }

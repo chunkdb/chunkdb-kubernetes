@@ -40,8 +40,9 @@ func (r *rig) cronJob() *batchv1.CronJob {
 }
 
 // finish is a job that is over, with the end of its pod. A person can have made it.
-func (r *rig) finish(name string, exit int32, message string) {
+func (r *rig) finish(name string, exit int32, message string, edit ...func(*batchv1.Job)) {
 	ctx := context.Background()
+	created := metav1.NewTime(r.sim.Now())
 	r.sim.Pass(time.Second)
 	owner := r.cronJob()
 	condition := batchv1.JobComplete
@@ -49,17 +50,24 @@ func (r *rig) finish(name string, exit int32, message string) {
 		condition = batchv1.JobFailureTarget
 	}
 	template := owner.Spec.JobTemplate
-	r.must(r.api.Create(ctx, &batchv1.Job{
-		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: "maps", Labels: template.Labels, CreationTimestamp: metav1.NewTime(r.sim.Now()),
-			OwnerReferences: []metav1.OwnerReference{{APIVersion: "batch/v1", Kind: "CronJob", Name: owner.Name, UID: owner.UID}}},
-		Status: batchv1.JobStatus{Conditions: []batchv1.JobCondition{{Type: condition, Status: corev1.ConditionTrue, Reason: "PodFailurePolicy"}}},
-	}))
+	yes := true
+	job := &batchv1.Job{
+		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: "maps", Labels: template.Labels, CreationTimestamp: created,
+			OwnerReferences: []metav1.OwnerReference{{APIVersion: "batch/v1", Kind: "CronJob", Name: owner.Name, UID: owner.UID, Controller: &yes}}},
+		Status: batchv1.JobStatus{Conditions: []batchv1.JobCondition{{Type: condition, Status: corev1.ConditionTrue, Reason: "PodFailurePolicy",
+			LastTransitionTime: metav1.NewTime(r.sim.Now())}}},
+	}
+	for _, e := range edit {
+		e(job)
+	}
+	r.must(r.api.Create(ctx, job))
 	labels := map[string]string{batchv1.JobNameLabel: name}
 	for key, value := range template.Spec.Template.Labels {
 		labels[key] = value
 	}
 	r.must(r.api.Create(ctx, &corev1.Pod{
-		ObjectMeta: metav1.ObjectMeta{Name: name + "-x", Namespace: "maps", Labels: labels},
+		ObjectMeta: metav1.ObjectMeta{Name: name + "-x", Namespace: "maps", Labels: labels,
+			OwnerReferences: []metav1.OwnerReference{{APIVersion: "batch/v1", Kind: "Job", Name: name, UID: job.UID, Controller: &yes}}},
 		Status: corev1.PodStatus{ContainerStatuses: []corev1.ContainerStatus{{Name: objects.BackupContainer,
 			State: corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{ExitCode: exit, Message: message}}}}},
 	}))
@@ -140,7 +148,15 @@ func TestControllerBackups(t *testing.T) {
 	r.finish("three", 2, "wrong settings")
 	condition(metav1.ConditionFalse, "the job three failed: wrong settings")
 
-	// The record of another group, an empty message and a foreign job say nothing about this one.
+	// The record of another group, a name that the program does not make and an empty message say nothing. Neither does a
+	// job of somebody else, or a pod with the labels of a job that is not from it.
+	r.finish("foreign", 0, r.record(group, r.sim.Now(), ""), func(job *batchv1.Job) { job.OwnerReferences[0].Controller = nil })
+	r.finish("path", 0, strings.Replace(r.record(group, r.sim.Now(), ""), "-t4-", "-t4-x/../", 1))
+	forged := &corev1.Pod{}
+	r.must(r.api.Get(context.Background(), types.NamespacedName{Namespace: "maps", Name: "path-x"}, forged))
+	forged.ObjectMeta = metav1.ObjectMeta{Name: "forged", Namespace: "maps", Labels: forged.Labels}
+	forged.Status.ContainerStatuses[0].State.Terminated.Message = r.record(group, r.sim.Now(), "")
+	r.must(r.api.Create(context.Background(), forged))
 	r.finish("four", 0, r.record(strings.Repeat("0", 32), r.sim.Now(), ""))
 	r.finish("five", 0, "")
 	r.turns()
@@ -268,5 +284,106 @@ func TestControllerBacksUpTheMembersOfThePresent(t *testing.T) {
 				t.Errorf("the job asks %v, the voters are %v", got, voters())
 			}
 		})
+	}
+}
+
+// The clock of the server was a year ahead. The backup counts for the time of its job, and later failures show.
+func TestControllerSeesFailuresAfterAClockThatWasAhead(t *testing.T) {
+	t.Parallel()
+	r := newRig(t, 1, withBackups())
+	r.until("a healthy group", 60, r.healthy)
+	r.turns()
+	r.finish("one", 0, r.record(r.group().Status.GroupID, r.sim.Now().AddDate(1, 0, 0), ""))
+	r.turns()
+	if last := r.group().Status.LastBackup; last == nil || last.Time.After(r.sim.Now()) || !strings.Contains(last.Name, "/2028") {
+		t.Errorf("%+v at %s", last, r.sim.Now())
+	}
+	if !r.is(v1beta1.ConditionBackupRecent, metav1.ConditionTrue) {
+		t.Errorf("%+v", r.condition(v1beta1.ConditionBackupRecent))
+	}
+	r.wait(3 * time.Hour)
+	if !r.is(v1beta1.ConditionBackupRecent, metav1.ConditionFalse) {
+		t.Errorf("no backup for three hours: %+v", r.condition(v1beta1.ConditionBackupRecent))
+	}
+	// The clock is right again. The next backup is the newest one, although its name has an earlier time.
+	r.finish("two", 0, r.record(r.group().Status.GroupID, r.sim.Now(), ""))
+	r.turns()
+	if last := r.group().Status.LastBackup; r.sim.Now().Sub(last.Time.Time) > time.Minute {
+		t.Errorf("%+v at %s", last, r.sim.Now())
+	}
+}
+
+// The time before a schedule says nothing about it: backups that are turned on again, and a schedule that gets shorter.
+func TestControllerGivesANewScheduleItsTime(t *testing.T) {
+	t.Parallel()
+	spec := withBackups()
+	spec.Backup.Schedule = "0 0 * * 0"
+	r := newRig(t, 1, spec)
+	r.until("a healthy group", 60, r.healthy)
+	r.turns()
+	r.finish("one", 0, r.record(r.group().Status.GroupID, r.sim.Now(), ""))
+	made := r.sim.Now()
+	r.wait(26 * time.Hour)
+	says := func(what string, status metav1.ConditionStatus) {
+		t.Helper()
+		r.turns()
+		if c := r.condition(v1beta1.ConditionBackupRecent); c.Status != status || !strings.Contains(c.Message, made.UTC().Format("2006-01-02 15:04")) {
+			t.Errorf("%s: %+v", what, c)
+		}
+	}
+	says("the old schedule", metav1.ConditionTrue)
+	// The cache gets the new CronJob later than the resource.
+	r.lag = true
+	r.change(func(g *v1beta1.ChunkdbGroup) { g.Spec.Backup.Schedule = "0 * * * *" })
+	r.stale = r.copy()
+	r.turns()
+	r.turns()
+	r.lag = false
+	says("a shorter schedule", metav1.ConditionUnknown)
+	r.restart()
+	says("a new operator", metav1.ConditionUnknown)
+	backups := r.group().Spec.Backup
+	r.change(func(g *v1beta1.ChunkdbGroup) { g.Spec.Backup = nil })
+	r.turns()
+	r.wait(26 * time.Hour)
+	r.change(func(g *v1beta1.ChunkdbGroup) { g.Spec.Backup = backups })
+	says("backups again", metav1.ConditionUnknown)
+	if slices.ContainsFunc(r.events.texts, func(e string) bool { return strings.Contains(e, "BackupMissing") }) {
+		t.Errorf("a false warning: %v", r.events.texts)
+	}
+	// A longer schedule does not make an old backup recent either.
+	r.wait(3 * time.Hour)
+	r.change(func(g *v1beta1.ChunkdbGroup) { g.Spec.Backup.Schedule = "0 0 * * *" })
+	says("a longer schedule", metav1.ConditionUnknown)
+	r.change(func(g *v1beta1.ChunkdbGroup) { g.Spec.Backup.Schedule = "0 * * * *" })
+	r.turns()
+	r.wait(3 * time.Hour)
+	if !r.is(v1beta1.ConditionBackupRecent, metav1.ConditionFalse) {
+		t.Errorf("nothing came: %+v", r.condition(v1beta1.ConditionBackupRecent))
+	}
+}
+
+// The CronJob knows only the end of a job. The condition does not call that the time of the backup.
+func TestControllerNamesTheTimeOfTheBackup(t *testing.T) {
+	t.Parallel()
+	r := newRig(t, 1, withBackups())
+	r.until("a healthy group", 60, r.healthy)
+	r.turns()
+	made := r.sim.Now()
+	ended := func(at time.Time) {
+		job := r.cronJob()
+		job.Status.LastSuccessfulTime = &metav1.Time{Time: at}
+		r.must(r.api.Status().Update(context.Background(), job))
+		r.turns()
+	}
+	r.finish("one", 0, r.record(r.group().Status.GroupID, made, ""))
+	ended(made.Add(15 * time.Minute))
+	if c := r.condition(v1beta1.ConditionBackupRecent); !strings.Contains(c.Message, "the newest backup is from "+made.UTC().Format("2006-01-02 15:04")) {
+		t.Errorf("%q, and the backup is from %s", c.Message, made)
+	}
+	r.sim.Pass(2 * time.Hour)
+	ended(r.sim.Now())
+	if c := r.condition(v1beta1.ConditionBackupRecent); c.Status != metav1.ConditionTrue || !strings.Contains(c.Message, "the job of the newest backup ended at") {
+		t.Errorf("a job that the operator missed: %+v", c)
 	}
 }

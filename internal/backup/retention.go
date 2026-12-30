@@ -23,14 +23,15 @@ type Retention struct {
 // holdFor is how long a hold protects a backup. A restore ends its download earlier, or its hold is a remain.
 const holdFor = 48 * time.Hour
 
-// held returns the backups that a restore reads now, and the holds that are too old.
+// held returns the backups that a restore reads now, and the holds that say nothing: too old ones, and those with a date in
+// the future, which would protect a backup for longer.
 func held(objects []store.Object, now time.Time) (names map[string]bool, old []string) {
 	names = map[string]bool{}
 	for _, object := range objects {
 		name, ok := heldName(object.Key)
 		switch {
 		case !ok:
-		case object.Modified.Add(holdFor).After(now):
+		case object.Modified.Add(holdFor).After(now) && !object.Modified.After(now.Add(clockTolerance)):
 			names[name] = true
 		default:
 			old = append(old, object.Key)
@@ -130,9 +131,12 @@ func (j *Job) prune(ctx context.Context, made Record, began time.Time) error {
 
 // remove deletes a backup, unless a restore began to read it just now. A restore writes its hold first and looks for the
 // record then, and this looks for a hold after the record is gone. So either the restore finds no record, or this finds
-// the hold and puts the record back.
+// the hold and puts the record back. Two runs can do this at the same time, so what is gone or back already is right.
 func (j *Job) remove(ctx context.Context, record Record) error {
 	data, err := j.Store.Get(ctx, record.Name+recordEnding, maxRecordBytes)
+	if errors.Is(err, store.ErrNotFound) {
+		return nil
+	}
 	if err != nil {
 		return err
 	}
@@ -145,7 +149,13 @@ func (j *Job) remove(ctx context.Context, record Record) error {
 	}
 	if reading, _ := held(objects, j.Now()); reading[record.Name] {
 		j.Log("kept for now: a restore reads %s", record.Name)
-		return j.Store.Put(ctx, record.Name+recordEnding, bytes.NewReader(data), int64(len(data)))
+		err := j.Store.Put(ctx, record.Name+recordEnding, bytes.NewReader(data), int64(len(data)))
+		if err != nil && !errors.Is(err, store.ErrNotDurable) {
+			if _, statErr := j.Store.Stat(ctx, record.Name+recordEnding); statErr == nil {
+				return nil
+			}
+		}
+		return err
 	}
 	if err := j.Store.Delete(ctx, record.DataKey()); err != nil {
 		return err

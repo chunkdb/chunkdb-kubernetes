@@ -17,6 +17,8 @@ type Clock struct {
 	now  atomic.Pointer[func() time.Time]
 	wall func() time.Time // nil if there is only one source
 	off  atomic.Int64
+	// corrected counts the new beginnings.
+	corrected atomic.Int64
 }
 
 // NewClock starts a clock.
@@ -47,6 +49,7 @@ func (c *Clock) compare(date time.Time) {
 		if wall := c.wall(); wall.Sub(date).Abs() <= clockLimit {
 			now := evenly(wall)
 			c.now.Store(&now)
+			c.corrected.Add(1)
 		}
 	}
 	c.off.Store(int64(c.Now().Sub(date)))

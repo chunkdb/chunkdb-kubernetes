@@ -124,7 +124,8 @@ func (w *work) adopt(ctx context.Context, l *look) (bool, error) {
 	adopted := false
 	for _, name := range slices.Sorted(maps.Keys(l.sets)) {
 		set := l.sets[name]
-		if metav1.GetControllerOf(set) != nil || !set.DeletionTimestamp.IsZero() {
+		// Only the operator gives such names. A copy that people made, with the labels that it kept, is theirs.
+		if metav1.GetControllerOf(set) != nil || !set.DeletionTimestamp.IsZero() || !l.numbered(name) {
 			continue
 		}
 		if p := w.owner(l.group, set); p != nil {
@@ -185,9 +186,9 @@ func hashOf(object client.Object) string {
 }
 
 // delete deletes exactly the object that was read, and only while nobody changed it.
-func (w *work) delete(ctx context.Context, object client.Object) error {
+func (w *work) delete(ctx context.Context, object client.Object, options ...client.DeleteOption) error {
 	uid, version := object.GetUID(), object.GetResourceVersion()
-	return failure("delete", object, w.Client.Delete(ctx, object, client.Preconditions{UID: &uid, ResourceVersion: &version}))
+	return failure("delete", object, w.Client.Delete(ctx, object, append(options, client.Preconditions{UID: &uid, ResourceVersion: &version})...))
 }
 
 // short cuts a text for a status or an event.

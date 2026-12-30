@@ -88,7 +88,10 @@ spec:
             image: ghcr.io/chunkdb/chunkdb-operator:0.1.0
             imagePullPolicy: IfNotPresent
             name: install
-            resources: {}
+            resources:
+              requests:
+                cpu: 10m
+                memory: 32Mi
             securityContext:
               allowPrivilegeEscalation: false
               capabilities:

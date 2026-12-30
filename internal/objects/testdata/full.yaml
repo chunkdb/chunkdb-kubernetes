@@ -45,4 +45,7 @@ spec:
     schedule: "0 3 * * *"
     destination: {claimName: backups}
     retention: {keep: 7}
+  restoreFrom:
+    name: group-3a78d434c7124ad8a8baa1b094e8b041/20261230T030000Z-t4-i18211-9f3a2b1c8d7e6f50
+    source: {s3: {endpoint: "https://s3.example.com", bucket: maps, prefix: prod, credentialsSecretName: bucket}}
   update: {soak: 30m}

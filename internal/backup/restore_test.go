@@ -11,6 +11,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/chunkdb/chunkdb-kubernetes/internal/backup/backuptest"
 )
 
 // shelf is a store with two backups of a group and a volume to restore into.
@@ -43,7 +45,7 @@ func newShelf(t *testing.T) *shelf {
 				return "", err
 			}
 			p, _ := parseName(s.Name)
-			return fmt.Sprintf("replication origin: copied from group=%s term=%d index=%d\n", groupID, p.term, p.index), os.WriteFile(filepath.Join(target, "chunkdb.manifest"), []byte("data"), 0o600)
+			return fmt.Sprintf("replication origin: copied from group=%s term=%d index=%d\n", groupID, p.term, p.index), os.WriteFile(filepath.Join(target, "chunkdb.manifest"), backuptest.Manifest(fmt.Sprintf("%032x", time.Now().UnixNano())), 0o600)
 		},
 		Log: func(format string, args ...any) { fmt.Fprintf(&s.log, format+"\n", args...) },
 	}
@@ -75,7 +77,7 @@ func (s *shelf) holds() (holds []string) {
 	return holds
 }
 
-const restoredVolume = markName + " data chunkdb.manifest"
+const restoredVolume = markName + " " + lockName + " data chunkdb.manifest"
 
 func TestRestore(t *testing.T) {
 	for name, change := range map[string]func(*shelf){
@@ -139,7 +141,7 @@ func TestRestoreTouchesNoForeignData(t *testing.T) {
 	if _, err := s.Run(t.Context()); !errors.Is(err, ErrOccupied) {
 		t.Error(err)
 	}
-	if data, err := os.ReadFile(filepath.Join(s.DataDir, "chunkdb.manifest")); err != nil || string(data) != "foreign" || s.left(t) != "data chunkdb.manifest" {
+	if data, err := os.ReadFile(filepath.Join(s.DataDir, "chunkdb.manifest")); err != nil || string(data) != "foreign" || s.left(t) != lockName+" data chunkdb.manifest" {
 		t.Errorf("%q, %v, %s", data, err, s.left(t))
 	}
 }
@@ -175,7 +177,7 @@ func TestRestoreFails(t *testing.T) {
 			if name == "other bytes" && !strings.Contains(err.Error(), "SHA-256") {
 				t.Errorf("the tool got a file with other bytes: %v", err)
 			}
-			if got := s.left(t); got != "" {
+			if got := s.left(t); got != lockName {
 				t.Errorf("the volume has %s", got)
 			}
 			if name == "store down" {
@@ -197,7 +199,7 @@ func TestRestoreFails(t *testing.T) {
 // A kill at any moment leaves no data directory, and a repeat does the whole work.
 func TestRestoreAfterAKill(t *testing.T) {
 	s := newShelf(t)
-	work := filepath.Join(s.volume, workName)
+	work := filepath.Join(s.volume, workPrefix+"123")
 	if err := os.MkdirAll(filepath.Join(work, "data"), 0o700); err != nil {
 		t.Fatal(err)
 	}
@@ -211,25 +213,173 @@ func TestRestoreAfterAKill(t *testing.T) {
 	}
 }
 
-// The note of a run that was killed right before its end says nothing about data that somebody else puts there later.
-func TestRestoreForgetsAnOldNote(t *testing.T) {
+// serve is a server that made its own data in the data directory.
+func (s *shelf) serve(t *testing.T) {
+	t.Helper()
+	if err := os.MkdirAll(s.DataDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(s.DataDir, "chunkdb.manifest"), backuptest.Manifest(identity("f")), 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// refused checks that a repeat neither takes the data of that server for the backup nor touches it.
+func (s *shelf) refused(t *testing.T) {
+	t.Helper()
+	if record, err := s.Run(t.Context()); !errors.Is(err, ErrOccupied) {
+		t.Errorf("foreign data counts as restored: %+v, %v", record, err)
+	}
+	if id, err := idOf(s.DataDir); err != nil || id != identity("f") {
+		t.Errorf("the foreign data: %q, %v", id, err)
+	}
+}
+
+// The note of this backup is there, and the data directory is of a server that has started since.
+func TestRestoreKnowsItsOwnDirectory(t *testing.T) {
+	t.Run("a server has started during the restore", func(t *testing.T) {
+		s := newShelf(t)
+		s.Prepare = func(context.Context, string, string) error { s.serve(t); return nil }
+		if _, err := s.Run(t.Context()); err == nil {
+			t.Error("the restore took the place of a server")
+		}
+		s.Prepare = nil
+		s.refused(t)
+	})
+	t.Run("a kill between the note and the name", func(t *testing.T) {
+		s := newShelf(t)
+		if _, err := s.Run(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.RemoveAll(s.DataDir); err != nil {
+			t.Fatal(err)
+		}
+		s.serve(t)
+		s.refused(t)
+	})
+	t.Run("a directory without an ID", func(t *testing.T) {
+		s := newShelf(t)
+		if _, err := s.Run(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Remove(filepath.Join(s.DataDir, "chunkdb.manifest")); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(s.DataDir, "other"), nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := s.Run(t.Context()); !errors.Is(err, ErrOccupied) {
+			t.Error(err)
+		}
+	})
+}
+
+// A run that was killed leaves its files, on the volume and in the staging directory. The next one removes them, also if it
+// has nothing else to do, and it leaves the files of restores into other volumes alone.
+func TestRestoreRemovesRemains(t *testing.T) {
+	for name, prepare := range map[string]func(*shelf){
+		"the work is done":     func(s *shelf) { _, _ = s.Run(context.Background()) },
+		"a server has started": func(s *shelf) { s.serve(t) },
+		"the work is to do":    func(*shelf) {},
+	} {
+		t.Run(name, func(t *testing.T) {
+			s := newShelf(t)
+			s.Staging = t.TempDir()
+			volume, unlock, err := lock(filepath.Join(s.volume, lockName))
+			if err != nil {
+				t.Fatal(err)
+			}
+			unlock()
+			prepare(s)
+			other := filepath.Join(s.Staging, "chunkdb-restore-0123456789abcdef")
+			for _, directory := range []string{filepath.Join(s.volume, workPrefix+"1"), filepath.Join(s.Staging, "chunkdb-restore-"+volume), other} {
+				if err := os.MkdirAll(filepath.Join(directory, "half"), 0o700); err != nil {
+					t.Fatal(err)
+				}
+			}
+			_, _ = s.Run(t.Context())
+			if got := s.left(t); strings.Contains(got, workPrefix) {
+				t.Errorf("the volume has %s", got)
+			}
+			if left, _ := os.ReadDir(s.Staging); len(left) != 1 || left[0].Name() != filepath.Base(other) {
+				t.Errorf("the staging directory has %v", left)
+			}
+		})
+	}
+}
+
+// A second restore, of the other backup, comes at each moment of the first one.
+func TestOneRestoreAtATime(t *testing.T) {
 	s := newShelf(t)
-	healthy := *s.Restore
-	if _, err := s.Run(t.Context()); err != nil {
-		t.Fatal(err)
+	second := *s.Restore
+	second.Name = s.old.Name
+	tries := 0
+	try := func() {
+		tries++
+		if record, err := second.Run(t.Context()); !errors.Is(err, ErrLocked) {
+			t.Errorf("a second restore: %+v, %v", record, err)
+		}
 	}
-	if err := os.RemoveAll(s.DataDir); err != nil {
-		t.Fatal(err)
+	unpack := s.Unpack
+	s.Unpack = func(ctx context.Context, file, target, scratch string) (string, error) {
+		try()
+		output, err := unpack(ctx, file, target, scratch)
+		try()
+		return output, err
 	}
-	s.Unpack = func(context.Context, string, string, string) (string, error) { return "", errStore }
-	if _, err := s.Run(t.Context()); !errors.Is(err, errStore) {
-		t.Fatal(err)
+	s.Prepare = func(context.Context, string, string) error { try(); return nil }
+	record, err := s.Run(t.Context())
+	if err != nil || record != s.new || s.left(t) != restoredVolume || tries != 3 {
+		t.Errorf("%+v, %v, %s, %d tries", record, err, s.left(t), tries)
 	}
-	if err := os.MkdirAll(filepath.Join(s.DataDir, "foreign"), 0o700); err != nil {
-		t.Fatal(err)
+	if _, err := second.Run(t.Context()); !errors.Is(err, ErrOccupied) {
+		t.Errorf("after the first one: %v", err)
 	}
-	if _, err := healthy.Run(t.Context()); !errors.Is(err, ErrOccupied) {
-		t.Errorf("foreign data counts as restored: %v", err)
+}
+
+// A hold from a clock that was ahead must not protect a backup for longer than any other one.
+func TestAHoldFromTheFuture(t *testing.T) {
+	s := newShelf(t)
+	b := s.bench
+	b.Retention.Keep = 1
+	b.at(start.Add(48 * time.Hour))
+	b.store.add(s.old.Name+".0123456789abcdef"+holdEnding, []byte("x"), start.AddDate(1, 0, 0))
+	b.inGroup(300)
+	record := b.run(t)
+	b.wantComplete(t, record.Name)
+	if len(b.store.keys()) != 2 {
+		t.Errorf("objects: %q", b.store.keys())
+	}
+}
+
+// Two retentions delete the same backup. Neither calls that a failure.
+func TestTwoRetentionsAtOnce(t *testing.T) {
+	for _, at := range []string{"get", "delete"} {
+		t.Run(at, func(t *testing.T) {
+			s := newShelf(t)
+			b := s.bench
+			b.Retention.Keep = 1
+			b.at(start.Add(48 * time.Hour))
+			b.inGroup(300)
+			seen := 0
+			b.store.before = func(operation, key string) error {
+				// The second time the record is read, it is by the deletion.
+				if operation == at && key == s.old.Name+".json" {
+					if seen++; at == "delete" || seen == 2 {
+						for _, ending := range []string{".json", ".ckst"} {
+							delete(b.store.objects, s.old.Name+ending)
+							delete(b.store.data, s.old.Name+ending)
+						}
+					}
+				}
+				return nil
+			}
+			record := b.run(t)
+			if seen == 0 {
+				t.Fatal("the other retention did not come")
+			}
+			b.wantComplete(t, record.Name)
+		})
 	}
 }
 

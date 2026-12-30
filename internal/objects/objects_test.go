@@ -115,6 +115,11 @@ func TestGolden(t *testing.T) {
 			late := Member{Name: MemberName(group.Name, 7), Image: "example/older", GroupID: groupID, Peers: founder.Peers}
 			objects = append(objects,
 				Claim(group, late.Name, ClaimOwner{GroupID: groupID, Identity: strings.Repeat("ab", 16), NextMember: 8, RestoredFrom: "old/1"}), StatefulSet(group, late))
+			if group.Spec.RestoreFrom != nil {
+				claim := Claim(group, founder.Name, ClaimOwner{})
+				claim.UID = "0d3b7a52-6a3e-4a57-9a53-0f0a4d1b7c22"
+				objects = append(objects, RestoreJob(group, operator, founder.Name, claim))
+			}
 			golden(t, name, objects)
 			if !reflect.DeepEqual(group, before) {
 				t.Error("a function changed the group")

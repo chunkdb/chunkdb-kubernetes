@@ -97,6 +97,8 @@ Try this from time to time, before you need it.
 
 ### Restore inside the cluster
 
+With the operator, use [restoreFrom](OPERATOR.md#restore-a-backup-into-a-new-group) in a new resource. For the chart, do it by hand as follows.
+
 The image of the operator has the program `chunkdb-restore`. It downloads one backup, compares the SHA-256 sum, restores it with `chunkdb_restore` and sets an administrator. Run it in the image of the server, on the empty volume of the server that will use the data:
 
 ```sh
@@ -108,6 +110,7 @@ chunkdb-restore run \
 
 - `--name` is the path of the backup without an ending. For a bucket, use the flags `--s3-endpoint`, `--s3-bucket`, `--s3-prefix` and `--s3-credentials-dir`.
 - The volume needs space for two copies of the backup and the file itself. `--staging-dir` puts the file on another volume.
+- Only one restore at a time can work on a volume. The program locks the file `chunkdb-restore.lock` beside the data directory for that, and the file stays. On a network file system without working locks, make sure yourself that no second one runs.
 - The data directory gets its name only when everything is done. A repeat after a failure starts again, and a repeat after a success changes nothing. A directory with other data is refused.
 - The pod needs the host name of the pod that will run the server, because a server refuses a directory that another host wrote. Set `hostname` in the pod, and check it with `--require-host`.
 - While it downloads, a file with the ending `.hold` beside the backup keeps the scheduled jobs from deleting it. If the program may not write there, it says so and goes on.

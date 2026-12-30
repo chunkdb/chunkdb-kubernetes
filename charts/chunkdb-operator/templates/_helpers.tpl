@@ -60,13 +60,13 @@ the requests of the operator. It reads Secrets by name and never lists them. */}
 - apiGroups: [""]
   resources: [pods]
   verbs: [get, list, watch, patch, delete]
-# The schedule of the backups. Kubernetes creates the jobs.
+# The schedule of the backups, whose jobs Kubernetes creates, and the job of a restore.
 - apiGroups: [batch]
   resources: [cronjobs]
   verbs: [get, list, watch, create, update, delete]
 - apiGroups: [batch]
   resources: [jobs]
-  verbs: [get, list, watch]
+  verbs: [get, list, watch, create, delete]
 - apiGroups: [policy]
   resources: [poddisruptionbudgets]
   verbs: [get, list, watch, create, update, delete]

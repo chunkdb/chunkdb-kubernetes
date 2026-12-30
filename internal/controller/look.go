@@ -10,11 +10,13 @@ import (
 	"time"
 
 	appsv1 "k8s.io/api/apps/v1"
+	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
 	policyv1 "k8s.io/api/policy/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 
 	"github.com/chunkdb/chunkdb-kubernetes/api/v1beta1"
 	"github.com/chunkdb/chunkdb-kubernetes/internal/objects"
@@ -36,6 +38,12 @@ type look struct {
 	pods     map[string]*corev1.Pod
 	readings map[string]server.Reading
 	shared   *shared
+	// unowned is true if an object of the group has lost its owner.
+	unowned bool
+
+	// restore is the restore job with its pods, while there is no group.
+	restore     *batchv1.Job
+	restorePods []corev1.Pod
 }
 
 // observe looks at a group in the order that the planner asks for: first it asks the servers, and then it reads the
@@ -79,6 +87,9 @@ func (w *work) observe(ctx context.Context, direct, grave bool) (*look, error) {
 		return nil, err
 	}
 	if err := w.read(ctx, from, l); err != nil {
+		return nil, err
+	}
+	if err := w.readRestore(ctx, from, l); err != nil {
 		return nil, err
 	}
 	for member := range l.readings {
@@ -134,6 +145,7 @@ func (w *work) read(ctx context.Context, from client.Reader, l *look) error {
 	for i := range sets.Items {
 		if set := &sets.Items[i]; set.Name == set.Labels[objects.MemberLabel] {
 			l.sets[set.Name] = set
+			l.unowned = l.unowned || l.numbered(set.Name) && metav1.GetControllerOf(set) == nil
 		}
 	}
 	claims := &corev1.PersistentVolumeClaimList{}
@@ -162,6 +174,7 @@ func (w *work) read(ctx context.Context, from client.Reader, l *look) error {
 			return err
 		}
 		l.seen.Services = l.seen.Services && err == nil && metav1.IsControlledBy(service, l.group)
+		l.unowned = l.unowned || err == nil && metav1.GetControllerOf(service) == nil && w.owner(l.group, service) == nil
 	}
 	return nil
 }
@@ -169,6 +182,9 @@ func (w *work) read(ctx context.Context, from client.Reader, l *look) error {
 // translate says the same in the words of the planner.
 func (w *work) translate(ctx context.Context, l *look) error {
 	l.want = w.wanted(l.group)
+	if l.want.Deleted && l.orphans() {
+		l.want.DeleteVolumes = false
+	}
 	l.seen.Now = w.Clock.Now()
 	l.seen.Lease = ctx.Err() == nil // It ends as soon as the lease is lost.
 	l.seen.Record = recordOf(l.group.Status)
@@ -219,6 +235,13 @@ func (w *work) translate(ctx context.Context, l *look) error {
 		return broken // The rest of the look is good enough for the Services.
 	}
 	return nil
+}
+
+// orphans is true if people delete the resource and keep its objects (--cascade=orphan). The volumes stay then too,
+// whatever the spec says, because the servers go on with them. Kubernetes marks the resource with a finalizer. It takes
+// the mark away after it has taken the owner from each object, so an object without an owner says the same.
+func (l *look) orphans() bool {
+	return controllerutil.ContainsFinalizer(l.group, metav1.FinalizerOrphanDependents) || l.unowned
 }
 
 func asksReplacement(object client.Object) bool {
@@ -328,8 +351,9 @@ func readySince(pod *corev1.Pod) time.Time {
 const (
 	// overtime is how long a pod may exist after the time that it had for its stop.
 	overtime = time.Minute
-	// evictionDelay is how long Kubernetes takes to notice that a node does not report.
-	evictionDelay = 2 * time.Minute
+	// wordLasts is how long the word of a kubelet counts. The kubelet starts a container that ends again and again at
+	// least every five minutes, and says so.
+	wordLasts = 6 * time.Minute
 )
 
 // processOf says whether the server of a pod runs. The operator may not read nodes, and the pod itself keeps the last word
@@ -337,9 +361,10 @@ const (
 // not ready while its containers still are. Later Kubernetes evicts the pod, and says so. And a pod whose time for the
 // stop is over exists only while no kubelet confirms its end.
 //
-// A pod that was not ready when its node was lost has no first sign. Its kubelet may have said that no container runs,
-// and the server can have started since. So this word counts only once Kubernetes would have evicted the pod from a lost
-// node. Until then the server counts as running, which holds back every step that needs a stopped one.
+// A pod that was not ready when its node was lost has no first sign. Its kubelet may have said that no container runs, and
+// the server can have started since. Time alone proves nothing, because Kubernetes evicts no pod while most nodes are
+// lost. So this word counts only while the operator sees that the kubelet still writes to the pod. Otherwise the server
+// counts as running, which holds back every step that needs a stopped one.
 func processOf(pod *corev1.Pod, seen signs, now time.Time) plan.Process {
 	switch {
 	case pod.Status.Phase == corev1.PodUnknown || pod.Status.Reason == "NodeLost",
@@ -368,26 +393,10 @@ func processOf(pod *corev1.Pod, seen signs, now time.Time) plan.Process {
 			return plan.ProcessRunning
 		}
 	}
-	stays, evicted := tolerates(pod)
-	if evicted && !seen.silent.IsZero() && now.Sub(seen.silent) > stays+evictionDelay {
+	if !seen.silent.IsZero() && seen.wrote.After(seen.silent) && now.Sub(seen.wrote) < wordLasts {
 		return plan.ProcessStopped
 	}
 	return plan.ProcessRunning
-}
-
-// tolerates is how long a pod stays on a node that does not report, and false if it stays for ever.
-func tolerates(pod *corev1.Pod) (time.Duration, bool) {
-	stays := time.Duration(0)
-	for _, t := range pod.Spec.Tolerations {
-		if t.Effect != "" && t.Effect != corev1.TaintEffectNoExecute || t.Key != "" && t.Key != corev1.TaintNodeUnreachable {
-			continue
-		}
-		if t.TolerationSeconds == nil {
-			return 0, false
-		}
-		stays = max(stays, time.Duration(*t.TolerationSeconds)*time.Second)
-	}
-	return stays, true
 }
 
 // leader is the member that says that it leads and takes writes, with the highest term.
@@ -414,6 +423,10 @@ func (w *work) hasUsers(ctx context.Context, l *look) bool {
 	leader, ok := l.leader()
 	if !ok || l.seen.Record.Bootstrap != nil {
 		return false
+	}
+	if l.hasOldUsers() {
+		w.memory.users = w.hasReset(ctx, l, leader.Target)
+		return w.memory.users
 	}
 	has, err := w.memory.servers.HasUsers(ctx, leader.Target)
 	w.memory.users = err == nil && has

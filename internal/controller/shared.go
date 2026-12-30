@@ -22,6 +22,9 @@ import (
 )
 
 const (
+	// certificateFor is how long the operator trusts what it read of the certificate. The servers take a new one about ten
+	// seconds after it is in their pods, and by then world-ca should have its CA.
+	certificateFor = 5 * time.Second
 	// sharedFor is how long the operator trusts what it read of the Secrets. A server that refuses its login makes it
 	// read them at once.
 	sharedFor = time.Minute
@@ -46,6 +49,10 @@ type shared struct {
 	// tls is the server certificate with the bundle that verifies it.
 	tls    pair
 	bundle []byte
+	// ca is the part of the bundle that comes with the present certificate.
+	ca []byte
+	// old are the Secrets of an earlier group, which a restore must not use.
+	old []string
 	// ends is the end of the certificate, and leaf the certificate itself.
 	ends time.Time
 	leaf *x509.Certificate
@@ -72,7 +79,9 @@ func (w *work) checkShared(ctx context.Context, group *v1beta1.ChunkdbGroup) (*s
 	m := w.memory
 	now := w.Clock.Now()
 	if m.shared != nil && m.shared.ready() && now.Sub(m.sharedAt) < sharedFor && !now.Before(m.sharedAt) {
-		return m.shared, nil
+		if changed, err := w.newCertificate(ctx, group, now); err != nil || !changed {
+			return m.shared, err
+		}
 	}
 	s := &shared{passwords: map[objects.Login]string{}}
 	for _, login := range logins {
@@ -83,6 +92,7 @@ func (w *work) checkShared(ctx context.Context, group *v1beta1.ChunkdbGroup) (*s
 	if err := w.checkPeerSecret(ctx, group, s); err != nil {
 		return nil, err
 	}
+	s.refuseOld()
 	if err := w.checkTLS(ctx, group, s, now); err != nil {
 		return nil, err
 	}
@@ -104,8 +114,23 @@ func (w *work) checkShared(ctx context.Context, group *v1beta1.ChunkdbGroup) (*s
 			m.servers = servers
 		}
 	}
-	m.shared, m.sharedAt = s, now
+	m.shared, m.sharedAt, m.certificateAt = s, now, now
 	return s, nil
+}
+
+// newCertificate is true if the Secret has another certificate or CA than the operator remembers.
+func (w *work) newCertificate(ctx context.Context, group *v1beta1.ChunkdbGroup, now time.Time) (bool, error) {
+	m := w.memory
+	if now.Sub(m.certificateAt) < certificateFor {
+		return false, nil
+	}
+	secret := &corev1.Secret{}
+	err := w.Direct.Get(ctx, types.NamespacedName{Namespace: w.key.Namespace, Name: objects.TLSSecret(group)}, secret)
+	if client.IgnoreNotFound(err) != nil {
+		return false, err
+	}
+	m.certificateAt = now
+	return err != nil || !bytes.Equal(secret.Data[corev1.TLSCertKey], m.shared.tls.certificate) || !bytes.Equal(secret.Data[objects.CAKey], m.shared.ca), nil
 }
 
 // part reads one object. It is a problem if somebody else made an object with this name.
@@ -142,6 +167,9 @@ func (w *work) checkPassword(ctx context.Context, group *v1beta1.ChunkdbGroup, l
 		s.refuse(p)
 		return nil
 	}
+	if !own {
+		checkAge(group, secret, s)
+	}
 	// A server takes the first line of a password file.
 	password, _, _ := strings.Cut(string(secret.Data[objects.PasswordKey]), "\n")
 	if password = strings.TrimSuffix(password, "\r"); password == "" {
@@ -161,6 +189,7 @@ func (w *work) checkPeerSecret(ctx context.Context, group *v1beta1.ChunkdbGroup,
 	case !found:
 		s.lack(name)
 	default:
+		checkAge(group, secret, s)
 		line, _, _ := bytes.Cut(secret.Data[objects.PeerSecretKey], []byte("\n"))
 		if len(line) < peerSecretLimit {
 			s.refuse(ask(reasonSecretInvalid, "the Secret %s has no peer secret of at least %d bytes under the key %s", name, peerSecretLimit, objects.PeerSecretKey))
@@ -198,13 +227,12 @@ func (w *work) checkTLS(ctx context.Context, group *v1beta1.ChunkdbGroup, s *sha
 	if own, err := tls.X509KeyPair(s.tls.certificate, s.tls.key); err == nil {
 		s.leaf = own.Leaf
 	}
-	if err := w.checkBundle(ctx, group, s, secret.Data[objects.CAKey]); err != nil {
+	s.ca = secret.Data[objects.CAKey]
+	if err := w.checkBundle(ctx, group, s, s.ca); err != nil {
 		return err
 	}
 	if s.ends, err = checkCertificate(s.tls, s.bundle, objects.MemberHosts(group), now); err != nil {
-		p := ask(reasonCertificate, "the Secret %s cannot be used: %s; %s", name, err, wayOut(group))
-		p.person = own || issued || !now.Before(s.ends)
-		s.refuse(p)
+		s.refuse(ask(reasonCertificate, "the Secret %s cannot be used: %s; %s", name, err, wayOut(group)))
 	}
 	return nil
 }
@@ -222,7 +250,8 @@ func wayOut(group *v1beta1.ChunkdbGroup) string {
 
 // checkBundle decides which certificates verify the group. The ConfigMap has those that members and clients trust now.
 // The CA of the certificate can change, but nobody may lose the old one at once: while some servers show the old
-// certificate and others the new one, all sides need both. So the operator only adds to the ConfigMap.
+// certificate and others the new one, all sides need both. So the operator only adds to the ConfigMap. People take an old
+// CA out: they delete the ConfigMap, and the operator makes it with the present CA alone.
 //
 // Running servers take a new certificate from the Secret that they mount by themselves. For that case the new CA joins
 // the old one at once. Another Secret reaches them only with a restart, so there nothing changes and a person decides.
@@ -290,7 +319,7 @@ func applyShared(ctx context.Context, w *work, l *look) error {
 			if err != nil {
 				return err
 			}
-			if err := w.create(ctx, objects.LoginSecret(group, login, text)); err != nil {
+			if err := w.create(ctx, markSecret(group, objects.LoginSecret(group, login, text))); err != nil {
 				return err
 			}
 		}
@@ -300,7 +329,7 @@ func applyShared(ctx context.Context, w *work, l *look) error {
 		if err != nil {
 			return err
 		}
-		if err := w.create(ctx, objects.PeerSecret(group, text)); err != nil {
+		if err := w.create(ctx, markSecret(group, objects.PeerSecret(group, text))); err != nil {
 			return err
 		}
 	}

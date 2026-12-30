@@ -409,7 +409,10 @@ spec:
             - run
             image: ghcr.io/chunkdb/chunkdb:2.0.0
             name: backup
-            resources: {}
+            resources:
+              requests:
+                cpu: 100m
+                memory: 256Mi
             securityContext:
               allowPrivilegeEscalation: false
               capabilities:
@@ -441,7 +444,10 @@ spec:
             - /tools/chunkdb-backup
             image: ghcr.io/chunkdb/chunkdb-operator:0.1.0
             name: install
-            resources: {}
+            resources:
+              requests:
+                cpu: 10m
+                memory: 32Mi
             securityContext:
               allowPrivilegeEscalation: false
               capabilities:
@@ -1046,3 +1052,158 @@ spec:
 status:
   availableReplicas: 0
   replicas: 0
+---
+apiVersion: batch/v1
+kind: Job
+metadata:
+  annotations:
+    chunkdb.eventvoid.dev/claim-uid: 0d3b7a52-6a3e-4a57-9a53-0f0a4d1b7c22
+    chunkdb.eventvoid.dev/restored-from: group-3a78d434c7124ad8a8baa1b094e8b041/20261230T030000Z-t4-i18211-9f3a2b1c8d7e6f50
+  labels:
+    app.kubernetes.io/instance: world
+    app.kubernetes.io/managed-by: chunkdb-operator
+    app.kubernetes.io/name: chunkdb
+    chunkdb.eventvoid.dev/group: world
+  name: world-restore
+  namespace: maps
+spec:
+  activeDeadlineSeconds: 172800
+  backoffLimit: 5
+  podFailurePolicy:
+    rules:
+    - action: FailJob
+      onExitCodes:
+        containerName: restore
+        operator: In
+        values:
+        - 2
+  template:
+    metadata:
+      annotations:
+        chunkdb.eventvoid.dev/claim-uid: 0d3b7a52-6a3e-4a57-9a53-0f0a4d1b7c22
+        chunkdb.eventvoid.dev/restored-from: group-3a78d434c7124ad8a8baa1b094e8b041/20261230T030000Z-t4-i18211-9f3a2b1c8d7e6f50
+      labels:
+        chunkdb.eventvoid.dev/restore-of: world
+    spec:
+      automountServiceAccountToken: false
+      containers:
+      - args:
+        - --name
+        - group-3a78d434c7124ad8a8baa1b094e8b041/20261230T030000Z-t4-i18211-9f3a2b1c8d7e6f50
+        - --data-dir
+        - /var/lib/chunkdb/data
+        - --staging-dir
+        - /staging
+        - --require-host
+        - world-0-0
+        - --admin-user
+        - chunkdb_operator
+        - --admin-password-file
+        - /run/chunkdb/operator/password
+        - --timeout
+        - 86400s
+        - --s3-endpoint
+        - https://s3.example.com
+        - --s3-bucket
+        - maps
+        - --s3-credentials-dir
+        - /run/chunkdb/s3
+        - --s3-prefix
+        - prod
+        command:
+        - /tools/chunkdb-restore
+        - run
+        image: ghcr.io/chunkdb/chunkdb:2.0.0
+        name: restore
+        resources:
+          requests:
+            cpu: 100m
+            memory: 256Mi
+        securityContext:
+          allowPrivilegeEscalation: false
+          capabilities:
+            drop:
+            - ALL
+          readOnlyRootFilesystem: true
+        terminationMessagePolicy: FallbackToLogsOnError
+        volumeMounts:
+        - mountPath: /tools
+          name: tools
+          readOnly: true
+        - mountPath: /staging
+          name: staging
+        - mountPath: /var/lib/chunkdb
+          name: chunkdb-data
+        - mountPath: /run/chunkdb/s3
+          name: chunkdb-s3
+          readOnly: true
+        - mountPath: /run/chunkdb/operator
+          name: chunkdb-operator
+          readOnly: true
+      enableServiceLinks: false
+      hostname: world-0-0
+      imagePullSecrets:
+      - name: registry
+      initContainers:
+      - command:
+        - /chunkdb-restore
+        - install
+        - /tools/chunkdb-restore
+        image: ghcr.io/chunkdb/chunkdb-operator:0.1.0
+        name: install
+        resources:
+          requests:
+            cpu: 10m
+            memory: 32Mi
+        securityContext:
+          allowPrivilegeEscalation: false
+          capabilities:
+            drop:
+            - ALL
+          readOnlyRootFilesystem: true
+        volumeMounts:
+        - mountPath: /tools
+          name: tools
+      nodeSelector:
+        disk: ssd
+      priorityClassName: database
+      restartPolicy: Never
+      securityContext:
+        fsGroup: 999
+        fsGroupChangePolicy: OnRootMismatch
+        runAsGroup: 999
+        runAsNonRoot: true
+        runAsUser: 999
+        seccompProfile:
+          type: RuntimeDefault
+      tolerations:
+      - effect: NoSchedule
+        key: database
+        operator: Exists
+      volumes:
+      - emptyDir: {}
+        name: tools
+      - ephemeral:
+          volumeClaimTemplate:
+            metadata: {}
+            spec:
+              accessModes:
+              - ReadWriteOnce
+              resources:
+                requests:
+                  storage: 1Ti
+              storageClassName: fast
+        name: staging
+      - name: chunkdb-data
+        persistentVolumeClaim:
+          claimName: world-0-data
+      - name: chunkdb-s3
+        secret:
+          defaultMode: 288
+          secretName: bucket
+      - name: chunkdb-operator
+        secret:
+          defaultMode: 288
+          secretName: world-operator
+  ttlSecondsAfterFinished: 604800
+status: {}

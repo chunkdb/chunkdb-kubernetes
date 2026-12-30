@@ -68,13 +68,24 @@ func (p *planner) begin() Decision {
 		}
 	}
 	p.rec.NextMember = next
-	founder := p.claimed(job.ClaimUID)
+	founder := ""
+	if job.State != JobNone && job.Backup == p.want.RestoreFrom {
+		// The job names its claim.
+		founder = p.claimed(job.ClaimUID)
+	}
+	done := founder != "" && job.State == JobDone
+	if founder == "" && len(alive) == 1 && p.seen.Members[alive[0]].Claim.Labels.RestoredFrom == p.want.RestoreFrom {
+		// The other volumes come after the restore, so this is the one of the
+		// founder, and its job is missing. A repeat changes nothing if the
+		// backup is there already.
+		founder = alive[0]
+	}
 	switch ids := p.groups(); {
 	case len(ids) == 1:
 		p.rec.GroupID = ids[0]
-	case job.State != JobNone && p.want.RestoreFrom != "" && job.Backup == p.want.RestoreFrom && slices.Contains(alive, founder):
-		// The job names its claim, so the restore goes on where it was.
-		b := &Bootstrap{Mode: BootstrapRestore, Founder: founder, Members: alive, Restored: job.State == JobDone}
+	case p.want.RestoreFrom != "" && slices.Contains(alive, founder):
+		// The restore goes on where it was.
+		b := &Bootstrap{Mode: BootstrapRestore, Founder: founder, Members: alive, Restored: done}
 		for len(b.Members) < p.want.Members {
 			name := p.take()
 			p.member(name, func(*MemberRecord) {})
@@ -239,7 +250,18 @@ func (p *planner) owners() []string {
 // may create it, and only on the claim that was noted for it. The others
 // start first. The founder gets its flag when all of them have answered that
 // they know no group, which is also what the founder itself waits for.
+//
+// After a restore the founder comes first, without the flag. Its volume can
+// belong to one node, and another member could take the place there.
 func (p *planner) launch(names []string, founder string) Decision {
+	if m := p.seen.Members[founder]; founder != "" && p.rec.Bootstrap.Mode == BootstrapRestore && (m.Set == nil || !m.Set.Template.Start.Create) {
+		if d, ok := p.launchOne(founder, Start{Peers: names}); ok {
+			return d
+		}
+		if m.Server == nil {
+			return p.starting(names)
+		}
+	}
 	for _, name := range names {
 		if name == founder || !p.hasClaim(name) {
 			continue

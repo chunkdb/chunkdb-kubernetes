@@ -26,6 +26,10 @@ type Servers interface {
 	HasUsers(ctx context.Context, leader server.Target) (bool, error)
 	// Certificate is what a member shows to a new connection, also if it is not valid.
 	Certificate(ctx context.Context, member server.Target) (*x509.Certificate, error)
+	// HasReset asks the leader whether ResetUsers with this password of the user for the backups has finished.
+	HasReset(ctx context.Context, leader server.Target, backup server.Password) (bool, error)
+	// ResetUsers makes all users of the operator anew in a group that began with a backup.
+	ResetUsers(ctx context.Context, leader server.Reading, passwords server.Passwords) server.Result
 	// CreateUsers makes them on the leader.
 	CreateUsers(ctx context.Context, leader server.Reading, passwords server.Passwords) server.Result
 	// Change runs a step of the planner on the leader of the reading that the planner decided with.
@@ -56,15 +60,21 @@ func (s servers) Change(ctx context.Context, leader server.Reading, step plan.St
 type memory struct {
 	turn sync.Mutex
 	uid  types.UID
+	// epoch is the number of corrections of the clock that the notes of time in here know.
+	epoch int64
 
 	servers  Servers
 	shared   *shared
 	sharedAt time.Time
-	users    bool
-	stale    int // turns in a row that ended because something changed
-	refusal  plan.Refusal
-	moves    map[types.UID]move
-	failures map[string]*failed
+	// certificateAt is when the operator last looked for a new certificate in the Secret.
+	certificateAt time.Time
+	users         bool
+	// askedReset is true if the leader was asked for the end of a reset, and no reset ran since.
+	askedReset bool
+	stale      int // turns in a row that ended because something changed
+	refusal    plan.Refusal
+	moves      map[types.UID]move
+	failures   map[string]*failed
 	// none has the kinds of other operators of which no object is left, because the spec wants none.
 	none map[schema.GroupVersionKind]bool
 	// signs are what the operator saw of the pods over time.
@@ -94,9 +104,21 @@ type move struct {
 	at   time.Time
 }
 
+// restart forgets everything with a time in it. After a correction of the clock the old times mean nothing.
+func (m *memory) restart(epoch int64) {
+	if m.epoch == epoch {
+		return
+	}
+	fresh := newMemory(m.uid)
+	m.epoch, m.sharedAt, m.certificateAt = epoch, time.Time{}, time.Time{}
+	m.moves, m.signs, m.shown, m.failures, m.written = fresh.moves, fresh.signs, fresh.shown, fresh.failures, fresh.written
+}
+
 // signs of one pod, by the clock of the operator.
 type signs struct {
 	silent   time.Time // since when its server gives no answer
+	word     string    // what the kubelet says about the container of the server
+	wrote    time.Time // when the operator last saw this change
 	deleting time.Time // since when it is being deleted
 	full     time.Time // when a silent server last got the whole time for an answer
 }
@@ -151,11 +173,32 @@ func (m *memory) watch(pod *corev1.Pod, answered bool, now time.Time) signs {
 	case s.silent.IsZero():
 		s.silent = now
 	}
+	if word := wordOf(pod); s.word != word {
+		if s.word != "" {
+			s.wrote = now
+		}
+		s.word = word
+	}
 	if s.deleting.IsZero() && !pod.DeletionTimestamp.IsZero() {
 		s.deleting = now
 	}
 	m.signs[pod.UID] = s
 	return s
+}
+
+// wordOf is what a kubelet says about the container of the server. It changes with each start and each end.
+func wordOf(pod *corev1.Pod) string {
+	for _, status := range pod.Status.ContainerStatuses {
+		if status.Name != objects.ServerContainer {
+			continue
+		}
+		reason := ""
+		if status.State.Waiting != nil {
+			reason = status.State.Waiting.Reason
+		}
+		return fmt.Sprint(status.ContainerID, " ", status.RestartCount, " ", status.State.Running != nil, " ", reason)
+	}
+	return "none"
 }
 
 const (

@@ -56,8 +56,13 @@ same() {
     fi
 }
 
+# The chart as it was before it had backups, to upgrade from its values.
+cp -R charts/chunkdb "$work/old-chart"
+awk '/^backup:/ {skip = 1; next} /^[^ ]/ {skip = 0} !skip' charts/chunkdb/values.yaml > "$work/old-chart/values.yaml"
+chart=charts/chunkdb
+
 install() {
-    helm install "$release" charts/chunkdb --namespace "$namespace" --wait --timeout 5m \
+    helm install "$release" "$chart" --namespace "$namespace" --wait --timeout 5m \
         --set image.repository="${image%:*}" --set image.tag="${image##*:}" --set persistence.size=1Gi "$@"
 }
 
@@ -110,7 +115,7 @@ spec:
     - name: look
       image: $image
       imagePullPolicy: IfNotPresent
-      command: [bash, -euc, $(printf '%s' "$1" | jq -Rs .)]
+      command: [bash, -euo, pipefail, -c, $(printf '%s' "$1" | jq -Rs .)]
       securityContext: {allowPrivilegeEscalation: false, capabilities: {drop: [ALL]}}
       volumeMounts: [{name: backups, mountPath: /backups}]
   volumes: [{name: backups, persistentVolumeClaim: {claimName: backups}}]
@@ -147,7 +152,9 @@ stop_forward
 helm uninstall "$release" --namespace "$namespace" --wait --timeout 5m
 kubectl -n "$namespace" wait --for=delete "pod/$name-0" --timeout=3m
 same "volume claim after uninstall" "$(claim_uid)" "$first_claim"
+chart=$work/old-chart
 install
+chart=charts/chunkdb
 same "volume claim after the second install" "$(claim_uid)" "$first_claim"
 same "password after the second install" "$(password)" "$(cat "$work/admin.password")"
 connect "${plain[@]}"
@@ -166,7 +173,7 @@ spec:
   accessModes: [ReadWriteOnce]
   resources: {requests: {storage: 1Gi}}
 EOF
-helm upgrade "$release" charts/chunkdb --namespace "$namespace" --reuse-values --wait --timeout 5m \
+helm upgrade "$release" charts/chunkdb --namespace "$namespace" --reset-then-reuse-values --wait --timeout 5m \
     --set backup.enabled=true --set backup.existingSecret=backup --set backup.existingClaim=backups \
     --set backup.staging.size=1Gi --set backup.retention.keep=2 --set backup.schedule="0 0 1 1 *" \
     --set backup.image.repository="${backup_image%:*}" --set backup.image.tag="${backup_image##*:}"
@@ -188,10 +195,10 @@ kept=$(on_backups 'ls /backups/server-*/')
 
 step "refuse a wrong password and keep the old backups"
 kubectl -n "$namespace" create secret generic wrong --from-literal=password=wrong
-helm upgrade "$release" charts/chunkdb --namespace "$namespace" --reuse-values --wait --timeout 5m --set backup.existingSecret=wrong
+helm upgrade "$release" charts/chunkdb --namespace "$namespace" --reset-then-reuse-values --wait --timeout 5m --set backup.existingSecret=wrong
 backup_now backup-4 Failed
 same "backups after a failure" "$(on_backups 'ls /backups/server-*/')" "$kept"
-helm upgrade "$release" charts/chunkdb --namespace "$namespace" --reuse-values --wait --timeout 5m --set backup.existingSecret=backup
+helm upgrade "$release" charts/chunkdb --namespace "$namespace" --reset-then-reuse-values --wait --timeout 5m --set backup.existingSecret=backup
 
 step "upgrade to TLS with the exporter"
 (umask 077 && openssl rand -hex 24 > "$work/monitor.password")
@@ -204,7 +211,7 @@ openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 2 -su
 kubectl -n "$namespace" create secret generic certificate \
     --from-file="$work/tls.crt" --from-file="$work/tls.key" --from-file=ca.crt="$work/tls.crt"
 stop_forward
-helm upgrade "$release" charts/chunkdb --namespace "$namespace" --reuse-values --wait --timeout 5m \
+helm upgrade "$release" charts/chunkdb --namespace "$namespace" --reset-then-reuse-values --wait --timeout 5m \
     --set tls.enabled=true --set tls.secretName=certificate --set metrics.enabled=true --set metrics.existingSecret=monitor
 kubectl -n "$namespace" rollout status "statefulset/$name" --timeout=5m
 encrypted=(--uri chunks://admin@localhost:14243/ --password-file "$work/admin.password" --tls-ca "$work/tls.crt")

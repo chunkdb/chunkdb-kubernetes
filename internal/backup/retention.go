@@ -50,19 +50,35 @@ func pairs(objects []store.Object) (complete []position, alone map[string]store.
 //
 // Each deleted backup is read first: the store must hold a sound record of this program for it.
 // The record goes before the data, so an interruption leaves an incomplete backup and not a broken one.
-func (j *Job) prune(ctx context.Context, made Record) error {
+//
+// A standalone server has only its clock to order backups. One that is dated after made comes from a time when this clock was ahead.
+// It says nothing about its age, so it neither counts nor goes. People have to decide.
+func (j *Job) prune(ctx context.Context, made Record, began time.Time) error {
 	objects, err := j.Store.List(ctx, made.Origin.folder())
 	if err != nil {
 		return err
 	}
 	candidates, _ := pairs(objects)
-	if !slices.ContainsFunc(candidates, func(p position) bool { return p.name == made.Name }) {
+	i := slices.IndexFunc(candidates, func(p position) bool { return p.name == made.Name })
+	if i < 0 {
 		return errors.New("the store does not list the new backup, so no old one is deleted")
+	}
+	latest := candidates[i].created
+	for _, object := range objects {
+		if object.Key == made.DataKey() {
+			if err := sameClock("the store", object.Modified, began, j.Now()); err != nil {
+				return err
+			}
+		}
 	}
 	slices.SortFunc(candidates, func(a, b position) int { return b.compare(a) })
 	young := j.Now().Add(-time.Duration(j.Retention.Days) * 24 * time.Hour)
 	sound := 0
 	for _, candidate := range candidates {
+		if made.Origin.Kind == KindServer && candidate.created.After(latest) {
+			j.Log("left alone: %s is dated after the new backup, so the clock was wrong; delete it if you do not need it", candidate.name)
+			continue
+		}
 		if sound >= j.Retention.Keep && j.Retention.Days > 0 && candidate.created.After(young) {
 			continue
 		}

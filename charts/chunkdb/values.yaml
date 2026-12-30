@@ -104,6 +104,8 @@ backup:
   s3:
     # A URL such as https://s3.eu-central-1.amazonaws.com.
     endpoint: ""
+    # Accepts an http:// URL, which sends the backups without encryption.
+    allowHTTP: false
     bucket: ""
     # A folder in the bucket.
     prefix: ""
@@ -117,7 +119,7 @@ backup:
     keep: 7
     # Keeps also all backups that are younger than this number of days.
     days: 0
-  # The time limit of a job with its repeats, 6 hours by default.
+  # The time limit of one try, 6 hours by default. The job with its repeats has 10 minutes more.
   timeoutSeconds: 21600
   staging:
     # The space for a backup while it is made. It needs more than twice the size of a backup.

@@ -81,8 +81,8 @@ func TestDir(t *testing.T) {
 	}
 	defer dir.Close()
 	behaves(t, dir)
-	for name, mode := range map[string]os.FileMode{"a": 0o700 | os.ModeDir, "a/two": 0o600} {
-		if info, err := os.Stat(filepath.Join(path, name)); err != nil || info.Mode() != mode {
+	for name, mode := range map[string]os.FileMode{"a": 0o700, "a/two": 0o600} {
+		if info, err := os.Stat(filepath.Join(path, name)); err != nil || info.Mode().Perm() != mode {
 			t.Errorf("%s: %v, %v", name, info.Mode(), err)
 		}
 	}
@@ -129,6 +129,32 @@ func TestDirPutFails(t *testing.T) {
 	}
 	if data, err := dir.Get(t.Context(), "a/one", 10); err != nil || string(data) != "content" {
 		t.Errorf("%q, %v", data, err)
+	}
+}
+
+// A folder that cannot be synced can lose the new name in a crash, although everybody sees the file now.
+func TestDirPutIsNotDurable(t *testing.T) {
+	path := t.TempDir()
+	dir, err := OpenDir(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer dir.Close()
+	dir.fsync = func(file *os.File) error {
+		if _, err := os.Stat(filepath.Join(path, "a", "one")); err == nil {
+			return io.ErrClosedPipe
+		}
+		return file.Sync()
+	}
+	if err := dir.Put(t.Context(), "a/one", strings.NewReader("content"), 7); !errors.Is(err, ErrNotDurable) || !errors.Is(err, io.ErrClosedPipe) {
+		t.Error(err)
+	}
+	dir.fsync = func(*os.File) error { return io.ErrClosedPipe }
+	if err := dir.Put(t.Context(), "a/two", strings.NewReader("content"), 7); err == nil || errors.Is(err, ErrNotDurable) {
+		t.Errorf("a file that never got its name: %v", err)
+	}
+	if objects, err := dir.List(t.Context(), ""); err != nil || keys(objects) != "a/one" {
+		t.Errorf("%v, %v", objects, err)
 	}
 }
 

@@ -1,6 +1,8 @@
-{{- if .Values.backup.enabled }}
-{{- $fullname := include "chunkdb.fullname" . }}
+{{- if (.Values.backup).enabled }}
 {{- $backup := .Values.backup }}
+{{- if not (and $backup.schedule $backup.image $backup.s3 $backup.retention $backup.timeoutSeconds $backup.staging) }}
+{{- fail "the release has no default values for backup, because an older chart made it: use helm upgrade --reset-then-reuse-values" }}
+{{- end }}
 {{- if not $backup.existingSecret }}
 {{- fail "backup.enabled needs backup.existingSecret, a Secret with the password of backup.user" }}
 {{- end }}
@@ -9,6 +11,9 @@
 {{- end }}
 {{- if and $backup.s3.endpoint (not (and $backup.s3.bucket $backup.s3.existingSecret)) }}
 {{- fail "backup.s3.endpoint needs backup.s3.bucket and backup.s3.existingSecret, a Secret with accessKeyID and secretAccessKey" }}
+{{- end }}
+{{- if and (hasPrefix "http://" $backup.s3.endpoint) (not $backup.s3.allowHTTP) }}
+{{- fail "backup.s3.endpoint has no TLS. Use https://, or set backup.s3.allowHTTP to send the backups without encryption" }}
 {{- end }}
 {{- if eq (toString (get (.Values.flags | default dict) "proxy-protocol")) "v2" }}
 {{- fail "backup.enabled does not work with the flag proxy-protocol, because the job connects without a proxy" }}
@@ -21,15 +26,15 @@
 apiVersion: batch/v1
 kind: CronJob
 metadata:
-  # The name of a CronJob has at most 52 characters.
-  name: {{ $fullname | trunc 45 | trimSuffix "-" }}-backup
+  name: {{ include "chunkdb.backupName" . }}
   labels:
     {{- include "chunkdb.labels" . | nindent 4 }}
 spec:
   schedule: {{ $backup.schedule | quote }}
   timeZone: Etc/UTC
-  # A second backup at the same time would only get BUSY from the server.
-  concurrencyPolicy: Forbid
+  # A job is not finished while one of its pods is on a node that does not answer. Forbid would then stop all later backups.
+  # Two jobs at the same time do no harm: they never share a file, and the server answers the second one with BUSY.
+  concurrencyPolicy: Allow
   # A job that could not start in time, for example without the control plane, starts up to an hour later.
   startingDeadlineSeconds: 3600
   successfulJobsHistoryLimit: 1
@@ -37,8 +42,8 @@ spec:
   jobTemplate:
     spec:
       backoffLimit: 2
-      # Also ends a job whose pod cannot start, which would block all later ones.
-      activeDeadlineSeconds: {{ $backup.timeoutSeconds | int64 }}
+      # The program ends earlier by itself, because Kubernetes deletes the pod and its log here. The rest is time for the start.
+      activeDeadlineSeconds: {{ add ($backup.timeoutSeconds | int64) 600 }}
       podFailurePolicy:
         rules:
           # 2: wrong settings. 3: the backup is complete, but old ones could not be deleted. A repeat helps with neither.
@@ -91,6 +96,9 @@ spec:
                 {{- else }}
                 - --s3-endpoint
                 - {{ $backup.s3.endpoint | quote }}
+                {{- if $backup.s3.allowHTTP }}
+                - --s3-allow-http
+                {{- end }}
                 - --s3-bucket
                 - {{ $backup.s3.bucket | quote }}
                 {{- with $backup.s3.prefix }}

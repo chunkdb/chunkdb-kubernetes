@@ -8,6 +8,11 @@ on:
 permissions:
   contents: read
 
+# With bash named here, a command that fails inside a pipe fails the step.
+defaults:
+  run:
+    shell: bash
+
 # A new push to a pull request replaces the run still going for it.
 concurrency:
   group: ${{ github.event_name == 'pull_request' && format('{0}-{1}', github.workflow, github.event.pull_request.number) || github.run_id }}
@@ -105,8 +110,8 @@ jobs:
           # The branch of the same name if there is one, else main.
           for repository in chunkdb chunk-cli; do
             ref=main
-            if git ls-remote --heads "https://github.com/chunkdb/$repository.git" "refs/heads/$BRANCH" \
-                | cut -f 2 | grep -qxF "refs/heads/$BRANCH"; then
+            found=$(git ls-remote --heads "https://github.com/chunkdb/$repository.git" "refs/heads/$BRANCH" | cut -f 2)
+            if grep -qxF "refs/heads/$BRANCH" <<< "$found"; then
               ref=$BRANCH
             fi
             echo "$repository=$ref" >> "$GITHUB_OUTPUT"

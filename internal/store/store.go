@@ -12,6 +12,9 @@ import (
 // ErrNotFound means that the store answered and has no such object.
 var ErrNotFound = errors.New("no such object")
 
+// ErrNotDurable means that an object is there, but a crash of the machine can still take it away.
+var ErrNotDurable = errors.New("the object is not durable")
+
 // Object is a file in a store.
 type Object struct {
 	Key      string
@@ -30,7 +33,8 @@ type Body interface {
 // An object appears whole or not at all. Nobody sees a part of one, also after a crash.
 type Store interface {
 	// Put writes an object. Without an error the store has confirmed every byte.
-	// After an error the object can exist all the same, for example if only the answer was lost.
+	// After an error the object can exist all the same, for example if only the answer was lost. Stat tells.
+	// After ErrNotDurable that is not enough: the object must not be used.
 	Put(ctx context.Context, key string, body Body, size int64) error
 	Stat(ctx context.Context, key string) (Object, error)
 	// Get reads a small object. A larger one than limit is an error.

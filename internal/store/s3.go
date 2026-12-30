@@ -6,6 +6,7 @@ import (
 	"crypto/x509"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/url"
 	"slices"
@@ -22,6 +23,8 @@ type Credentials struct{ AccessKeyID, SecretAccessKey, SessionToken string }
 type S3Options struct {
 	// Endpoint is the URL of the service, such as https://s3.eu-central-1.amazonaws.com.
 	Endpoint, Bucket string
+	// AllowHTTP accepts an endpoint with http://, which sends the backups without encryption.
+	AllowHTTP bool
 	// Prefix comes before all keys. It is empty or ends with a slash.
 	Prefix string
 	// Region is needed only if the service does not tell it.
@@ -48,6 +51,9 @@ func OpenS3(options S3Options) (*S3, error) {
 	if err != nil || endpoint.Host == "" || endpoint.User != nil || endpoint.RawQuery != "" || endpoint.Fragment != "" ||
 		strings.Trim(endpoint.Path, "/") != "" || endpoint.Scheme != "https" && endpoint.Scheme != "http" {
 		return nil, errors.New("the S3 endpoint is a URL such as https://s3.example.com, without a user, a path and a query")
+	}
+	if endpoint.Scheme == "http" && !options.AllowHTTP {
+		return nil, errors.New("the S3 endpoint has no TLS, and HTTP is not allowed")
 	}
 	transport, err := minio.DefaultTransport(endpoint.Scheme == "https")
 	if err != nil {
@@ -108,12 +114,16 @@ func failed(operation, key string, err error) error {
 
 // Put uploads an object, a large one in parts. The service checks the MD5 sum of each part.
 func (s *S3) Put(ctx context.Context, key string, body Body, size int64) error {
-	info, err := s.client.PutObject(ctx, s.options.Bucket, s.options.Prefix+key, body, size, minio.PutObjectOptions{
+	// The client takes size as given.
+	if end, err := body.Seek(0, io.SeekEnd); err != nil || end != size {
+		return errors.Join(fmt.Errorf("write %s: %d bytes instead of %d", key, end, size), err)
+	}
+	if _, err := body.Seek(0, io.SeekStart); err != nil {
+		return err
+	}
+	_, err := s.client.PutObject(ctx, s.options.Bucket, s.options.Prefix+key, body, size, minio.PutObjectOptions{
 		ContentType: "application/octet-stream", SendContentMd5: true, PartSize: s.options.partSize,
 	})
-	if err == nil && info.Size != size {
-		err = fmt.Errorf("the service took %d bytes instead of %d", info.Size, size)
-	}
 	return failed("write", key, err)
 }
 

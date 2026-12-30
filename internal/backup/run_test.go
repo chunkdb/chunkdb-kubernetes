@@ -350,7 +350,18 @@ func TestStoreFails(t *testing.T) {
 		"expired before upload": {hooks: expired(".ckst")},
 		"expired before record": {hooks: expired(".json"), left: 1},
 		"store down":            {hooks: func(*bench) (hook, hook) { return func(string, string) error { return errStore }, nil }},
-		"sweep refused":         {hooks: func(*bench) (hook, hook) { return on("list uploads", "/", errStore), nil }, complete: true},
+		"data not durable":      {hooks: func(*bench) (hook, hook) { return nil, on("put", ".ckst", store.ErrNotDurable) }},
+		"record not durable":    {hooks: func(*bench) (hook, hook) { return nil, on("put", ".json", store.ErrNotDurable) }},
+		"upload stays unfinished": {hooks: func(b *bench) (hook, hook) {
+			return func(operation, key string) error {
+				if operation != "put" || !strings.HasSuffix(key, ".ckst") {
+					return nil
+				}
+				b.store.uploads[key] = store.Object{Key: key, Modified: b.store.now}
+				return errStore
+			}, nil
+		}},
+		"sweep refused": {hooks: func(*bench) (hook, hook) { return on("list uploads", "/", errStore), nil }, complete: true},
 	} {
 		t.Run(name, func(t *testing.T) {
 			b := newBench(t)
@@ -370,6 +381,9 @@ func TestStoreFails(t *testing.T) {
 			}
 			if got := len(b.store.keys()) - 2; got != test.left {
 				t.Errorf("%d objects of the failed run stay, want %d: %q", got, test.left, b.store.keys())
+			}
+			if len(b.store.uploads) != 0 {
+				t.Errorf("uploads of the failed run stay: %v", b.store.uploads)
 			}
 			if !slices.Contains(b.store.complete(t), old.Name) {
 				t.Error("the last good backup is gone")
@@ -501,7 +515,9 @@ func TestSweep(t *testing.T) {
 	b.at(start.Add(240 * time.Hour))
 	folder, foreign := "server-"+directory+"/", "server-"+identity("a")+"/"
 	remains := "20261230T030000Z-0123456789abcdef"
-	old, young := start, b.store.now.Add(-b.Timeout)
+	// Both are an hour and some minutes from the longest run, on each side of the limit.
+	limit := b.store.now.Add(-b.Timeout - time.Hour)
+	old, young := limit.Add(-time.Minute), limit.Add(time.Minute)
 	add := func(key string, modified time.Time) { b.store.add(key, []byte("x"), modified) }
 	add(folder+remains+".ckst", old)
 	add(folder+"20261231T030000Z-0123456789abcdef.ckst", young)
@@ -529,6 +545,25 @@ func TestSweep(t *testing.T) {
 	if len(b.store.uploads) != uploads-2 {
 		t.Errorf("uploads: %q", slices.Sorted(maps.Keys(b.store.uploads)))
 	}
+}
+
+// The record of a slow run arrives after the sweep has read its list.
+func TestSweepLooksAgainForTheRecord(t *testing.T) {
+	b := newBench(t)
+	b.Retention.Keep = 2
+	slow := b.run(t)
+	record := b.store.data[slow.Name+".json"]
+	_ = b.store.Delete(t.Context(), slow.Name+".json")
+	b.at(start.Add(240 * time.Hour))
+	b.store.after = func(operation, _ string) error {
+		if operation == "list" {
+			b.store.after = nil
+			b.store.add(slow.Name+".json", record, b.store.now)
+		}
+		return nil
+	}
+	next := b.run(t)
+	b.wantComplete(t, slow.Name, next.Name)
 }
 
 func TestRetention(t *testing.T) {
@@ -605,7 +640,9 @@ func TestRetentionInAGroupFollowsTheLog(t *testing.T) {
 	b.inGroup(100)
 	// The clock of the first member is a year ahead.
 	b.checked.CreatedAt = start.AddDate(1, 0, 0)
-	b.run(t)
+	if _, err := b.Run(t.Context()); !errors.Is(err, ErrRetention) {
+		t.Errorf("a wrong clock went unnoticed: %v", err)
+	}
 	b.inGroup(200)
 	b.checked.CreatedAt = start
 	newest := b.run(t)
@@ -616,6 +653,71 @@ func TestRetentionInAGroupFollowsTheLog(t *testing.T) {
 	b.at(start.Add(time.Hour))
 	survivor := b.run(t)
 	b.wantComplete(t, newest.Name, survivor.Name)
+}
+
+// The clock of a standalone server and of the job was a year ahead for three days and is right again.
+func TestRetentionAfterAClockThatWasAhead(t *testing.T) {
+	const day = 24 * time.Hour
+	b := newBench(t)
+	b.Retention.Keep = 2
+	var ahead, right []string
+	for i := range 3 {
+		b.at(start.AddDate(1, 0, i))
+		ahead = append(ahead, b.run(t).Name)
+	}
+	// Two of them stay, and they are the only backups at first.
+	ahead = ahead[1:]
+	for i := range 5 {
+		b.at(start.Add(time.Duration(i) * day))
+		right = append(right, b.run(t).Name)
+		b.wantComplete(t, append(slices.Clone(ahead), right[max(0, i-1):]...)...)
+	}
+	if !strings.Contains(b.log.String(), "is dated after the new backup") {
+		t.Errorf("the log gives no reason:\n%s", b.log.String())
+	}
+}
+
+func TestNothingIsDeletedWithAWrongClock(t *testing.T) {
+	const day = 24 * time.Hour
+	for name, wrong := range map[string]func(b *bench){
+		"server ahead":  func(b *bench) { b.checked.CreatedAt = b.checked.CreatedAt.Add(16 * time.Minute) },
+		"server behind": func(b *bench) { b.checked.CreatedAt = b.checked.CreatedAt.Add(-16 * time.Minute) },
+		"job ahead":     func(b *bench) { now := b.store.now.AddDate(1, 0, 0); b.Now = func() time.Time { return now } },
+		"job and server ahead": func(b *bench) {
+			now := b.store.now.AddDate(1, 0, 0)
+			b.Now, b.checked.CreatedAt = func() time.Time { return now }, now
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			b := newBench(t)
+			b.Retention = Retention{Keep: 1, Days: 30}
+			var names []string
+			for i := range 10 {
+				b.at(start.Add(time.Duration(i) * day))
+				names = append(names, b.run(t).Name)
+			}
+			b.at(start.Add(10 * day))
+			wrong(b)
+			record, err := b.Run(t.Context())
+			if !errors.Is(err, ErrRetention) || !strings.Contains(err.Error(), "the clock of") {
+				t.Errorf("no reason: %v", err)
+			}
+			b.wantComplete(t, append(names, record.Name)...)
+		})
+	}
+}
+
+// A long run, whose backup is hours old at its end, has right clocks.
+func TestALongRunIsNoWrongClock(t *testing.T) {
+	b := newBench(t)
+	b.Timeout = 12 * time.Hour
+	b.store.after = func(operation, key string) error {
+		if operation == "put" && strings.HasSuffix(key, ".ckst") {
+			b.store.now = b.store.now.Add(8 * time.Hour)
+		}
+		return nil
+	}
+	b.run(t)
 }
 
 func TestRetentionLeavesOtherServersAlone(t *testing.T) {

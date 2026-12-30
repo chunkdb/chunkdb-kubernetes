@@ -52,53 +52,78 @@ var ErrRetention = errors.New("the new backup is complete, but the deletion of o
 func (j *Job) Run(ctx context.Context) (Record, error) {
 	ctx, cancel := context.WithTimeout(ctx, j.Timeout)
 	defer cancel()
-	made, err := j.backUp(ctx)
+	made, began, doubt, err := j.backUp(ctx)
 	if err != nil {
 		return Record{}, err
 	}
 	j.Log("the backup %s is complete, %d bytes", made.Name, made.SizeBytes)
-	if err := j.prune(ctx, made); err != nil {
+	if doubt == nil {
+		doubt = j.prune(ctx, made, began)
+	}
+	if err := doubt; err != nil {
 		return made, fmt.Errorf("%w: %w", ErrRetention, err)
 	}
 	return made, nil
 }
 
-func (j *Job) backUp(ctx context.Context) (Record, error) {
+// clockTolerance is what the clocks of the server, the store and this job can differ.
+const clockTolerance = 15 * time.Minute
+
+// sameClock compares a moment of another clock with the time in which it was, by this clock. Old backups are found by their time,
+// so with a wrong clock nobody knows which ones are old.
+func sameClock(whose string, moment, from, to time.Time) error {
+	if moment.Before(from.Add(-clockTolerance)) || moment.After(to.Add(clockTolerance)) {
+		return fmt.Errorf("the clock of %s says %s and the clock of this job %s, so nothing is deleted",
+			whose, moment.UTC().Format(time.RFC3339), to.UTC().Format(time.RFC3339))
+	}
+	return nil
+}
+
+// backUp makes the backup. began is the start by the clock of this job, and doubt says why nothing may be deleted.
+func (j *Job) backUp(ctx context.Context) (made Record, began time.Time, doubt, err error) {
+	began = j.Now()
+	fail := func(err error) (Record, time.Time, error, error) { return Record{}, began, nil, err }
 	// A private directory, because the server's tools refuse one that others can write.
 	staging, err := os.MkdirTemp(j.Staging, "backup-")
 	if err != nil {
-		return Record{}, fmt.Errorf("staging: %w", err)
+		return fail(fmt.Errorf("staging: %w", err))
 	}
 	defer os.RemoveAll(staging)
 
 	path := filepath.Join(staging, "backup"+dataEnding)
 	streamed, err := j.stage(ctx, path, staging)
+	staged := j.Now()
 	if err != nil {
-		return Record{}, fmt.Errorf("download: %w", err)
+		return fail(fmt.Errorf("download: %w", err))
 	}
 	checked, err := j.Check(ctx, path, staging)
 	if err != nil {
-		return Record{}, fmt.Errorf("check: %w", err)
+		return fail(fmt.Errorf("check: %w", err))
 	}
 	if checked.Tables != streamed.Tables || checked.Files != streamed.Files || checked.Bytes != streamed.Bytes {
-		return Record{}, fmt.Errorf("check: the tool saw %d tables, %d files and %d bytes, but the server sent %d, %d and %d",
-			checked.Tables, checked.Files, checked.Bytes, streamed.Tables, streamed.Files, streamed.Bytes)
+		return fail(fmt.Errorf("check: the tool saw %d tables, %d files and %d bytes, but the server sent %d, %d and %d",
+			checked.Tables, checked.Files, checked.Bytes, streamed.Tables, streamed.Files, streamed.Bytes))
 	}
 
 	file, err := os.Open(path)
 	if err != nil {
-		return Record{}, fmt.Errorf("staging: %w", err)
+		return fail(fmt.Errorf("staging: %w", err))
 	}
 	defer file.Close()
 	record, err := describe(file, streamed, checked)
 	if err != nil {
-		return Record{}, fmt.Errorf("staging: %w", err)
+		return fail(fmt.Errorf("staging: %w", err))
 	}
-	if err := j.sweep(ctx, record.Origin); err != nil {
-		// Remains only take space.
-		j.Log("remains of interrupted backups stay: %v", err)
+	if doubt = sameClock("the server", record.CreatedAt, began, staged); doubt == nil {
+		if err := j.sweep(ctx, record.Origin); err != nil {
+			// Remains only take space.
+			j.Log("remains of interrupted backups stay: %v", err)
+		}
 	}
-	return j.publish(ctx, record, file)
+	if err := j.publish(ctx, record, file); err != nil {
+		return fail(err)
+	}
+	return record, began, doubt, nil
 }
 
 func (j *Job) stage(ctx context.Context, path, scratch string) (Streamed, error) {
@@ -144,40 +169,52 @@ func describe(file *os.File, streamed Streamed, checked Checked) (Record, error)
 }
 
 // publish uploads the data, then the record, and at the end reads both back.
-func (j *Job) publish(ctx context.Context, record Record, file *os.File) (Record, error) {
+func (j *Job) publish(ctx context.Context, record Record, file *os.File) error {
 	uploadErr := j.Store.Put(ctx, record.DataKey(), file, record.SizeBytes)
+	if errors.Is(uploadErr, store.ErrNotDurable) {
+		j.takeBack(ctx, record.Name, record.DataKey())
+		return fmt.Errorf("upload: %w", uploadErr)
+	}
 	// If only the answer was lost, the object is there. It appears whole or not at all, and no other run uses its name.
 	found, err := j.Store.Stat(ctx, record.DataKey())
 	if err == nil && found.Size != record.SizeBytes {
 		err = fmt.Errorf("the store has %d bytes instead of %d", found.Size, record.SizeBytes)
 	}
 	if err != nil {
-		j.takeBack(ctx, record)
-		return Record{}, fmt.Errorf("upload: %w", errors.Join(uploadErr, err))
+		j.takeBack(ctx, record.Name, record.DataKey())
+		return fmt.Errorf("upload: %w", errors.Join(uploadErr, err))
 	}
 
 	data, err := json.MarshalIndent(record, "", "  ")
 	if err != nil {
-		return Record{}, err
+		return err
 	}
 	data = append(data, '\n')
 	uploadErr = j.Store.Put(ctx, record.Name+recordEnding, bytes.NewReader(data), int64(len(data)))
+	if errors.Is(uploadErr, store.ErrNotDurable) {
+		// The record goes first, so that no data is missing in a backup that looks complete.
+		j.takeBack(ctx, record.Name, record.Name+recordEnding, record.DataKey())
+		return fmt.Errorf("upload: %w", uploadErr)
+	}
 	// From here on the data stays, because the record may be there. A later run removes it if it is not.
 	loaded, err := Load(ctx, j.Store, record.Name)
 	if err == nil && loaded != record {
 		err = errors.New("the store returned another record than the one written")
 	}
 	if err != nil {
-		return Record{}, fmt.Errorf("the store did not confirm the backup %s: %w", record.Name, errors.Join(uploadErr, err))
+		return fmt.Errorf("the store did not confirm the backup %s: %w", record.Name, errors.Join(uploadErr, err))
 	}
-	return record, nil
+	return nil
 }
 
-// takeBack removes the data of this run, which has no record yet. It also works after the end of ctx.
-func (j *Job) takeBack(ctx context.Context, record Record) {
+// takeBack removes objects of this run in their order. It also works after the end of ctx.
+func (j *Job) takeBack(ctx context.Context, name string, keys ...string) {
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
 	defer cancel()
-	if err := errors.Join(j.Store.Delete(ctx, record.DataKey()), j.Store.Discard(ctx, record.DataKey())); err != nil {
-		j.Log("a later run removes the incomplete backup %s: %v", record.Name, err)
+	for _, key := range keys {
+		if err := errors.Join(j.Store.Delete(ctx, key), j.Store.Discard(ctx, key)); err != nil {
+			j.Log("%s of the failed backup %s stays: %v", key, name, err)
+			return
+		}
 	}
 }

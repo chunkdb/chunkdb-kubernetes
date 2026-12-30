@@ -99,6 +99,7 @@ func parse(args []string, out *redactor) (settings, error) {
 	flags.StringVar(&s.tool, "restore-tool", "chunkdb_restore", "program that checks the backup")
 	flags.StringVar(&s.dir, "dir", "", "directory for the backups")
 	flags.StringVar(&s.s3.Endpoint, "s3-endpoint", "", "URL of the S3 service")
+	flags.BoolVar(&s.s3.AllowHTTP, "s3-allow-http", false, "accept an http:// URL, which sends the backups without encryption")
 	flags.StringVar(&s.s3.Bucket, "s3-bucket", "", "bucket for the backups")
 	flags.StringVar(&s.s3.Prefix, "s3-prefix", "", "folder in the bucket")
 	flags.StringVar(&s.s3.Region, "s3-region", "", "region, if the service does not tell it")

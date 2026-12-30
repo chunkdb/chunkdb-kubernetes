@@ -240,6 +240,15 @@ func TestS3InParts(t *testing.T) {
 	}
 }
 
+func TestS3PutChecksTheSize(t *testing.T) {
+	s := startService(t)
+	for _, size := range []int64{6, 8} {
+		if err := s.open(t, nil).Put(t.Context(), "one", strings.NewReader("content"), size); err == nil || len(s.objects) != 0 || len(s.tokens) != 0 {
+			t.Errorf("%d bytes instead of 7: %v, %d requests", size, err, len(s.tokens))
+		}
+	}
+}
+
 func TestS3Unfinished(t *testing.T) {
 	s := startService(t)
 	bucket := s.open(t, nil)
@@ -327,6 +336,14 @@ func TestS3ChecksTheCertificate(t *testing.T) {
 
 func TestS3RefusesOptions(t *testing.T) {
 	credentials := func() (Credentials, error) { return Credentials{}, nil }
+	plain := S3Options{Endpoint: "http://s3.example.com", Bucket: "maps", Credentials: credentials}
+	if _, err := OpenS3(plain); err == nil {
+		t.Error("an endpoint without TLS is accepted")
+	}
+	plain.AllowHTTP = true
+	if _, err := OpenS3(plain); err != nil {
+		t.Errorf("an endpoint without TLS that is allowed: %v", err)
+	}
 	for _, endpoint := range []string{"", "s3.example.com", "ftp://s3.example.com", "https://", "https://key@s3.example.com", "https://s3.example.com/maps", "https://s3.example.com/?a=b"} {
 		if _, err := OpenS3(S3Options{Endpoint: endpoint, Bucket: "maps", Credentials: credentials}); err == nil {
 			t.Errorf("%q is accepted", endpoint)

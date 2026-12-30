@@ -10,6 +10,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/chunkdb/chunkdb-kubernetes/internal/backup"
 	"github.com/chunkdb/chunkdb-kubernetes/internal/backup/backuptest"
@@ -43,7 +44,8 @@ func tool(file string) int {
 		return 0
 	}
 	fmt.Println("table world: epoch 0102030405060708090a0b0c0d0e0f10 at revision 27")
-	fmt.Printf("backup checked: tables=%d files=%d bytes=%d skipped_chunks=0 created_at_ms=1798599600000\n", backuptest.Tables, backuptest.Files, backuptest.Bytes)
+	fmt.Printf("backup checked: tables=%d files=%d bytes=%d skipped_chunks=0 created_at_ms=%d\n",
+		backuptest.Tables, backuptest.Files, backuptest.Bytes, time.Now().UnixMilli())
 	return 0
 }
 
@@ -187,6 +189,7 @@ func TestSecretsStayOut(t *testing.T) {
 func TestWrongSettings(t *testing.T) {
 	target, good := setup(t, "world")
 	empty := t.TempDir()
+	full := write(t, t.TempDir(), map[string]string{"accessKeyID": "a", "secretAccessKey": "b"})
 	half := write(t, t.TempDir(), map[string]string{"accessKeyID": "a", "secretAccessKey": ""})
 	with := func(change ...string) []string { return append(slices.Clone(good), change...) }
 	s3 := func(credentials string) []string {
@@ -207,6 +210,7 @@ func TestWrongSettings(t *testing.T) {
 		"volume is not mounted":  with("--dir", filepath.Join(target, "missing")),
 		"no bucket":              with("--dir", "", "--s3-endpoint", "https://s3.example.com"),
 		"no credentials":         s3(empty),
+		"bucket without TLS":     append(s3(full), "--s3-endpoint", "http://s3.example.com"),
 		"empty secret key":       s3(half),
 		"keep nothing":           with("--keep", "0"),
 		"negative days":          with("--days", "-1"),

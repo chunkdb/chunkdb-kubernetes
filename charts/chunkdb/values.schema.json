@@ -158,6 +158,7 @@
           "additionalProperties": false,
           "properties": {
             "endpoint": {"type": "string", "maxLength": 1024, "pattern": "^(https?://[^/@?#]+/?)?$"},
+            "allowHTTP": {"type": "boolean"},
             "bucket": {"type": "string", "pattern": "^([a-zA-Z0-9][-._a-zA-Z0-9]{1,61}[a-zA-Z0-9])?$"},
             "prefix": {"type": "string", "maxLength": 512},
             "region": {"type": "string", "maxLength": 63},

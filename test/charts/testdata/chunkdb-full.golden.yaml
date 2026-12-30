@@ -44,12 +44,12 @@ metadata:
     helm.sh/chart: chunkdb-0.1.0
   name: tiles-backup
 spec:
-  concurrencyPolicy: Forbid
+  concurrencyPolicy: Allow
   failedJobsHistoryLimit: 1
   jobTemplate:
     metadata: {}
     spec:
-      activeDeadlineSeconds: 1000000
+      activeDeadlineSeconds: 1000600
       backoffLimit: 2
       podFailurePolicy:
         rules:

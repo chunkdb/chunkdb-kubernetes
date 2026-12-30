@@ -9,7 +9,7 @@ This repository is in development and has no release yet. The first one comes wi
 | `charts/chunkdb` | Helm chart for one standalone server with its own volume. |
 | `charts/chunkdb-operator` | Helm chart for the operator and its resource `ChunkdbGroup`, which describes a replication group. The operator itself is not ready yet, so this chart does not run a group. |
 
-You need Kubernetes 1.35 or later, Helm 3 or 4, and a storage class. The chart uses the image of server version 2.0.0. Until that version is published, build the image from the server repository, push it to a registry of yours, and set `image.repository` and `image.tag`. Backup jobs also need the image that the `Dockerfile` here builds, in `backup.image`.
+You need Kubernetes 1.35 or later, Helm 3.14 or later, and a storage class. The chart uses the image of server version 2.0.0. Until that version is published, build the image from the server repository, push it to a registry of yours, and set `image.repository` and `image.tag`. Backup jobs also need the image that the `Dockerfile` here builds, in `backup.image`.
 
 ## Quick start
 
@@ -53,7 +53,7 @@ The pod runs as user 999 with a read-only root file system and without a token f
 ## Use TLS
 
 ```sh
-helm upgrade world charts/chunkdb --reuse-values --set tls.enabled=true --set tls.certManager.issuerRef.name=my-issuer
+helm upgrade world charts/chunkdb --reset-then-reuse-values --set tls.enabled=true --set tls.certManager.issuerRef.name=my-issuer
 ```
 
 The server reads a renewed certificate after the statement `RELOAD TLS` or a restart. Run one of them after each renewal and before the old certificate ends.
@@ -67,7 +67,7 @@ Create a user with the right `MONITOR` and a Secret with its password, then turn
 chunk-cli --uri chunk://admin@localhost:4242/ --new-password-file monitor.password "CREATE USER monitor PASSWORD"
 chunk-cli --uri chunk://admin@localhost:4242/ "GRANT MONITOR ON * TO monitor"
 kubectl create secret generic world-monitor --from-file=password=monitor.password
-helm upgrade world charts/chunkdb --reuse-values --set metrics.enabled=true --set metrics.existingSecret=world-monitor
+helm upgrade world charts/chunkdb --reset-then-reuse-values --set metrics.enabled=true --set metrics.existingSecret=world-monitor
 ```
 
 Set `metrics.podMonitor.enabled` if you use the Prometheus operator, and add its namespace to `networkPolicy.monitoring`.
@@ -84,7 +84,7 @@ A StatefulSet cannot change the size of its volume. If the storage class allows 
 ```sh
 kubectl patch pvc data-world-chunkdb-0 --patch '{"spec":{"resources":{"requests":{"storage":"50Gi"}}}}'
 kubectl delete statefulset world-chunkdb --cascade=orphan
-helm upgrade world charts/chunkdb --reuse-values --set persistence.size=50Gi
+helm upgrade world charts/chunkdb --reset-then-reuse-values --set persistence.size=50Gi
 ```
 
 ## Development

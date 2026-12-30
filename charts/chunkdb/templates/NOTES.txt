@@ -48,7 +48,7 @@ The exporter needs this user, with the password in the Secret {{ .Values.metrics
   CREATE USER {{ .Values.metrics.user }} PASSWORD
   GRANT MONITOR ON * TO {{ .Values.metrics.user }}
 {{- end }}
-{{- if .Values.backup.enabled }}
+{{- if (.Values.backup).enabled }}
 
 The backup job needs this user, with the password in the Secret {{ .Values.backup.existingSecret }}:
 

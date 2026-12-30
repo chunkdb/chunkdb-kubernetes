@@ -16,7 +16,11 @@ import (
 const unfinished = ".part"
 
 // Dir is a store in a directory, for example on a mounted volume.
-type Dir struct{ root *os.Root }
+type Dir struct {
+	root *os.Root
+	// fsync is (*os.File).Sync, except in tests.
+	fsync func(*os.File) error
+}
 
 // OpenDir opens an existing directory.
 func OpenDir(name string) (*Dir, error) {
@@ -24,7 +28,7 @@ func OpenDir(name string) (*Dir, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &Dir{root}, nil
+	return &Dir{root, (*os.File).Sync}, nil
 }
 
 // Close ends the use of the directory.
@@ -50,7 +54,7 @@ func (d *Dir) Put(ctx context.Context, key string, body Body, size int64) (err e
 		err = fmt.Errorf("write %s: %d bytes instead of %d", key, written, size)
 	}
 	if err == nil {
-		err = file.Sync()
+		err = d.fsync(file)
 	}
 	if err := errors.Join(err, file.Close()); err != nil {
 		return err
@@ -63,7 +67,10 @@ func (d *Dir) Put(ctx context.Context, key string, body Body, size int64) (err e
 	if err := d.root.Rename(part, key); err != nil {
 		return err
 	}
-	return d.sync(path.Dir(key))
+	if err := d.sync(path.Dir(key)); err != nil {
+		return fmt.Errorf("%w: %w", ErrNotDurable, err)
+	}
+	return nil
 }
 
 // makeParents creates the missing directories and makes each of them durable.
@@ -85,7 +92,7 @@ func (d *Dir) sync(name string) error {
 	if err != nil {
 		return err
 	}
-	return errors.Join(directory.Sync(), directory.Close())
+	return errors.Join(d.fsync(directory), directory.Close())
 }
 
 // Stat describes a file.

@@ -45,6 +45,16 @@ app.kubernetes.io/managed-by: {{ .Release.Service }}
 chunkdb.eventvoid.dev/backup-of: {{ include "chunkdb.fullname" . }}
 {{- end -}}
 
+{{/* A CronJob has a shorter name than other objects. The hash keeps two names apart that differ only in the part that is cut. */}}
+{{- define "chunkdb.backupName" -}}
+{{- $fullname := include "chunkdb.fullname" . -}}
+{{- if gt (len $fullname) 45 -}}
+{{- printf "%s-%s-backup" ($fullname | trunc 36 | trimSuffix "-") ($fullname | sha256sum | trunc 8) -}}
+{{- else -}}
+{{- $fullname }}-backup
+{{- end -}}
+{{- end -}}
+
 {{/* The name in the certificate. It also reaches a server that is not ready. */}}
 {{- define "chunkdb.podAddress" -}}
 {{- $fullname := include "chunkdb.fullname" . -}}

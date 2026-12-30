@@ -237,10 +237,56 @@ func TestBackupIsRestricted(t *testing.T) {
 
 // The name of a CronJob is shorter than that of other objects.
 func TestBackupName(t *testing.T) {
-	name := strings.Repeat("a", 44) + "-bcdefgh"
-	job := one[*batchv1.CronJob](t, render(t, "chunkdb", backupToClaim+"fullnameOverride: "+name))
-	if want := strings.Repeat("a", 44) + "-backup"; job.Name != want {
-		t.Errorf("%s, want %s", job.Name, want)
+	name := func(fullname string) string {
+		return one[*batchv1.CronJob](t, render(t, "chunkdb", backupToClaim+"fullnameOverride: "+fullname)).Name
+	}
+	long := strings.Repeat("a", 45)
+	if got := name(long); got != long+"-backup" {
+		t.Error(got)
+	}
+	first, second := name(long+"-east"), name(long+"-west")
+	if first == second || len(first) != 52 || !strings.HasSuffix(first, "-backup") {
+		t.Errorf("%s and %s", first, second)
+	}
+}
+
+// withoutBackup is the chart as it was before it had backups. Its values are those of a release that --reuse-values upgrades.
+func withoutBackup(t *testing.T) string {
+	t.Helper()
+	chart := t.TempDir()
+	if err := os.CopyFS(chart, os.DirFS(filepath.Join("..", "..", "charts", "chunkdb"))); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(chart, "values.yaml")
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	old := regexp.MustCompile(`(?ms)^backup:\n(?:^[ ].*?\n)+`).ReplaceAll(data, nil)
+	if len(old) == len(data) || bytes.Contains(old, []byte("retention:")) {
+		t.Fatal("the values for backups are still there")
+	}
+	if err := os.WriteFile(path, old, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// helm finds the chart from the directory of all charts.
+	charts, err := filepath.Abs(filepath.Join("..", "..", "charts"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	relative, err := filepath.Rel(charts, chart)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return relative
+}
+
+func TestUpgradeWithTheValuesOfAnOlderChart(t *testing.T) {
+	old := withoutBackup(t)
+	golden(t, "chunkdb-defaults", render(t, old, "auth: {existingSecret: people}"))
+	if output, stderr, err := helm(t, old, "auth: {existingSecret: people}", "--show-only", "templates/statefulset.yaml", "--set", "backup.enabled=true"); err == nil ||
+		!strings.Contains(stderr, "--reset-then-reuse-values") {
+		t.Errorf("%v\n%s%s", err, output, stderr)
 	}
 }
 
@@ -302,6 +348,7 @@ func TestRefusedValues(t *testing.T) {
 		"bucket without a Secret":   {values: "backup: {enabled: true, existingSecret: a, s3: {endpoint: https://s3.example.com, bucket: maps}}", want: "needs backup.s3.bucket"},
 		"bucket with keys":          {values: "backup: {s3: {secretAccessKey: a}}", want: "secretAccessKey"},
 		"user in the endpoint":      {values: "backup: {s3: {endpoint: https://a:b@s3.example.com}}", want: "endpoint"},
+		"bucket without TLS":        {values: "backup: {enabled: true, existingSecret: a, s3: {endpoint: http://s3.example.com, bucket: maps, existingSecret: b}}", want: "backup.s3.allowHTTP"},
 		"keep no backup":            {values: "backup: {retention: {keep: 0}}", want: "keep"},
 		"backup behind a proxy":     {values: "backup: {enabled: true, existingSecret: a, existingClaim: b}\nflags: {proxy-protocol: v2}", want: "does not work with the flag proxy-protocol"},
 		"upgrade without a Secret":  {args: []string{"--is-upgrade"}, want: "Set auth.existingSecret"},

@@ -18,7 +18,8 @@ spec:
       ports:
         - port: chunkdb
     {{- end }}
-    {{- if .Values.backup.enabled }}
+    {{- /* --reuse-values has no values for what a later chart adds. */}}
+    {{- if (.Values.backup).enabled }}
     - from:
         - podSelector:
             matchLabels:

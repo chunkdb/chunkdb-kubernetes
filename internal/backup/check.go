@@ -34,22 +34,31 @@ var (
 // Tool runs chunkdb_restore --check, which makes all checks of a restore. scratch needs space for the whole backup.
 func Tool(program string) func(ctx context.Context, file, scratch string) (Checked, error) {
 	return func(ctx context.Context, file, scratch string) (Checked, error) {
-		command := exec.CommandContext(ctx, program, "--check", file)
-		command.Env = []string{"PATH=" + os.Getenv("PATH"), "TMPDIR=" + scratch}
-		// A child of the tool that holds the pipes must not keep this program.
-		command.WaitDelay = 10 * time.Second
-		var output, errorOutput bytes.Buffer
-		command.Stdout, command.Stderr = &output, &errorOutput
-		err := command.Run()
-		if ctx.Err() != nil {
-			return Checked{}, ctx.Err()
-		}
+		output, err := runTool(ctx, scratch, program, "--check", file)
 		if err != nil {
-			text := strings.TrimSpace(errorOutput.String())
-			return Checked{}, fmt.Errorf("%w: %s", err, text[:min(len(text), 2000)])
+			return Checked{}, err
 		}
-		return parseChecked(output.String())
+		return parseChecked(output)
 	}
+}
+
+// runTool runs a program of the server image. It gives nothing of its own environment to it.
+func runTool(ctx context.Context, scratch, program string, args ...string) (string, error) {
+	command := exec.CommandContext(ctx, program, args...)
+	command.Env = []string{"PATH=" + os.Getenv("PATH"), "TMPDIR=" + scratch}
+	// A child of the tool that holds the pipes must not keep this program.
+	command.WaitDelay = 10 * time.Second
+	var output, errorOutput bytes.Buffer
+	command.Stdout, command.Stderr = &output, &errorOutput
+	err := command.Run()
+	if ctx.Err() != nil {
+		return "", ctx.Err()
+	}
+	if err != nil {
+		text := strings.TrimSpace(errorOutput.String())
+		return "", fmt.Errorf("%w: %s", err, text[:min(len(text), 2000)])
+	}
+	return output.String(), nil
 }
 
 func parseChecked(output string) (Checked, error) {
@@ -69,16 +78,20 @@ func parseChecked(output string) (Checked, error) {
 		return Checked{}, fmt.Errorf("%d chunks are missing in the backup", skipped)
 	}
 	checked.CreatedAt = time.UnixMilli(int64(created)).UTC()
-	if origin := originLine.FindStringSubmatch(output); origin != nil {
-		checked.GroupID = origin[1]
-		var termErr, indexErr error
-		checked.Term, termErr = strconv.ParseUint(origin[2], 10, 64)
-		checked.Index, indexErr = strconv.ParseUint(origin[3], 10, 64)
-		if err := errors.Join(termErr, indexErr); err != nil {
-			return Checked{}, err
-		}
+	var err error
+	checked.GroupID, checked.Term, checked.Index, err = parseOrigin(output)
+	return checked, err
+}
+
+// parseOrigin reads the line about the group that the data was copied from. A restore prints it too.
+func parseOrigin(output string) (group string, term, index uint64, err error) {
+	line := originLine.FindStringSubmatch(output)
+	if line == nil {
+		return "", 0, 0, nil
 	}
-	return checked, nil
+	term, termErr := strconv.ParseUint(line[2], 10, 64)
+	index, indexErr := strconv.ParseUint(line[3], 10, 64)
+	return line[1], term, index, errors.Join(termErr, indexErr)
 }
 
 // directoryID reads the ID of the data directory out of a checked backup stream. The server gives each directory a random one,
@@ -121,10 +134,21 @@ func directoryID(file io.ReadSeeker) (string, error) {
 			}
 			continue
 		}
-		if manifest := read(36); size >= 44 && manifest != nil && string(manifest[:4]) == "CKDM" && !bytes.Equal(manifest[20:], make([]byte, 16)) {
-			return hex.EncodeToString(manifest[20:]), nil
+		if id := manifestID(read(manifestStart)); size >= 44 && id != "" {
+			return id, nil
 		}
 		return "", bad
 	}
 	return "", bad
+}
+
+// manifestStart is the part of a directory manifest up to the end of its ID.
+const manifestStart = 36
+
+// manifestID is the ID in the start of a directory manifest, or empty.
+func manifestID(start []byte) string {
+	if len(start) < manifestStart || string(start[:4]) != "CKDM" || bytes.Equal(start[20:manifestStart], make([]byte, 16)) {
+		return ""
+	}
+	return hex.EncodeToString(start[20:manifestStart])
 }

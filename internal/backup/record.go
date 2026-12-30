@@ -31,6 +31,13 @@ type Record struct {
 	Tables    uint64    `json:"tables"`
 }
 
+// Result is what a finished job leaves for the operator.
+type Result struct {
+	Record
+	// Problem is why old backups could not be deleted. The new one is complete all the same.
+	Problem string `json:"problem,omitempty"`
+}
+
 // DataKey is the key of the backup stream.
 func (r Record) DataKey() string { return r.Name + dataEnding }
 

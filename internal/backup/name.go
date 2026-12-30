@@ -12,6 +12,8 @@ import (
 const (
 	dataEnding   = ".ckst"
 	recordEnding = ".json"
+	// holdEnding marks a backup that a restore reads now: <name>.<random>.hold.
+	holdEnding = ".hold"
 )
 
 const timeLayout = "20060102T150405Z"
@@ -58,6 +60,18 @@ func newName(origin Origin, created time.Time, random string) string {
 	return name + "-" + random
 }
 
+// heldName is the backup that a hold belongs to.
+func heldName(key string) (string, bool) {
+	match := holdPattern.FindStringSubmatch(key)
+	if match == nil {
+		return "", false
+	}
+	_, ok := parseName(match[1])
+	return match[1], ok
+}
+
+var holdPattern = regexp.MustCompile(`^(.+)\.[0-9a-f]{16}\.hold$`)
+
 var namePattern = regexp.MustCompile(`^(group|server)-[0-9a-f]{32}/([0-9]{8}T[0-9]{6}Z)(?:-t([0-9]+)-i([0-9]+))?-[0-9a-f]{16}$`)
 
 // parseName refuses every name that newName does not make, so that foreign objects stay out of everything.
@@ -80,4 +94,10 @@ func parseName(name string) (position, bool) {
 		}
 	}
 	return p, true
+}
+
+// IsName is true for the name of a backup, such as in Record.Name.
+func IsName(name string) bool {
+	_, ok := parseName(name)
+	return ok
 }

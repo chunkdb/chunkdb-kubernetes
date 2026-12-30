@@ -164,6 +164,7 @@ func (w *work) run(ctx context.Context) (time.Duration, error) {
 // forth within a turn.
 func (w *work) finish(ctx context.Context, l *look, d plan.Decision, stop *problem) error {
 	var aside *problem
+	d = l.explain(d)
 	w.compareCertificates(ctx, l)
 	late := w.upkeep(ctx, l)
 	if errors.As(late, &aside) || errors.Is(late, errStale) {

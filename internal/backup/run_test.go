@@ -98,6 +98,11 @@ func (s *fakeStore) Get(ctx context.Context, key string, _ int64) (data []byte, 
 	return data, err
 }
 
+func (s *fakeStore) Open(ctx context.Context, key string) (io.ReadCloser, error) {
+	data, err := s.Get(ctx, key, 0)
+	return io.NopCloser(bytes.NewReader(data)), err
+}
+
 func (s *fakeStore) list(ctx context.Context, operation, prefix string, from map[string]store.Object) (objects []store.Object, err error) {
 	err = s.step(ctx, operation, prefix, func() error {
 		for _, key := range slices.Sorted(maps.Keys(from)) {

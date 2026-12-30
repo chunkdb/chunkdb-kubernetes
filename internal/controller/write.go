@@ -11,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
 	networkingv1 "k8s.io/api/networking/v1"
 	policyv1 "k8s.io/api/policy/v1"
@@ -168,6 +169,8 @@ func overlay(present, wanted client.Object) {
 	case *policyv1.PodDisruptionBudget:
 		p.Spec.MinAvailable, p.Spec.Selector = wanted.(*policyv1.PodDisruptionBudget).Spec.MinAvailable, wanted.(*policyv1.PodDisruptionBudget).Spec.Selector
 		p.Spec.MaxUnavailable = nil
+	case *batchv1.CronJob:
+		p.Spec = wanted.(*batchv1.CronJob).Spec
 	case *unstructured.Unstructured:
 		p.Object["spec"] = wanted.(*unstructured.Unstructured).Object["spec"]
 	}
@@ -183,9 +186,9 @@ func hashOf(object client.Object) string {
 }
 
 // delete deletes exactly the object that was read, and only while nobody changed it.
-func (w *work) delete(ctx context.Context, object client.Object) error {
+func (w *work) delete(ctx context.Context, object client.Object, options ...client.DeleteOption) error {
 	uid, version := object.GetUID(), object.GetResourceVersion()
-	return failure("delete", object, w.Client.Delete(ctx, object, client.Preconditions{UID: &uid, ResourceVersion: &version}))
+	return failure("delete", object, w.Client.Delete(ctx, object, append(options, client.Preconditions{UID: &uid, ResourceVersion: &version})...))
 }
 
 // short cuts a text for a status or an event.

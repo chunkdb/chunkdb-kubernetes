@@ -56,6 +56,7 @@ const (
 	reasonStatement      = "StatementFailed"
 	reasonClock          = "ClockWrong"
 	reasonChanging       = "ObjectsChange"
+	reasonOldSecrets     = "OldSecrets"
 	reasonOldObject      = "OldObjects"
 	reasonWorking        = "Working"
 	reasonCertificateEnd = "CertificateEnds"

@@ -1,6 +1,6 @@
 # Run a group with the operator
 
-The operator creates replication groups from a resource, `ChunkdbGroup`, and keeps their Services, certificates and passwords. It is in development. This version creates a group, keeps its status, and takes the volumes of a deleted group over. It cannot yet change the number of members, restart or upgrade a member, replace one, enlarge a volume, restore a backup, run backups, or renew the certificates that it made. It reports such a change in the status and leaves the group alone. For a group with all these steps, use the [chart chunkdb](GROUP.md).
+The operator creates replication groups from a resource, `ChunkdbGroup`, and keeps their Services, certificates and passwords. It is in development. This version creates a group, keeps its status, changes the number of members, replaces a member, makes backups on a schedule, begins a new group with a backup, and takes the volumes of a deleted group over. It cannot yet restart or upgrade a member, enlarge a volume, or renew the certificates that it made. It reports such a change in the status and leaves the group alone. For a group with all these steps, use the [chart chunkdb](GROUP.md).
 
 ## Install
 
@@ -72,6 +72,74 @@ The operator makes the ConfigMap again with the present CA alone, and the member
 
 The Secrets and the volumes stay when you delete the resource. Do not delete `world-operator`, `world-peer` or `world-ca-key` of a group that exists. The operator never makes new ones for it, because the members know the old ones.
 
+## Back up the group
+
+Make a volume claim for the backups that has nothing else in it, or a Secret with the files `accessKeyID` and `secretAccessKey` for a bucket with the S3 interface. Then add `backup` to the resource:
+
+```yaml
+spec:
+  backup:
+    schedule: "0 3 * * *"
+    destination:
+      s3:
+        endpoint: https://s3.eu-central-1.amazonaws.com
+        bucket: my-backups
+        credentialsSecretName: world-bucket
+    retention: {keep: 7}
+```
+
+For a claim, write `destination: {claimName: my-backups}`. The schedule is in UTC. An `http://` address needs `allowHTTP: true`, and then everybody on the way can read the backups.
+
+The operator makes the CronJob `world-backup` and the user for it. A job copies from a healthy follower, checks the copy, stores it and deletes old ones. [What is stored](BACKUP.md#what-is-stored) and [the reasons of failures](BACKUP.md#if-a-backup-fails) are the same as for the chart. The jobs go on while the operator does not run.
+
+- **Space:** each job makes a temporary volume like the one of a member. Its pod keeps it for up to a day, so that you can read the log. Set `staging.size` and `staging.className` for another one. It needs more than twice the size of a backup.
+- **Time:** one try ends after `timeout`, 6 hours by default.
+- **Image:** the job uses `podTemplate.imagePullSecrets` for the image of the operator too.
+
+Make a backup now, for example before an upgrade:
+
+```sh
+kubectl -n maps create job world-backup-now --from=cronjob/world-backup
+kubectl -n maps wait --for=condition=complete --timeout=30m job/world-backup-now
+kubectl -n maps get chunkdbgroup world -o jsonpath='{.status.lastBackup}'
+```
+
+`status.lastBackup` has the name, the time and the size of the newest complete backup. Keep the name in another place too, because the status is lost with the cluster. `BackupRecent` becomes `False` if the backup that was due did not come, and its message and an event have the reason. The [rule for an alert](BACKUP.md#get-an-alert-when-backups-stop) works here with `cronjob="world-backup"`.
+
+## Restore a backup into a new group
+
+A restore always makes a new group. It never changes one that exists. If a part of the old group is left, read [All members are lost](https://github.com/chunkdb/chunkdb/blob/main/docs/backup/replication-group.md#all-members-are-lost) first, and make sure that no old member can start again.
+
+Name the backup and its place in a new resource:
+
+```yaml
+apiVersion: chunkdb.eventvoid.dev/v1beta1
+kind: ChunkdbGroup
+metadata: {name: world-2, namespace: maps}
+spec:
+  members: 3
+  image: ghcr.io/chunkdb/chunkdb:2.0.0
+  storage: {size: 20Gi}
+  restoreFrom:
+    name: group-3a78d434c7124ad8a8baa1b094e8b041/20261230T030000Z-t4-i18211-9f3a2b1c8d7e6f50
+    source:
+      s3:
+        endpoint: https://s3.eu-central-1.amazonaws.com
+        bucket: my-backups
+        credentialsSecretName: world-bucket
+```
+
+The name is the path of the `.ckst` file without its ending, as `status.lastBackup.name` of the old group has it. For a claim, write `source: {claimName: my-backups}`. The backup can also be one of the chart or of a standalone server.
+
+The job `world-2-restore` fills the first volume. Then the operator creates the group on it, and the other members copy the data. `storage.size` needs more than twice the size of the backup.
+
+- **Passwords:** the group gets new passwords for `admin` and for the users of the operator. All other users have the passwords and rights that they had in the backup.
+- **Clients:** the group has a new ID. Restart the clients and drop their cached chunks, as step 8 of [All members are lost](https://github.com/chunkdb/chunkdb/blob/main/docs/backup/replication-group.md#all-members-are-lost) says.
+- **The same name again:** the operator asks first. `VolumesExist` means that claims of another group with this name are left, and `OldSecrets` that its Secrets are. Delete them only if you do not need the old group any more.
+- **A failure:** a job that cannot reach the backup tries again by itself. If `NeedsDecision` has the reason `RestoreFailed`, the message has the cause. Correct it, and delete the job with `kubectl -n maps delete job world-2-restore`. The operator starts a new one.
+
+You can delete the resource and make it again at any time. The restore goes on where it was.
+
 ## Look at the status
 
 ```sh
@@ -85,8 +153,25 @@ kubectl -n maps describe chunkdbgroup world
 | `Progressing` | The operator works or waits. The message says for what. `False` with a problem means that it cannot go on. |
 | `NeedsDecision` | Only a person can go on. The message says what to do. |
 | `CertificateValid` | The certificate of the servers is valid for more than 30 days, has all names, and every member shows it. |
+| `BackupRecent` | The newest backup is as young as `backup.schedule` asks. Only with `backup`. |
 
 The operator writes the conditions. While it does not run, they keep their last value, so `Available` can say `True` for a group that has stopped. The group itself does not need the operator to go on or to elect a leader. Only the Services `world-leader` and `world-readers` stay as they were.
+
+## Change the number of members
+
+Set `spec.members` to 1, 3, 5 or 7. The operator changes one member at a time, and the group takes writes meanwhile. A new member copies the data first and gets its vote after that. A leader that has to leave hands over before it goes. `status.operation` shows the work, and an event tells its beginning and its end.
+
+A member that has left keeps its volume for seven days, or longer while the group tolerates no failure. After that the operator deletes the claim. The names of members are never used again, so a group can have the members 0, 1 and 3.
+
+## Replace a member
+
+The operator replaces a member by itself if its claim is deleted or its volume is lost. A node that does not answer is no reason, because its server may still run. Make sure that the node does not come back, and ask for a successor:
+
+```sh
+kubectl -n maps annotate statefulset world-1 chunkdb.eventvoid.dev/replace=true
+```
+
+The others must still be a majority. The new member gets the vote of the old one after it has copied the data. A pod on a dead node stays until you delete the node, and does not disturb the group.
 
 ## Delete a group
 

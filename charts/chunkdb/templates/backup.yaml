@@ -68,6 +68,8 @@ spec:
               image: {{ include "chunkdb.backupImage" . | quote }}
               imagePullPolicy: {{ $backup.image.pullPolicy }}
               command: [/chunkdb-backup, install, /tools/chunkdb-backup]
+              # A quota of the namespace refuses a pod with a container without requests.
+              resources: {requests: {cpu: 10m, memory: 32Mi}}
               securityContext:
                 {{- toYaml .Values.securityContext | nindent 16 }}
               volumeMounts:

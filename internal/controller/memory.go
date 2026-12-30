@@ -26,6 +26,10 @@ type Servers interface {
 	HasUsers(ctx context.Context, leader server.Target) (bool, error)
 	// Certificate is what a member shows to a new connection, also if it is not valid.
 	Certificate(ctx context.Context, member server.Target) (*x509.Certificate, error)
+	// HasReset asks the leader whether ResetUsers with this password of the user for the backups has finished.
+	HasReset(ctx context.Context, leader server.Target, backup server.Password) (bool, error)
+	// ResetUsers makes all users of the operator anew in a group that began with a backup.
+	ResetUsers(ctx context.Context, leader server.Reading, passwords server.Passwords) server.Result
 	// CreateUsers makes them on the leader.
 	CreateUsers(ctx context.Context, leader server.Reading, passwords server.Passwords) server.Result
 	// Change runs a step of the planner on the leader of the reading that the planner decided with.
@@ -65,10 +69,12 @@ type memory struct {
 	// certificateAt is when the operator last looked for a new certificate in the Secret.
 	certificateAt time.Time
 	users         bool
-	stale         int // turns in a row that ended because something changed
-	refusal       plan.Refusal
-	moves         map[types.UID]move
-	failures      map[string]*failed
+	// askedReset is true if the leader was asked for the end of a reset, and no reset ran since.
+	askedReset bool
+	stale      int // turns in a row that ended because something changed
+	refusal    plan.Refusal
+	moves      map[types.UID]move
+	failures   map[string]*failed
 	// none has the kinds of other operators of which no object is left, because the spec wants none.
 	none map[schema.GroupVersionKind]bool
 	// signs are what the operator saw of the pods over time.
@@ -82,6 +88,8 @@ type memory struct {
 	written map[string]writing
 	// told is the last thing that an event said for each kind of event.
 	told map[string]string
+	// backups is what the operator has read of the backup jobs.
+	backups backupMemory
 }
 
 // failed is a step that did not work. Its next try waits longer each time, while the operator goes on looking.
@@ -241,6 +249,7 @@ func (m *memory) doubt(readings map[string]server.Reading, now time.Time) {
 // attempt runs something whose failure costs a request each time. After a refusal it does not run again for a while and
 // gives the same problem meanwhile. What only waits for something else runs at every turn.
 func (m *memory) attempt(what string, now time.Time, run func() error) error {
+	maps.DeleteFunc(m.failures, func(_ string, f *failed) bool { return now.Sub(f.until) > 10*longest })
 	last := m.failures[what]
 	if last != nil && now.Before(last.until) {
 		return last.stop

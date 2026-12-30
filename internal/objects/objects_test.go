@@ -14,6 +14,7 @@ import (
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	networkingv1 "k8s.io/api/networking/v1"
+	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/utils/ptr"
 	"sigs.k8s.io/yaml"
@@ -29,6 +30,7 @@ var operator = Operator{
 	Namespace:     "chunkdb-system",
 	PodLabels:     map[string]string{"app.kubernetes.io/name": "chunkdb-operator"},
 	ClusterDomain: "cluster.local",
+	Image:         "ghcr.io/chunkdb/chunkdb-operator:0.1.0",
 }
 
 // load reads a group from testdata. The files hold the defaults that an API server fills in.
@@ -105,6 +107,7 @@ func TestGolden(t *testing.T) {
 				NetworkPolicy(group, operator),
 				DisruptionBudget(group, int(group.Spec.Members)-1),
 				PodMonitor(group),
+				BackupCronJob(group, operator, []string{MemberName(group.Name, 0), MemberName(group.Name, 7)}, group.Spec.Image),
 			)
 			founder := members(group)[0]
 			objects = append(objects, Claim(group, founder.Name, ClaimOwner{}), StatefulSet(group, founder))
@@ -112,6 +115,11 @@ func TestGolden(t *testing.T) {
 			late := Member{Name: MemberName(group.Name, 7), Image: "example/older", GroupID: groupID, Peers: founder.Peers}
 			objects = append(objects,
 				Claim(group, late.Name, ClaimOwner{GroupID: groupID, Identity: strings.Repeat("ab", 16), NextMember: 8, RestoredFrom: "old/1"}), StatefulSet(group, late))
+			if group.Spec.RestoreFrom != nil {
+				claim := Claim(group, founder.Name, ClaimOwner{})
+				claim.UID = "0d3b7a52-6a3e-4a57-9a53-0f0a4d1b7c22"
+				objects = append(objects, RestoreJob(group, operator, founder.Name, claim))
+			}
 			golden(t, name, objects)
 			if !reflect.DeepEqual(group, before) {
 				t.Error("a function changed the group")
@@ -181,6 +189,53 @@ func TestCreateNeverBesideGroupID(t *testing.T) {
 	args := set.Spec.Template.Spec.Containers[0].Args
 	if slices.Contains(args, "--replication-create") || !slices.Contains(args, groupID) {
 		t.Errorf("a member of an existing group could create one: %v", args)
+	}
+}
+
+func TestBackupCronJob(t *testing.T) {
+	group := load(t, "full")
+	group.Spec.Backup.Destination = v1beta1.BackupStore{S3: &v1beta1.S3Store{
+		Endpoint: "http://s3.example.com", AllowHTTP: true, Bucket: "maps", Prefix: "prod", Region: "eu-test-1", CredentialsSecretName: "bucket",
+	}}
+	group.Spec.Backup.Timeout = &metav1.Duration{Duration: time.Hour}
+	group.Spec.Backup.Staging = v1beta1.Staging{Size: ptr.To(resource.MustParse("3Ti")), ClassName: ptr.To("cheap")}
+	job := BackupCronJob(group, operator, []string{"world-0"}, "example/running").Spec.JobTemplate.Spec
+	pod := job.Template.Spec
+	args := strings.Join(pod.Containers[0].Args, " ")
+	for _, want := range []string{"--s3-endpoint http://s3.example.com", "--s3-allow-http", "--s3-prefix prod", "--s3-region eu-test-1", "--timeout 3600s", "--keep 7"} {
+		if !strings.Contains(args, want) {
+			t.Errorf("no %q in %s", want, args)
+		}
+	}
+	if *job.ActiveDeadlineSeconds != 3600+600 || BackupTimeout(group) != 70*time.Minute {
+		t.Errorf("time limits %d and %s", *job.ActiveDeadlineSeconds, BackupTimeout(group))
+	}
+	if pod.Containers[0].Image != "example/running" || pod.InitContainers[0].Image != operator.Image {
+		t.Errorf("images %s and %s", pod.Containers[0].Image, pod.InitContainers[0].Image)
+	}
+	// Services, budget and anti-affinity choose members by this label.
+	if _, found := job.Template.Labels[GroupLabel]; found {
+		t.Error("the pod of the job counts as a member")
+	}
+	for _, c := range slices.Concat(pod.InitContainers, pod.Containers) {
+		if len(c.Env)+len(c.EnvFrom) > 0 || !*c.SecurityContext.ReadOnlyRootFilesystem {
+			t.Errorf("container %+v", c)
+		}
+	}
+	if *pod.AutomountServiceAccountToken || *pod.SecurityContext.RunAsUser != 999 {
+		t.Errorf("rights of the pod: %+v", pod.SecurityContext)
+	}
+	for _, volume := range pod.Volumes {
+		if volume.Secret != nil && *volume.Secret.DefaultMode != 0o440 {
+			t.Errorf("volume %s has the mode %o", volume.Name, *volume.Secret.DefaultMode)
+		}
+		if volume.Secret != nil && volume.Secret.SecretName == TLSSecret(group) {
+			t.Error("the job gets the key of the servers")
+		}
+	}
+	group.Spec.Backup = nil
+	if BackupCronJob(group, operator, nil, "") != nil {
+		t.Error("a CronJob without a wish for backups")
 	}
 }
 

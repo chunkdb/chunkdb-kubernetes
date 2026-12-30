@@ -253,6 +253,20 @@ func (s *scene) joined(name string, voters int) {
 	}
 }
 
+// restored is a founding after the restore job, with servers that wait without the right to create.
+func (s *scene) restored(started ...string) {
+	s.want.RestoreFrom = "b"
+	b := s.seen.Record.Bootstrap
+	b.Mode, b.Restored = BootstrapRestore, true
+	for _, name := range started {
+		s.member(name, func(m *Member) {
+			t := Template{Image: "v1", Revision: "r1", Start: Start{Peers: b.Members}}
+			m.Set, m.Pod = &Set{Template: t}, &Pod{UID: "pod-" + name, Template: t, Process: ProcessRunning, ProgressAt: noon}
+			m.Server = &Server{State: ServerWaiting}
+		})
+	}
+}
+
 // founding is a group of three before the first server has answered.
 func founding(claims, sets bool) *scene {
 	s := empty(3)
@@ -819,10 +833,30 @@ func TestRows(t *testing.T) {
 			s.want.RestoreFrom, s.seen.Restore = "b", Job{JobDone, "claim-world-0", "b"}
 			s.seen.Record.Bootstrap.Mode = BootstrapRestore
 		}, expect{kind: StepWriteRecord, also: record(func(r Record) bool { return r.Bootstrap.Restored })}},
-		{"Restore into a new group", "then create as usual", founding(true, false), func(s *scene) {
-			s.want.RestoreFrom = "b"
-			s.seen.Record.Bootstrap.Mode, s.seen.Record.Bootstrap.Restored = BootstrapRestore, true
+		{"Restore into a new group", "then the founder takes its place, because its volume can belong to a node", founding(true, false), func(s *scene) {
+			s.restored()
+		}, expect{kind: StepApplySet, member: "world-0", also: flag(false)}},
+		{"Restore into a new group", "nobody else starts before it has its place", founding(true, false), func(s *scene) {
+			s.restored("world-0")
+			s.member("world-0", func(m *Member) { m.Server = nil })
+		}, expect{kind: StepWait, reason: ReasonStarting}},
+		{"Restore into a new group", "then the others start", founding(true, false), func(s *scene) {
+			s.restored("world-0")
 		}, expect{kind: StepApplySet, member: "world-1", also: flag(false)}},
+		{"Restore into a new group", "then the founder may create", founding(true, false), func(s *scene) {
+			s.restored("world-0", "world-1", "world-2")
+		}, expect{kind: StepApplySet, member: "world-0", also: flag(true)}},
+		{"Restore into a new group", "the job had not begun when the resource was made again", empty(3), func(s *scene) {
+			s.want.RestoreFrom = "b"
+			s.seen.Members["world-0"] = Member{Claim: &Claim{UID: "claim-world-0", Labels: Labels{NextMember: 3, RestoredFrom: "b"}}}
+		}, expect{kind: StepWriteRecord, also: record(func(r Record) bool {
+			b := r.Bootstrap
+			return b != nil && b.Mode == BootstrapRestore && !b.Restored && b.Founder == "world-0" && len(b.Members) == 3
+		})}},
+		{"Restore into a new group", "a volume that waits for another backup is not taken", empty(3), func(s *scene) {
+			s.want.RestoreFrom = "b"
+			s.seen.Members["world-0"] = Member{Claim: &Claim{UID: "claim-world-0", Labels: Labels{NextMember: 3, RestoredFrom: "a"}}}
+		}, expect{kind: StepWriteRecord, also: record(func(r Record) bool { return r.Bootstrap.Mode == BootstrapAdopt })}},
 
 		{"Operator down", "go on with the noted work", whole(3), func(s *scene) {
 			s.work(Operation{Kind: OperationRestart, Target: "world-2"})

@@ -51,6 +51,8 @@ type shared struct {
 	bundle []byte
 	// ca is the part of the bundle that comes with the present certificate.
 	ca []byte
+	// old are the Secrets of an earlier group, which a restore must not use.
+	old []string
 	// ends is the end of the certificate, and leaf the certificate itself.
 	ends time.Time
 	leaf *x509.Certificate
@@ -90,6 +92,7 @@ func (w *work) checkShared(ctx context.Context, group *v1beta1.ChunkdbGroup) (*s
 	if err := w.checkPeerSecret(ctx, group, s); err != nil {
 		return nil, err
 	}
+	s.refuseOld()
 	if err := w.checkTLS(ctx, group, s, now); err != nil {
 		return nil, err
 	}
@@ -164,6 +167,9 @@ func (w *work) checkPassword(ctx context.Context, group *v1beta1.ChunkdbGroup, l
 		s.refuse(p)
 		return nil
 	}
+	if !own {
+		checkAge(group, secret, s)
+	}
 	// A server takes the first line of a password file.
 	password, _, _ := strings.Cut(string(secret.Data[objects.PasswordKey]), "\n")
 	if password = strings.TrimSuffix(password, "\r"); password == "" {
@@ -183,6 +189,7 @@ func (w *work) checkPeerSecret(ctx context.Context, group *v1beta1.ChunkdbGroup,
 	case !found:
 		s.lack(name)
 	default:
+		checkAge(group, secret, s)
 		line, _, _ := bytes.Cut(secret.Data[objects.PeerSecretKey], []byte("\n"))
 		if len(line) < peerSecretLimit {
 			s.refuse(ask(reasonSecretInvalid, "the Secret %s has no peer secret of at least %d bytes under the key %s", name, peerSecretLimit, objects.PeerSecretKey))
@@ -312,7 +319,7 @@ func applyShared(ctx context.Context, w *work, l *look) error {
 			if err != nil {
 				return err
 			}
-			if err := w.create(ctx, objects.LoginSecret(group, login, text)); err != nil {
+			if err := w.create(ctx, markSecret(group, objects.LoginSecret(group, login, text))); err != nil {
 				return err
 			}
 		}
@@ -322,7 +329,7 @@ func applyShared(ctx context.Context, w *work, l *look) error {
 		if err != nil {
 			return err
 		}
-		if err := w.create(ctx, objects.PeerSecret(group, text)); err != nil {
+		if err := w.create(ctx, markSecret(group, objects.PeerSecret(group, text))); err != nil {
 			return err
 		}
 	}

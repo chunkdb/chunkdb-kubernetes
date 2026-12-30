@@ -32,30 +32,27 @@ var actions = map[plan.StepKind]action{
 	plan.StepCreateUsers:     createUsers,
 	plan.StepOpenServices:    openServices,
 	plan.StepAddMember:       changeMembers,
+	plan.StepRemoveMember:    changeMembers,
+	plan.StepReplaceMember:   changeMembers,
+	plan.StepTransfer:        changeMembers,
+	plan.StepDeletePod:       deletePod,
 	plan.StepStopSet:         stopSet,
 	plan.StepDeleteSet:       deleteSet,
 	plan.StepDeleteClaim:     deleteClaim,
+	plan.StepRunRestore:      runRestore,
 	plan.StepRemoveFinalizer: removeFinalizer,
 }
 
 // operations has every operation whose steps are all built. The operator does not begin another one, because it would
 // stop in the middle.
-var operations = map[plan.OperationKind]bool{}
+var operations = map[plan.OperationKind]bool{plan.OperationGrow: true, plan.OperationShrink: true, plan.OperationReplace: true}
 
 // unbuilt says for people what a step does that has no action yet.
 var unbuilt = map[plan.StepKind]string{
-	plan.StepResizeClaim:   "raise the size of a volume",
-	plan.StepRunRestore:    "restore a backup",
-	plan.StepDeletePod:     "restart a member",
-	plan.StepTransfer:      "hand over the leadership",
-	plan.StepRemoveMember:  "remove a member",
-	plan.StepReplaceMember: "replace a member",
+	plan.StepResizeClaim: "raise the size of a volume",
 }
 
 var unbuiltOperations = map[plan.OperationKind]string{
-	plan.OperationGrow:    "add a member to a complete group",
-	plan.OperationShrink:  "remove a member",
-	plan.OperationReplace: "replace a member",
 	plan.OperationRestart: "restart or upgrade a member",
 }
 
@@ -65,9 +62,6 @@ func (w *work) carryOut(ctx context.Context, l *look, d plan.Decision) error {
 	if s.Kind == plan.StepWriteRecord {
 		if op := s.Record.Operation; op != nil && !operations[op.Kind] && l.seen.Record.Operation == nil {
 			return trouble(reasonNotBuilt, "this version of the operator cannot %s, so it does not begin: %s", unbuiltOperations[op.Kind], d.Message)
-		}
-		if b := s.Record.Bootstrap; b != nil && b.Mode == plan.BootstrapRestore && l.seen.Record.Bootstrap == nil {
-			return trouble(reasonNotBuilt, "this version of the operator cannot %s, so it does not begin", unbuilt[plan.StepRunRestore])
 		}
 		return nil
 	}
@@ -111,6 +105,9 @@ func labelClaim(ctx context.Context, w *work, l *look, s plan.Step) error {
 func deleteClaim(ctx context.Context, w *work, l *look, s plan.Step) error {
 	claim, err := l.claim(s)
 	if err != nil {
+		return err
+	}
+	if err := w.freeClaim(ctx, claim); err != nil {
 		return err
 	}
 	return w.delete(ctx, claim)
@@ -177,6 +174,16 @@ func deleteSet(ctx context.Context, w *work, l *look, s plan.Step) error {
 	return w.delete(ctx, set)
 }
 
+// deletePod lets the StatefulSet start a member with its present template. Only a kubelet ends the pod, so it stays
+// while its node does not report. The operator never forces it, because the server may still run.
+func deletePod(ctx context.Context, w *work, l *look, s plan.Step) error {
+	pod := l.pods[s.Member]
+	if pod == nil || string(pod.UID) != s.UID {
+		return errStale
+	}
+	return w.delete(ctx, pod)
+}
+
 func setBudget(ctx context.Context, w *work, l *look, s plan.Step) error {
 	wanted := objects.DisruptionBudget(l.group, s.MinAvailable)
 	if wanted != nil {
@@ -221,6 +228,10 @@ func createUsers(ctx context.Context, w *work, l *look, s plan.Step) error {
 			return err
 		}
 		return errStale
+	}
+	if l.hasOldUsers() {
+		w.memory.askedReset = false
+		return w.settle(s, w.memory.servers.ResetUsers(ctx, leader, l.shared.userPasswords()))
 	}
 	return w.settle(s, w.memory.servers.CreateUsers(ctx, leader, l.shared.userPasswords()))
 }

@@ -10,6 +10,7 @@ import (
 	"time"
 
 	appsv1 "k8s.io/api/apps/v1"
+	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
 	policyv1 "k8s.io/api/policy/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -39,6 +40,10 @@ type look struct {
 	shared   *shared
 	// unowned is true if an object of the group has lost its owner.
 	unowned bool
+
+	// restore is the restore job with its pods, while there is no group.
+	restore     *batchv1.Job
+	restorePods []corev1.Pod
 }
 
 // observe looks at a group in the order that the planner asks for: first it asks the servers, and then it reads the
@@ -82,6 +87,9 @@ func (w *work) observe(ctx context.Context, direct, grave bool) (*look, error) {
 		return nil, err
 	}
 	if err := w.read(ctx, from, l); err != nil {
+		return nil, err
+	}
+	if err := w.readRestore(ctx, from, l); err != nil {
 		return nil, err
 	}
 	for member := range l.readings {
@@ -415,6 +423,10 @@ func (w *work) hasUsers(ctx context.Context, l *look) bool {
 	leader, ok := l.leader()
 	if !ok || l.seen.Record.Bootstrap != nil {
 		return false
+	}
+	if l.hasOldUsers() {
+		w.memory.users = w.hasReset(ctx, l, leader.Target)
+		return w.memory.users
 	}
 	has, err := w.memory.servers.HasUsers(ctx, leader.Target)
 	w.memory.users = err == nil && has

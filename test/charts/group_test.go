@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -18,7 +19,9 @@ import (
 )
 
 const (
+	// The chart makes the secrets, which needs a cluster.
 	groupValues = "tls: {enabled: true, secretName: own}\ngroup:\n  enabled: true\n"
+	ownSecrets  = "auth: {existingSecret: people}\n" + groupValues + "  peerSecret: {existingSecret: peers}\n"
 	groupID     = "3a78d434c7124ad8a8baa1b094e8b041"
 )
 
@@ -41,7 +44,7 @@ func flagValue(t *testing.T, args []string, name string) string {
 
 func TestGroup(t *testing.T) {
 	for _, members := range []string{"3", "5", "7"} {
-		objects := render(t, "chunkdb", groupValues+"  members: "+members)
+		objects := render(t, "chunkdb", ownSecrets+"  members: "+members)
 		set := one[*appsv1.StatefulSet](t, objects)
 		if set.Spec.PodManagementPolicy != appsv1.ParallelPodManagement {
 			t.Error("the first member would wait for the others for good")
@@ -73,10 +76,10 @@ func TestGroupID(t *testing.T) {
 	args := func(values string) []string {
 		return one[*appsv1.StatefulSet](t, render(t, "chunkdb", values)).Spec.Template.Spec.Containers[0].Args
 	}
-	if fresh := args(groupValues); !slices.Contains(fresh, "--replication-create") || slices.Contains(fresh, "--replication-group") {
+	if fresh := args(ownSecrets); !slices.Contains(fresh, "--replication-create") || slices.Contains(fresh, "--replication-group") {
 		t.Errorf("without an ID: %q", fresh)
 	}
-	known := args(groupValues + "  id: " + groupID)
+	known := args(ownSecrets + "  id: " + groupID)
 	if slices.Contains(known, "--replication-create") || flagValue(t, known, "--replication-group") != groupID {
 		t.Errorf("with an ID: %q", known)
 	}
@@ -98,19 +101,19 @@ func TestStandaloneHasNoGroupFlags(t *testing.T) {
 
 func TestGroupRefusedValues(t *testing.T) {
 	for name, test := range map[string]struct{ values, want string }{
-		"even members":        {groupValues + "  members: 4", "members"},
-		"one member":          {groupValues + "  members: 1", "members"},
-		"wrong ID":            {groupValues + "  id: ABC", "/group/id"},
-		"no TLS":              {"group: {enabled: true}", "needs tls.enabled"},
-		"no volume":           {groupValues + "persistence: {enabled: false}", "needs persistence.enabled"},
-		"one claim":           {groupValues + "persistence: {existingClaim: mine}", "needs persistence.enabled"},
-		"read-only member":    {groupValues + "flags: {read-only: true}", "cannot use the flag read-only"},
-		"proxy":               {groupValues + "flags: {proxy-protocol: v2}", "cannot use the flag proxy-protocol"},
-		"archive":             {groupValues + "flags: {archive-dir: /archive}", "cannot use the flag archive-dir"},
-		"flag of the chart":   {groupValues + "flags: {replication-peers: a}", "replication-peers"},
+		"even members":        {ownSecrets + "  members: 4", "members"},
+		"one member":          {ownSecrets + "  members: 1", "members"},
+		"wrong ID":            {ownSecrets + "  id: ABC", "/group/id"},
+		"no TLS":              {"auth: {existingSecret: a}\ngroup: {enabled: true, peerSecret: {existingSecret: b}}", "needs tls.enabled"},
+		"no volume":           {ownSecrets + "persistence: {enabled: false}", "needs persistence.enabled"},
+		"one claim":           {ownSecrets + "persistence: {existingClaim: mine}", "needs persistence.enabled"},
+		"read-only member":    {ownSecrets + "flags: {read-only: true}", "cannot use the flag read-only"},
+		"proxy":               {ownSecrets + "flags: {proxy-protocol: v2}", "cannot use the flag proxy-protocol"},
+		"archive":             {ownSecrets + "flags: {archive-dir: /archive}", "cannot use the flag archive-dir"},
+		"flag of the chart":   {ownSecrets + "flags: {replication-peers: a}", "replication-peers"},
 		"flag without group":  {"flags: {replication-handover-ms: 1000}", "needs group.enabled"},
-		"short stop":          {groupValues + "terminationGracePeriodSeconds: 34", "at least 30 seconds longer"},
-		"stop below handover": {groupValues + "flags: {replication-handover-ms: 60000}\nterminationGracePeriodSeconds: 60", "at least 30 seconds longer"},
+		"short stop":          {ownSecrets + "terminationGracePeriodSeconds: 34", "at least 30 seconds longer"},
+		"stop below handover": {ownSecrets + "flags: {replication-handover-ms: 60000}\nterminationGracePeriodSeconds: 60", "at least 30 seconds longer"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			_, stderr, err := helm(t, "chunkdb", test.values)
@@ -119,7 +122,13 @@ func TestGroupRefusedValues(t *testing.T) {
 			}
 		})
 	}
-	render(t, "chunkdb", groupValues+"terminationGracePeriodSeconds: 35\nflags: {read-only: false, proxy-protocol: \"off\", archive-dir: null}")
+	const without = "rendered without access to the cluster"
+	for _, values := range []string{groupValues, groupValues + "auth: {existingSecret: people}", groupValues + "  peerSecret: {existingSecret: peers}"} {
+		if _, stderr, err := helm(t, "chunkdb", values); err == nil || !strings.Contains(stderr, without) {
+			t.Errorf("error %v, want one with %q:\n%s", err, without, stderr)
+		}
+	}
+	render(t, "chunkdb", ownSecrets+"terminationGracePeriodSeconds: 35\nflags: {read-only: false, proxy-protocol: \"off\", archive-dir: null}")
 }
 
 // cluster answers the questions that the chart asks the API server, with the given objects in the namespace maps.
@@ -199,7 +208,7 @@ func installed(t *testing.T, values string) []metav1.Object {
 		object.SetAnnotations(annotations)
 	}
 	var objects []metav1.Object
-	for _, object := range render(t, "chunkdb", values) {
+	for _, object := range render(t, "chunkdb", values, "--dry-run=server", "--disable-openapi-validation", "--kubeconfig", cluster(t)) {
 		switch value := object.value.(type) {
 		case *appsv1.StatefulSet:
 			own(value)
@@ -232,6 +241,15 @@ func TestChecksInTheCluster(t *testing.T) {
 	server := installed(t, "")
 	group := installed(t, groupValues)
 	known := installed(t, groupValues+"  id: "+groupID)
+	const moved = groupValues + "  id: " + groupID + "\n  peerSecret: {existingSecret: mine}"
+	// Everything of a group whose release and names differ.
+	other := installed(t, groupValues+"  members: 5\n  id: "+groupID)
+	for _, object := range other {
+		object.SetName(strings.Replace(object.GetName(), "world", "sea", 1))
+		if annotations := object.GetAnnotations(); annotations != nil {
+			annotations["meta.helm.sh/release-name"] = "sea"
+		}
+	}
 	five := installed(t, groupValues+"  members: 5\n  id: "+groupID)
 	type set = *appsv1.StatefulSet
 	type claim = *corev1.PersistentVolumeClaim
@@ -267,9 +285,15 @@ func TestChecksInTheCluster(t *testing.T) {
 		"peer secret lost":             {without[secret](known, "-peer"), upgrade, groupValues + "  id: " + groupID, "-peer is missing"},
 		"peer secret lost, reinstall":  {without[secret](without[set](known, ""), "-peer"), install, groupValues, "-peer does not"},
 		"password lost, reinstall":     {without[secret](without[set](known, ""), "-admin"), install, groupValues, "-admin with its first password does not"},
-		"own peer secret":              {without[secret](known, "-peer"), upgrade, groupValues + "  id: " + groupID + "\n  peerSecret: {existingSecret: mine}", ""},
+		"wrong ID corrected":           {known, upgrade, groupValues + "  id: " + strings.Repeat("a", 32) + "\n  changeID: true", ""},
+		"ID dropped with changeID":     {known, upgrade, groupValues + "  changeID: true", "cannot go"},
+		"own peer secret, same":        {append(slices.Clone(known), peer(known, 0)), upgrade, moved, ""},
+		"own peer secret, second line": {append(slices.Clone(known), peer(known, 1)), upgrade, moved, ""},
+		"own peer secret, other value": {append(slices.Clone(known), peer(known, 2)), upgrade, moved, "has another peer secret than"},
+		"own peer secret, new first":   {append(slices.Clone(known), peer(known, 3)), upgrade, moved, "has another peer secret than"},
+		"own peer secret, missing":     {known, upgrade, moved, "Secret mine has no key secret"},
 		"claims lost, set still there": {without[claim](known, ""), upgrade, groupValues + "  id: " + groupID, ""},
-		"another release in the space": {nil, install, groupValues, ""},
+		"another release in the space": {other, install, groupValues, ""},
 	} {
 		t.Run(name, func(t *testing.T) {
 			args := []string{"--dry-run=server", "--disable-openapi-validation", "--kubeconfig", cluster(t, test.objects...)}
@@ -284,6 +308,18 @@ func TestChecksInTheCluster(t *testing.T) {
 				t.Errorf("error %v, want one with %q:\n%s", err, test.want, stderr)
 			}
 		})
+	}
+}
+
+// peer is a Secret of the user with the peer secret of the group: alone, before a second line, not at all, or as the second line.
+func peer(objects []metav1.Object, kind int) metav1.Object {
+	i := slices.IndexFunc(objects, func(object metav1.Object) bool { return strings.HasSuffix(object.GetName(), "-peer") })
+	present := string(objects[i].(*corev1.Secret).Data["secret"])
+	value := []string{present + "\n", present + "\nnext", "next", "next\n" + present}[kind]
+	return &corev1.Secret{
+		TypeMeta:   metav1.TypeMeta{APIVersion: "v1", Kind: "Secret"},
+		ObjectMeta: metav1.ObjectMeta{Name: "mine", Namespace: "maps"},
+		Data:       map[string][]byte{"secret": []byte(value)},
 	}
 }
 
@@ -309,5 +345,28 @@ func TestSecretsStay(t *testing.T) {
 	}
 	if len(found) != 2 || !found["world-chunkdb-peer"] || !found["world-chunkdb-admin"] {
 		t.Errorf("kept secrets: %v", found)
+	}
+}
+
+func TestGroupNotes(t *testing.T) {
+	path, err := exec.LookPath("helm")
+	if err != nil {
+		t.Skip("helm is not installed")
+	}
+	for kind, warned := range map[string]bool{"ClusterIP": false, "LoadBalancer": true, "NodePort": true} {
+		command := exec.CommandContext(t.Context(), path, "install", "world", filepath.Join("..", "..", "charts", "chunkdb"),
+			"--namespace", "maps", "--dry-run=client", "--values", "-")
+		command.Env = append(os.Environ(), "KUBECONFIG=/dev/null")
+		command.Stdin = strings.NewReader(ownSecrets + "service: {type: " + kind + "}")
+		output, err := command.CombinedOutput()
+		if err != nil {
+			t.Fatalf("%v\n%s", err, output)
+		}
+		if strings.Contains(string(output), "a client there cannot follow the leader") != warned {
+			t.Errorf("a Service of the type %s, want a warning: %v", kind, warned)
+		}
+		if !strings.Contains(string(output), "NOW SET group.id") {
+			t.Error("the notes do not ask for the ID")
+		}
 	}
 }

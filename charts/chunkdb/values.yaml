@@ -15,7 +15,8 @@ auth:
   # The first administrator. Both settings apply only while the volume has no users.
   adminUser: admin
   # A Secret with the password. Without it the first install makes a Secret with a random password.
-  # Set it if a tool renders the chart without access to the cluster.
+  # Set it if a tool renders the chart without access to the cluster. Such a tool would replace the password at each run,
+  # although the users in the volume keep the first one.
   existingSecret: ""
   passwordKey: password
 
@@ -44,7 +45,10 @@ group:
   # The ID of the group, which SHOW REPLICATION GROUP prints as group_id. Set it once the group runs. Then no server can create another group,
   # also if all volumes are lost.
   id: ""
+  # Set it to true for one upgrade to correct a wrong ID.
+  changeID: false
   # The secret that admits a server to the group. Without existingSecret the first install makes a Secret with a random one.
+  # Set it, and auth.existingSecret, if a tool renders the chart without access to the cluster. The chart refuses a group otherwise.
   peerSecret:
     existingSecret: ""
     key: secret
@@ -78,6 +82,7 @@ persistence:
   # A claim that you made. The server refuses a volume whose last writer had another host name than <name>-0.
   existingClaim: ""
 
+# In a group, clients outside the cluster cannot follow the leader, because the members name each other by addresses inside it.
 service:
   type: ClusterIP
   port: 4242

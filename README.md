@@ -40,7 +40,7 @@ Programs in the same namespace connect to `chunk://admin@world-chunkdb.<namespac
 | Setting | Default | Meaning |
 |---|---|---|
 | `persistence.size` | `10Gi` | Size of the volume. |
-| `auth.existingSecret` | none | Your own Secret with the first password. Without it the chart makes a random one. Set it if a tool renders the chart without access to the cluster. |
+| `auth.existingSecret` | none | Your own Secret with the first password. Without it the chart makes a random one. Set it if a tool renders the chart without access to the cluster, because it would replace the password in the Secret at each run. |
 | `tls.enabled` | `false` | Encrypts connections. Needs a Secret in `tls.secretName` or an issuer of cert-manager in `tls.certManager.issuerRef.name`. |
 | `networkPolicy.clients` | the namespace | Who can connect. The network of the cluster has to enforce policies. |
 | `flags` | `workers: 4` | [Server flags](https://github.com/chunkdb/chunkdb/blob/main/docs/SERVER_FLAGS.md) by name. |
@@ -59,7 +59,7 @@ The server takes a renewed certificate by itself, about 10 seconds after Kuberne
 
 ## Run a group
 
-Three servers keep the same data. The group goes on when one of them fails, and a restart does not stop it. See [Run a replication group](docs/GROUP.md).
+Three servers keep the same data. The group goes on when one of them fails, and a restart does not stop it. See [Run a replication group](docs/GROUP.md). A tool that renders the chart without access to the cluster needs your own Secrets for a group.
 
 ## Export metrics
 

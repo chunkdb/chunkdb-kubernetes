@@ -11,6 +11,12 @@
 {{ include "chunkdb.membersService" . }}.{{ .Release.Namespace }}.svc
 {{- end -}}
 
+{{/* The first lines of a peer secret, as JSON. A member sends the first one and accepts two. */}}
+{{- define "chunkdb.peerLines" -}}
+{{- $lines := splitList "\n" (. | b64dec | replace "\r\n" "\n") -}}
+{{- dict "sent" (index $lines 0) "accepted" (slice $lines 0 (min 2 (len $lines) | int)) | toJson -}}
+{{- end -}}
+
 {{/*
 Refuses what the chart cannot do. The checks that look into the cluster see nothing if the chart is rendered without access to it.
 Then the servers still keep the group safe: they create no group beside another one, and no pod restarts by itself.
@@ -21,6 +27,10 @@ Then the servers still keep the group safe: they create no group beside another 
 {{- $group := .Values.group -}}
 {{- $flags := .Values.flags | default dict -}}
 {{- if $group.enabled -}}
+{{- /* A list from a cluster is never empty, also if it has no items. */ -}}
+{{- if and (not (and .Values.auth.existingSecret $group.peerSecret.existingSecret)) (not (lookup "apps/v1" "StatefulSet" .Release.Namespace "")) -}}
+{{- fail "The chart is rendered without access to the cluster, so each time it would make a new peer secret and a new password, and members with different secrets lose each other. Set group.peerSecret.existingSecret and auth.existingSecret to Secrets of yours." -}}
+{{- end -}}
 {{- if not .Values.tls.enabled -}}
 {{- fail "group.enabled needs tls.enabled, because the members of a group talk to each other only over TLS" -}}
 {{- end -}}
@@ -73,8 +83,30 @@ Then the servers still keep the group safe: they create no group beside another 
 {{- if and (gt (int $group.members) (int $old)) (not $group.id) -}}
 {{- fail "set group.id before you raise group.members, so that the new servers can only join this group" -}}
 {{- end -}}
-{{- if and $id (ne $id $group.id) -}}
-{{- fail (printf "group.id is %s and cannot change. Set it, for example with --reuse-values." $id) -}}
+{{- if and $id (not $group.id) -}}
+{{- fail (printf "group.id is %s and cannot go. Set it, for example with --reuse-values." $id) -}}
+{{- end -}}
+{{- if and $id (ne $id $group.id) (not $group.changeID) -}}
+{{- fail (printf "group.id is %s and cannot change. If it was wrong, correct it with group.changeID=true." $id) -}}
+{{- end -}}
+{{- /* Members with different peer secrets lose each other, so another Secret has to begin with the present line and change after that. */ -}}
+{{- range $volume := $set.spec.template.spec.volumes -}}
+{{- if and (eq $volume.name "peer") (ne $volume.secret.secretName (include "chunkdb.peerSecret" $root)) -}}
+{{- $present := lookup "v1" "Secret" $root.Release.Namespace $volume.secret.secretName -}}
+{{- $next := lookup "v1" "Secret" $root.Release.Namespace (include "chunkdb.peerSecret" $root) -}}
+{{- $key := base (get (include "chunkdb.oldArgs" $set | fromJson) "--replication-peer-secret-file") -}}
+{{- $value := get ($next.data | default dict) $group.peerSecret.key -}}
+{{- if not $value -}}
+{{- fail (printf "Secret %s has no key %s" (include "chunkdb.peerSecret" $root) $group.peerSecret.key) -}}
+{{- end -}}
+{{- if get ($present.data | default dict) $key -}}
+{{- $a := include "chunkdb.peerLines" (get $present.data $key) | fromJson -}}
+{{- $b := include "chunkdb.peerLines" $value | fromJson -}}
+{{- if not (and (has $a.sent $b.accepted) (has $b.sent $a.accepted)) -}}
+{{- fail (printf "Secret %s has another peer secret than %s, and members with the one would not reach members with the other. Copy the present value first, and change it later as docs/GROUP.md says." (include "chunkdb.peerSecret" $root) $volume.secret.secretName) -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
 {{- end -}}
 {{- end -}}
 {{- else if and (not $group.enabled) (not .Values.persistence.existingClaim) (lookup "v1" "PersistentVolumeClaim" .Release.Namespace (printf "data-%s-1" $fullname)) -}}
@@ -82,6 +114,21 @@ Then the servers still keep the group safe: they create no group beside another 
 {{- else if and $group.enabled (lookup "v1" "PersistentVolumeClaim" .Release.Namespace (printf "data-%s-%d" $fullname (int $group.members))) -}}
 {{- fail (printf "Volume claim data-%s-%d exists, so the group with this name had more than %d members. Set group.members to their number, or delete the claim if no member used it." $fullname (int $group.members) (int $group.members)) -}}
 {{- end -}}
+{{- end -}}
+
+{{/* The flags and values of the server in a StatefulSet, as JSON. */}}
+{{- define "chunkdb.oldArgs" -}}
+{{- $found := dict -}}
+{{- range $container := .spec.template.spec.containers -}}
+{{- if eq $container.name "chunkdb" -}}
+{{- $flag := "" -}}
+{{- range $arg := $container.args -}}
+{{- if $flag }}{{ $_ := set $found $flag $arg }}{{ end -}}
+{{- $flag = $arg -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+{{- toJson $found -}}
 {{- end -}}
 
 {{/* All members get equal flags. While there is no group, the servers agree who creates it, and only after all of them have answered. */}}
@@ -153,6 +200,10 @@ To look at the group from your machine, connect to one member. It names the lead
   kubectl -n {{ $namespace }} get secret {{ include "chunkdb.tlsSecret" . }} -o go-template='{{ `{{index .data "ca.crt" | base64decode}}` }}' > ca.crt
   kubectl -n {{ $namespace }} port-forward pod/{{ $fullname }}-0 4242
   chunk-cli --uri chunks://{{ $user }}@localhost:4242/ --tls-ca ca.crt "SHOW REPLICATION GROUP"
+{{- if ne .Values.service.type "ClusterIP" }}
+
+WARNING: the Service is open to the outside, but a client there cannot follow the leader. The members name each other by addresses inside the cluster, so writes from outside fail whenever the Service leads to a follower.
+{{- end }}
 {{- if not .Values.group.id }}
 
 NOW SET group.id. Use the group_id that the last command prints. Until then, a group that loses all its volumes starts again as a new, empty one:

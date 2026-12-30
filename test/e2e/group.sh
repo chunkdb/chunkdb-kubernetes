@@ -87,10 +87,39 @@ uids() { kube get pods -l app.kubernetes.io/instance="$release" -o jsonpath='{.i
 replaced() { [[ -n $(uid "$1") && $(uid "$1") != "$2" ]]; }
 ready_members() { kube wait "statefulset/$name" --for=jsonpath='{.status.readyReplicas}'="$1" --timeout=10m; }
 
-acknowledged() { kube exec client -- cat /tmp/acknowledged 2>/dev/null || echo 0; }
-wrote_since() { (($(acknowledged) >= $1 + 5)); }
-# Writes have to go on after each disturbance.
-writes_go_on() { eventually 120 "writes after: $1" wrote_since "$(acknowledged)"; }
+# The number of the last acknowledged write. Repeats a failed read, because it says nothing about the writes.
+acknowledged() {
+    local number attempt
+    for attempt in {1..30}; do
+        if number=$(kube exec client -- cat /tmp/acknowledged 2>/dev/null) && [[ $number =~ ^[1-9][0-9]*$ ]]; then
+            echo "$number"
+            return
+        fi
+        sleep 2
+    done
+    echo "cannot read the acknowledged writes after $attempt attempts" >&2
+    return 1
+}
+wrote_until() {
+    local now
+    now=$(acknowledged) || exit 1
+    ((now >= $1))
+}
+# After each disturbance new writes have to be acknowledged, and none may have failed in spite of its repeats.
+writes_go_on() {
+    local before
+    before=$(acknowledged)
+    eventually 60 "writes after: $1" wrote_until "$((before + 5))"
+    no_failed_write "$1"
+}
+no_failed_write() {
+    local failed
+    failed=$(kube exec client -- sh -c 'if [ -e /tmp/failed ]; then cat /tmp/failed; else echo none; fi')
+    if [[ $failed != none ]]; then
+        kube exec client -- tail -n 20 /tmp/errors >&2
+        fail "$1: $failed"
+    fi
+}
 
 # Every member has all blocks from 1 to the last acknowledged one, with their values.
 has_all() {
@@ -157,15 +186,16 @@ same "pods after an upgrade" "$(uids)" "$before"
 step "write all the time"
 leader_cli "CREATE TABLE numbers (n u32) CHUNK 16 x 16"
 kube exec -i client -- sh -c 'cat > /tmp/write.sh' <<EOF
+# A write that finds no leader for 30 seconds fails. No single step here may take the writes away for so long.
 n=1
 while [ ! -e /tmp/stop ]; do
     if chunk-cli --uri chunks://admin@$name.$namespace.svc:4242/ --tls-ca /run/ca/ca.crt --managed \\
-        --id "\$(cat /proc/sys/kernel/random/uuid)" --retry-id 120s "SET BLOCK \$n 0 IN numbers n = \$n" > /dev/null 2>> /tmp/errors; then
+        --id "\$(cat /proc/sys/kernel/random/uuid)" --retry-id 30s "SET BLOCK \$n 0 IN numbers n = \$n" > /dev/null 2>> /tmp/errors; then
         echo "\$n" > /tmp/acknowledged.new
         mv /tmp/acknowledged.new /tmp/acknowledged
         n=\$((n + 1))
     else
-        echo "write \$n failed" >> /tmp/errors
+        echo "write \$n failed" >> /tmp/failed
         sleep 1
     fi
 done
@@ -199,13 +229,54 @@ ready_members 3
 eventually 120 "the group tolerates one failure" tolerates 1
 writes_go_on "a killed leader"
 
-step "roll a changed flag out, and then roll the release back"
+step "roll a changed flag out, and go back with an upgrade"
 helm upgrade "$release" charts/chunkdb "${chart[@]}" --set flags.workers=6
 scripts/restart-group.sh "$namespace" "$name"
-helm rollback "$release" --namespace "$namespace"
+helm upgrade "$release" charts/chunkdb "${chart[@]}"
+scripts/restart-group.sh "$namespace" "$name"
+writes_go_on "an upgrade and the way back"
+
+# The script has to stop with this text and leave all pods alone.
+script_refuses() {
+    local text=$1 before
+    shift
+    before=$(uids)
+    if scripts/restart-group.sh "$@" "$namespace" "$name" > "$work/script.log" 2>&1; then fail "the script did not refuse: $text"; fi
+    grep -q -- "$text" "$work/script.log" || fail "another refusal: $(cat "$work/script.log")"
+    same "pods after a refusal" "$(uids)" "$before"
+}
+
+step "restart nobody without the right ID of the group"
+helm rollback "$release" 1 --namespace "$namespace"
+script_refuses "does not know the ID" --all
+wrong=${group//[0-9a-f]/a}
+helm upgrade "$release" charts/chunkdb "${chart[@]}" --set group.id="$wrong"
+script_refuses "but the ID of the group is $group" --all
+helm upgrade "$release" charts/chunkdb "${chart[@]}" --set group.changeID=true
+scripts/restart-group.sh "$namespace" "$name"
+writes_go_on "a wrong ID"
+
+step "stop at a member that does not start, and repair it"
+helm upgrade "$release" charts/chunkdb "${chart[@]}" --set flags.workers=many
+if scripts/restart-group.sh --timeout 60 "$namespace" "$name"; then fail "the script went on after a member that does not start"; fi
+same "ready members" "$(kube get "statefulset/$name" -o jsonpath='{.status.readyReplicas}')" 2
+helm upgrade "$release" charts/chunkdb "${chart[@]}"
 scripts/restart-group.sh "$namespace" "$name"
 eventually 120 "the group tolerates one failure" tolerates 1
-writes_go_on "a rollback"
+writes_go_on "a member that did not start"
+
+step "change the peer secret with the commands of the guide"
+mkdir "$work/rotation"
+awk '/^```sh$/ {block = ""; inside = 1; next} /^```$/ {if (inside && block ~ /arrived step1/) printf "%s", block; inside = 0} inside {block = block $0 "\n"}' docs/GROUP.md |
+    sed "s/-n maps/-n $namespace/g" > "$work/rotation.sh"
+grep -q "arrived step2" "$work/rotation.sh" || fail "the guide has no commands for the peer secret"
+secret_before=$(kube get "secret/$name-peer" -o jsonpath='{.data.secret}')
+(cd "$work/rotation" && bash -euo pipefail "$work/rotation.sh")
+if [[ $(kube get "secret/$name-peer" -o jsonpath='{.data.secret}') == "$secret_before" ]]; then fail "the peer secret did not change"; fi
+# New connections between the members have to use the new one.
+scripts/restart-group.sh --all "$namespace" "$name"
+eventually 120 "the group tolerates one failure" tolerates 1
+writes_go_on "a new peer secret"
 
 step "replace a lost volume with the steps of the guide"
 lost=$name-1
@@ -236,21 +307,21 @@ refuse() {
     grep -q -- "$text" "$work/refusal.log" || fail "another refusal of $*: $(cat "$work/refusal.log")"
 }
 refuse "group.id is" "${chart[@]}" --set group.id=
+refuse "group.id is" "${chart[@]}" --set group.id="$wrong"
 refuse "is a group" "${chart[@]}" --set group.enabled=false
 refuse "group/members" "${chart[@]}" --set group.members=4
 refuse "with new, empty volumes" "${chart[@]}" --set fullnameOverride=other
-kube scale "statefulset/$name" --replicas=4
-says_not_to_scale() { kube logs "$name-3" 2>/dev/null | grep -q "Do not scale the StatefulSet"; }
-eventually 120 "the fourth pod refuses" says_not_to_scale
+kube scale "statefulset/$name" --replicas=5
+says_not_to_scale() { kube logs "$1" 2>/dev/null | grep -q "Do not scale the StatefulSet"; }
+eventually 120 "the fourth pod refuses" says_not_to_scale "$name-3"
+eventually 120 "the fifth pod refuses" says_not_to_scale "$name-4"
 voters 3 || fail "scaling added a voter"
-kube scale "statefulset/$name" --replicas=3
-kube wait "pod/$name-3" --for=delete --timeout=3m
-kube delete pvc "data-$name-3"
 
-step "grow to five"
+step "grow to five, with two pods that do not run"
 chart+=(--set group.members=5)
 # kubectl scale has taken the field over from helm.
 helm upgrade "$release" charts/chunkdb "${chart[@]}" --force-conflicts
+scripts/restart-group.sh "$namespace" "$name"
 ready_members 5
 eventually 180 "the group has five voters" voters 5
 eventually 60 "the group tolerates two failures" tolerates 2
@@ -261,7 +332,7 @@ step "check all acknowledged writes"
 kube exec client -- touch /tmp/stop
 eventually 150 "the end of the load" kube exec client -- test -e /tmp/stopped
 check_writes 5
-kube exec client -- sh -c 'cat /tmp/errors 2>/dev/null || true'
+no_failed_write "the whole test"
 
 step "uninstall, install again on the same volumes and check again"
 helm uninstall "$release" --namespace "$namespace" --wait --timeout 5m

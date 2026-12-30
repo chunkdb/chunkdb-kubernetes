@@ -14,6 +14,16 @@ helm install world charts/chunkdb --namespace maps --create-namespace \
 kubectl -n maps wait statefulset/world-chunkdb --for=jsonpath='{.status.readyReplicas}'=3 --timeout=10m
 ```
 
+If a tool renders the chart without access to the cluster, such as a delivery tool, make two Secrets first and set `auth.existingSecret` and `group.peerSecret.existingSecret`. Without them each render would make new secrets, and members with different peer secrets lose each other. The chart refuses such a render.
+
+```sh
+umask 077
+openssl rand -hex 24 > admin.password
+openssl rand -base64 32 > peer.secret
+kubectl -n maps create secret generic world-admin --from-file=password=admin.password
+kubectl -n maps create secret generic world-peer --from-file=secret=peer.secret
+```
+
 Without cert-manager, set `tls.secretName` to a Secret with `tls.crt`, `tls.key` and `ca.crt`. The certificate needs the names `world-chunkdb.maps.svc`, `*.world-chunkdb-members.maps.svc` and `localhost`.
 
 No server creates the group before all three have answered. If one pod cannot start, for example without a node or a volume, the others wait for it.
@@ -33,28 +43,50 @@ helm -n maps upgrade world charts/chunkdb --reuse-values --set group.id=<group_i
 scripts/restart-group.sh maps world-chunkdb
 ```
 
+The script compares the ID with that of the group before it restarts a healthy member. If you set a wrong one, correct it with `--set group.id=<right ID> --set group.changeID=true` and run the script again.
+
 ## Connect
 
 Programs in the cluster use `chunks://admin@world-chunkdb.maps.svc:4242/` with `ca.crt` and a client that follows the leader, such as `chunk-cli --managed`. The address leads to any member that is ready. Every member serves reads, and only the leader takes writes. The others refuse them with the address of the leader.
+
+A client outside the cluster cannot follow the leader, because the members name each other by addresses inside the cluster. A load balancer in front of the Service serves reads at most.
 
 From your machine, forward the port of one member as above. For writes and for `ALTER REPLICATION GROUP`, choose the member that `SHOW REPLICATION GROUP` names in `leader_id`.
 
 ## Restart and upgrade
 
-`helm upgrade` and `helm rollback` change the StatefulSet but restart no pod. Kubernetes could otherwise restart one member while another one is away, and the group would take no writes. Restart the members with the script:
+`helm upgrade` changes the StatefulSet but restarts no pod. Kubernetes could otherwise restart one member while another one is away, and the group would take no writes. Restart the members with the script:
 
 ```sh
 helm -n maps upgrade world charts/chunkdb --reuse-values --set image.tag=2.0.1
 scripts/restart-group.sh maps world-chunkdb
 ```
 
-- The script evicts one pod that is out of date, waits until its member has caught up, and goes on with the next. `--all` also restarts the others.
-- Kubernetes refuses an eviction while another member is away. The script then waits. `kubectl delete pod` asks nobody, so do not use it on two members.
+- The script restarts a member only while the leader reports `failures_tolerated` of at least 1, and the next one only when the number is back at its old value. It leaves out pods that are up to date. `--all` restarts them too.
+- To ask the leader, it runs a command inside the pods. So you need the right to run `kubectl exec`, to evict and to delete pods. It logs in as the first administrator with the password in the Secret of the chart. If this password has changed, add `--user` and `--password-file` with a user that has `MONITOR`. If the chart runs the exporter, no login is needed.
+- It evicts a member that the group counts on, so Kubernetes refuses if the disruption budget does not allow it. `kubectl delete pod` asks nobody, so do not use it on two members.
 - A leader hands over before it stops. Writes wait for a moment. Give writes an ID, so that a client can repeat one whose reply was lost.
-- If a member does not come back, the script stops and leaves the others alone. Correct the values or run `helm rollback`, and start the script again. It begins with the member that is away.
+- If nothing moves for 30 minutes, the script stops with an error and leaves the other members alone. You can run it again at any time. `--timeout` changes the limit, for example for large copies.
 - A pod that fails or moves meanwhile already takes the new version. Finish the restart soon after an upgrade.
 
 Pass all your values again with `--reuse-values`. The chart refuses an upgrade that drops `group.enabled` or `group.id`, or that changes the name of the servers.
+
+### Go back
+
+Go back with an upgrade that sets the old values, and run the script again:
+
+```sh
+helm -n maps upgrade world charts/chunkdb --reuse-values --set image.tag=2.0.0
+scripts/restart-group.sh maps world-chunkdb
+```
+
+Do not use `helm rollback` for a group. It skips the checks of the chart and brings back everything of the old revision, also an older peer secret, fewer members, or a state without `group.id`. If it has happened, run `helm upgrade` with the right values before you restart anything. The script refuses to restart a healthy member without the right ID.
+
+### Repair a group whose pods do not start
+
+A wrong flag or image can keep one pod or all of them from starting. Correct the values with `helm upgrade` and run the script. It replaces a pod at once if its server does not run or if the leader has lost it, because the group does not count on such a member. All these pods can go together. A member that runs waits until the group can lose it. The claims stay, so no data is lost.
+
+The same repairs pods that `kubectl scale` has added, after you have set `group.members` to their number.
 
 ## Replace a lost volume
 
@@ -93,6 +125,8 @@ scripts/restart-group.sh maps world-chunkdb
 
 The chart cannot shrink a group. A server that goes keeps its vote, and the others would soon be no majority. For the same reason, do not run `helm rollback` to a revision with fewer members.
 
+If somebody has used `kubectl scale` before, Helm 4 can refuse the upgrade with a conflict about `.spec.replicas`. Add `--force-conflicts` to that upgrade.
+
 Never use `kubectl scale`, and point no autoscaler at the StatefulSet. A pod above `group.members` refuses to start. Scaling down stops several members at once. Nothing is lost then: scale back to `group.members`, and the members return with their volumes.
 
 A larger volume needs the steps for [one server](../README.md#restart-upgrade-and-uninstall) with the claim of each member. The upgrade at the end restarts no pod.
@@ -101,19 +135,42 @@ A larger volume needs the steps for [one server](../README.md#restart-upgrade-an
 
 **Certificate.** The servers take a renewed certificate by themselves. If the CA changes, use your own Secret: put the old and the new CA into `ca.crt`, wait until all pods have it, change the certificate, and remove the old CA last.
 
-**Password of the administrator.** Run `ALTER USER admin PASSWORD` with the CLI on the leader. The Secret `world-chunkdb-admin` keeps the first password, which only a server without a group uses.
-
-**Peer secret.** Members send the first line of the file and accept the first two. Change it in three steps: add the new secret as the second line, swap the lines, remove the old one. After each step, compare the file in all pods and go on only when they are equal. Kubernetes can need two minutes.
+**Password of the administrator.** Change it on the leader, and put it into the Secret too, because the script and new servers log in with that one. A Secret that the chart made keeps your change in later upgrades.
 
 ```sh
-kubectl -n maps get secret world-chunkdb-peer -o go-template='{{.data.secret | base64decode}}' > old
-openssl rand -base64 32 > new
-(cat old; echo; cat new) > both
-kubectl -n maps patch secret world-chunkdb-peer --type merge -p "{\"data\":{\"secret\":\"$(base64 < both | tr -d '\n')\"}}"
-for n in 0 1 2; do kubectl -n maps exec world-chunkdb-$n -c chunkdb -- sha256sum /run/chunkdb/peer/secret; done
+(umask 077 && openssl rand -hex 24 > admin.password)
+chunk-cli --uri chunks://admin@localhost:4242/ --tls-ca ca.crt --new-password-file admin.password "ALTER USER admin PASSWORD"
+kubectl -n maps patch secret world-chunkdb-admin --type merge \
+  -p "{\"data\":{\"password\":\"$(tr -d '\n' < admin.password | base64 | tr -d '\n')\"}}"
 ```
 
-For the second step write `(cat new; cat old)`, and for the third one only `new`. A later `helm upgrade` keeps your change, but a `helm rollback` puts back the secret of that revision. To avoid this, use a Secret of your own in `group.peerSecret.existingSecret`. Anybody who has this secret can add a server and read all data.
+**Peer secret.** Anybody who has it can add a server and read all data. Members send the first line of the file and accept the first two, so change it in three steps. Finish each step on all members before the next one, or they lose each other.
+
+```sh
+umask 077
+kubectl -n maps get secret world-chunkdb-peer -o go-template='{{.data.secret | base64decode}}' | head -n 1 > old
+openssl rand -base64 32 > new
+put() { kubectl -n maps patch secret world-chunkdb-peer --type merge -p "{\"data\":{\"secret\":\"$(base64 < "$1" | tr -d '\n')\"}}"; }
+arrived() {
+  want=$(openssl dgst -sha256 -r "$1" | cut -d ' ' -f 1)
+  for n in 0 1 2; do
+    until [ "$(kubectl -n maps exec world-chunkdb-$n -c chunkdb -- sha256sum /run/chunkdb/peer/secret | cut -d ' ' -f 1)" = "$want" ]; do sleep 5; done
+    echo "world-chunkdb-$n has it"
+  done
+}
+cat old new > step1; put step1; arrived step1
+cat new old > step2; put step2; arrived step2
+put new; arrived new
+rm old new step1 step2
+```
+
+`arrived` compares the file in each pod with yours, so it also waits for a file that Kubernetes has not delivered yet. That can take two minutes. Go on only when all members have it. You can check the same on the servers: `peer_secret_digests` in `SHOW REPLICATION GROUP` has two digests on every member after the first step, the same two in the other order after the second, and only the new one after the third.
+
+A later `helm upgrade` keeps your change of a Secret that the chart made.
+
+To move to a Secret of your own, create it with the present value first and set `group.peerSecret.existingSecret`. Then restart the members, and change the value afterwards with the steps above. The chart refuses a Secret with another value.
+
+**Password of the readiness probe.** If you change the password of the user, all members become not ready at once until Kubernetes has delivered the new file. So use a second user: create it with a new Secret, set `group.probe.user` and `group.probe.existingSecret`, run the script, and drop the old user last.
 
 ## Know when a member is ready
 

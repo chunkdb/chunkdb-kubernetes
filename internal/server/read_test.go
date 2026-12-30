@@ -113,11 +113,17 @@ func TestEveryStateOfAServer(t *testing.T) {
 				}
 				return
 			}
+			if r.Changing() != test.changing {
+				t.Fatalf("changing is %v", r.Changing())
+			}
+			if r.Server != nil {
+				r.Server.Changes = nil // TestPendingChanges has them.
+			}
 			if r.Err != nil || !reflect.DeepEqual(r.Server, test.want) {
 				t.Fatalf("got  %+v (%v)\nwant %+v", r.Server, r.Err, test.want)
 			}
-			if r.Role != test.role || r.Changing() != test.changing {
-				t.Fatalf("role %q, changing %v", r.Role, r.Changing())
+			if r.Role != test.role {
+				t.Fatalf("role %q", r.Role)
 			}
 			if member := test.role != "" && test.role != "joining" && name != "without the versions"; member != (len(r.Secrets) == 1) || test.role != "" && r.Applied != 4999 {
 				t.Fatalf("secrets %v, applied %d", r.Secrets, r.Applied)
@@ -131,9 +137,9 @@ func TestPendingChanges(t *testing.T) {
 	f := start(t, ca, leader().with("pending_changes", list(
 		pending("replace", "waiting", 2, number(1841), "successor_id", bulk(node(3)), "successor_identity", bulk(identity(3))),
 		pending("remove", "proposed", 1, null))))
-	want := []Pending{{Kind: "replace", State: "waiting", Member: peer(2), Successor: peer(3), From: 1841}, {Kind: "remove", State: "proposed", Member: peer(1)}}
-	if r := client(t, ca).Read(t.Context(), f.target(0)); !reflect.DeepEqual(r.Changes, want) {
-		t.Fatalf("%+v %v", r.Changes, r.Err)
+	want := []plan.Change{{Kind: "replace", State: "waiting", Member: peer(2), Successor: peer(3), From: 1841}, {Kind: "remove", State: "proposed", Member: peer(1)}}
+	if r := client(t, ca).Read(t.Context(), f.target(0)); r.Err != nil || !reflect.DeepEqual(r.Server.Changes, want) {
+		t.Fatalf("%+v %v", r.Server, r.Err)
 	}
 }
 

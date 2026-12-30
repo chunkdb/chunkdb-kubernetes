@@ -24,29 +24,16 @@ type Reading struct {
 	Role string
 	// Applied is the last log entry in the tables of the member. It moves while the member works.
 	Applied uint64
-	// Changes are the pending_changes of a leader. If a leader does not send them, there is one empty entry, because an
-	// unknown change blocks as every other one does.
-	Changes []Pending
 	// Secrets has a digest of each peer secret that the member accepts, first the one that it sends. It is nil if the
 	// server does not tell, and empty if it cannot read its file.
 	Secrets []string
 }
 
-// Pending is a change of the members that is not complete.
-type Pending struct {
-	// Kind is join, add, remove or replace. State is proposed, joint or waiting.
-	Kind, State string
-	// Member is the member that the change is about. In a replacement it loses its vote to Successor.
-	Member, Successor plan.Peer
-	// From is the configuration before the change, or zero if the leader does not know it.
-	From uint64
-}
-
 // Changing is true if the leader is about to change the members. No member may stop then. A replacement whose new
 // member still copies does not count, but everything that is not known does.
 func (r Reading) Changing() bool {
-	return r.Server != nil && len(r.Server.Incoming) > 0 ||
-		slices.ContainsFunc(r.Changes, func(c Pending) bool { return c.Kind != "replace" || c.State != "waiting" })
+	return r.Server != nil && (len(r.Server.Incoming) > 0 ||
+		slices.ContainsFunc(r.Server.Changes, func(c plan.Change) bool { return c.Kind != "replace" || c.State != plan.ChangeWaiting }))
 }
 
 // Read asks one member. It never asks another one instead.
@@ -128,7 +115,7 @@ func (r *Reading) take(g chunkdb.ReplicationGroup, version string) {
 		s.Leads, s.Leader = true, g.MemberID
 		s.Tolerated = int(min(value(g.FailuresTolerated), uint64(len(g.Voters))))
 		s.Progress = progress(g)
-		r.Changes = pendingChanges(g)
+		s.Changes = pendingChanges(g)
 	case "follower", "candidate", "learner":
 		s.Leader = g.LeaderID
 	case "joining":
@@ -167,14 +154,16 @@ func progress(g chunkdb.ReplicationGroup) []plan.Progress {
 	return out
 }
 
-func pendingChanges(g chunkdb.ReplicationGroup) []Pending {
+// pendingChanges has one empty entry if the leader does not send its changes, because an unknown change blocks as
+// every other one does.
+func pendingChanges(g chunkdb.ReplicationGroup) []plan.Change {
 	if g.PendingChanges == nil {
-		return []Pending{{}}
+		return []plan.Change{{}}
 	}
-	var out []Pending
+	var out []plan.Change
 	for _, c := range g.PendingChanges {
-		out = append(out, Pending{
-			Kind: c.Kind, State: c.State, Member: plan.Peer{Name: c.MemberID, Identity: c.Identity},
+		out = append(out, plan.Change{
+			Kind: c.Kind, State: plan.ChangeState(c.State), Member: plan.Peer{Name: c.MemberID, Identity: c.Identity},
 			Successor: plan.Peer{Name: c.SuccessorID, Identity: c.SuccessorIdentity}, From: value(c.FromConfiguration),
 		})
 	}

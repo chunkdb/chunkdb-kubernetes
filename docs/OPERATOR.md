@@ -1,6 +1,6 @@
 # Run a group with the operator
 
-The operator creates replication groups from a resource, `ChunkdbGroup`, and keeps their Services, certificates and passwords. It is in development. This version creates a group, keeps its status, and takes the volumes of a deleted group over. It cannot yet change the number of members, restart or upgrade a member, replace one, enlarge a volume, restore a backup, run backups, or renew the certificates that it made. It reports such a change in the status and leaves the group alone. For a group with all these steps, use the [chart chunkdb](GROUP.md).
+The operator creates replication groups from a resource, `ChunkdbGroup`, and keeps their Services, certificates and passwords. It is in development. This version creates a group, keeps its status, changes the number of members, replaces a member, and takes the volumes of a deleted group over. It cannot yet restart or upgrade a member, enlarge a volume, restore a backup, run backups, or renew the certificates that it made. It reports such a change in the status and leaves the group alone. For a group with all these steps, use the [chart chunkdb](GROUP.md).
 
 ## Install
 
@@ -87,6 +87,22 @@ kubectl -n maps describe chunkdbgroup world
 | `CertificateValid` | The certificate of the servers is valid for more than 30 days, has all names, and every member shows it. |
 
 The operator writes the conditions. While it does not run, they keep their last value, so `Available` can say `True` for a group that has stopped. The group itself does not need the operator to go on or to elect a leader. Only the Services `world-leader` and `world-readers` stay as they were.
+
+## Change the number of members
+
+Set `spec.members` to 1, 3, 5 or 7. The operator changes one member at a time, and the group takes writes meanwhile. A new member copies the data first and gets its vote after that. A leader that has to leave hands over before it goes. `status.operation` shows the work, and an event tells its beginning and its end.
+
+A member that has left keeps its volume for seven days, or longer while the group tolerates no failure. After that the operator deletes the claim. The names of members are never used again, so a group can have the members 0, 1 and 3.
+
+## Replace a member
+
+The operator replaces a member by itself if its claim is deleted or its volume is lost. A node that does not answer is no reason, because its server may still run. Make sure that the node does not come back, and ask for a successor:
+
+```sh
+kubectl -n maps annotate statefulset world-1 chunkdb.eventvoid.dev/replace=true
+```
+
+The others must still be a majority. The new member gets the vote of the old one after it has copied the data. A pod on a dead node stays until you delete the node, and does not disturb the group.
 
 ## Delete a group
 

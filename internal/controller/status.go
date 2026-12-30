@@ -62,6 +62,9 @@ func (w *work) statusOf(l *look, rec plan.Record, d plan.Decision, trouble *prob
 				m.Role = string(r.Server.State)
 			}
 		}
+		if claim := l.seen.Members[m.Name].Claim; claim != nil && !claim.Labels.RetiredAt.IsZero() && !m.Voter {
+			m.Role = roleLeft
+		}
 		if pod := l.seen.Members[m.Name].Pod; pod != nil {
 			m.Image = pod.Template.Image
 		}
@@ -118,15 +121,24 @@ func (w *work) conditions(l *look, s *v1beta1.ChunkdbGroupStatus, rec plan.Recor
 		}
 	}
 	complete := leads && voters == l.want.Members && int(*s.FailuresTolerated) >= (voters-1)/2
-	switch {
-	case len(d.Warnings) > 0:
-		var texts []string
-		for _, warning := range d.Warnings {
-			texts = append(texts, warning.Member+": "+warning.Message)
+	var sick, leftovers []string
+	var reason plan.Reason
+	for _, warning := range d.Warnings {
+		text := warning.Member + ": " + warning.Message
+		if warning.Reason == plan.ReasonPodKept || warning.Reason == plan.ReasonVolumeKept {
+			leftovers = append(leftovers, text) // The group does not need them.
+			continue
 		}
-		set(v1beta1.ConditionHealthy, false, string(d.Warnings[0].Reason), strings.Join(texts, "; "))
+		if sick = append(sick, text); reason == "" {
+			reason = warning.Reason
+		}
+	}
+	switch {
+	case len(sick) > 0:
+		set(v1beta1.ConditionHealthy, false, string(reason), strings.Join(append(sick, leftovers...), "; "))
 	case complete:
-		set(v1beta1.ConditionHealthy, true, "AllMembersFollow", fmt.Sprintf("all %d members have a vote and keep up", voters))
+		texts := append([]string{fmt.Sprintf("all %d members have a vote and keep up", voters)}, leftovers...)
+		set(v1beta1.ConditionHealthy, true, "AllMembersFollow", strings.Join(texts, "; "))
 	case young:
 		set(v1beta1.ConditionHealthy, false, "Creating", "not all members have a vote yet")
 	default:
@@ -163,6 +175,9 @@ func (w *work) conditions(l *look, s *v1beta1.ChunkdbGroupStatus, rec plan.Recor
 		meta.RemoveStatusCondition(&s.Conditions, v1beta1.ConditionBackupRecent)
 	}
 }
+
+// roleLeft is the role of a member that has left the group. Its volume stays for seven days.
+const roleLeft = "left"
 
 // certificateCondition says until when the certificate of the servers is valid, and what is wrong with it.
 func (w *work) certificateCondition(l *look, set func(kind string, on bool, reason, message string)) {
@@ -226,6 +241,16 @@ func (w *work) events(l *look, now *v1beta1.ChunkdbGroupStatus, d plan.Decision,
 	for _, c := range now.Conditions {
 		if c.Type == v1beta1.ConditionCertificateValid && c.Status == metav1.ConditionFalse {
 			say("certificate", corev1.EventTypeWarning, c.Reason, "CheckCertificate", c.Message)
+		}
+	}
+	// The beginning and the end of the work with a member are news. Its single steps are too, below.
+	if d.Step.Kind == plan.StepWriteRecord && trouble == nil {
+		before, after := l.seen.Record.Operation, d.Step.Record.Operation
+		switch {
+		case after != nil && (before == nil || *before != *after):
+			say("operation", corev1.EventTypeNormal, string(after.Kind), "Begin", d.Message)
+		case after == nil && before != nil:
+			say("operation", corev1.EventTypeNormal, string(before.Kind), "End", d.Message)
 		}
 	}
 	say("question", corev1.EventTypeWarning, v1beta1.ConditionNeedsDecision, "Wait", question)

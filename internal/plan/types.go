@@ -482,10 +482,12 @@ const (
 	ReasonStalled      Reason = "Stalled"
 
 	// Only in warnings.
-	ReasonVolumeLost    Reason = "VolumeLost"
-	ReasonVolumeEmpty   Reason = "VolumeEmpty"
-	ReasonVolumeFixed   Reason = "VolumeCannotGrow"
-	ReasonVolumeKept    Reason = "VolumeKept"
+	ReasonVolumeLost  Reason = "VolumeLost"
+	ReasonVolumeEmpty Reason = "VolumeEmpty"
+	ReasonVolumeFixed Reason = "VolumeCannotGrow"
+	ReasonVolumeKept  Reason = "VolumeKept"
+	// ReasonPodKept is for a member that has left and whose node does not report.
+	ReasonPodKept       Reason = "PodKept"
 	ReasonForeignMember Reason = "ForeignMember"
 	ReasonNodeUnknown   Reason = "NodeUnknown"
 )

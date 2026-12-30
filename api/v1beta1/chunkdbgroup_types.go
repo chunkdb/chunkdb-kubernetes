@@ -559,7 +559,7 @@ type MemberStatus struct {
 	Voter bool `json:"voter,omitempty"`
 	// +optional
 	Endpoint string `json:"endpoint,omitempty"`
-	// Role as the server reports it.
+	// Role as the server reports it, or "left" after the member has left the group. Its volume stays for seven days then.
 	// +optional
 	Role string `json:"role,omitempty"`
 	// +optional

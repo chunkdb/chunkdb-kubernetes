@@ -169,6 +169,7 @@ rules:
   - list
   - watch
   - patch
+  - delete
 - apiGroups:
   - policy
   resources:
@@ -283,6 +284,7 @@ rules:
   - list
   - watch
   - patch
+  - delete
 - apiGroups:
   - policy
   resources:

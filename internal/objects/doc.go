@@ -91,12 +91,15 @@ func with(labels map[string]string, more ...string) map[string]string {
 	return labels
 }
 
+// OwnerReference makes Kubernetes delete an object together with the group.
+func OwnerReference(group *v1beta1.ChunkdbGroup) metav1.OwnerReference {
+	return *metav1.NewControllerRef(group, v1beta1.GroupVersion.WithKind("ChunkdbGroup"))
+}
+
 // owned is the metadata of an object that goes when the group is deleted.
 func owned(group *v1beta1.ChunkdbGroup, name string) metav1.ObjectMeta {
 	meta := kept(group, name)
-	meta.OwnerReferences = []metav1.OwnerReference{
-		*metav1.NewControllerRef(group, v1beta1.GroupVersion.WithKind("ChunkdbGroup")),
-	}
+	meta.OwnerReferences = []metav1.OwnerReference{OwnerReference(group)}
 	return meta
 }
 

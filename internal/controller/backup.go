@@ -83,8 +83,7 @@ func (w *work) scheduleBackups(ctx context.Context, l *look) error {
 	if len(members) == 0 {
 		return nil
 	}
-	_, err := w.ensure(ctx, l.group, objects.BackupCronJob(l.group, w.Operator, members, l.backupImage(members)))
-	return err
+	return w.ensure(ctx, l.group, objects.BackupCronJob(l.group, w.Operator, members, l.backupImage(members)))
 }
 
 // backupImage is an image that runs in the group. The one in the spec can be new and wrong.

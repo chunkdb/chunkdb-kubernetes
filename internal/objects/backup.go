@@ -56,6 +56,8 @@ func BackupCronJob(group *v1beta1.ChunkdbGroup, operator Operator, members []str
 	for _, member := range members {
 		addresses = append(addresses, fmt.Sprintf("%s:%d", host(group, member), ServerPort))
 	}
+	// Every member behind the Service names the others, so the job also finds a group whose members changed without the operator.
+	addresses = append(addresses, fmt.Sprintf("%s.%s.svc:%d", group.Name, group.Namespace, ServerPort))
 	try := int64(backupTry(group) / time.Second)
 	args := []string{
 		"--uri", fmt.Sprintf("chunks://%s@%s/", BackupLogin.User, strings.Join(addresses, ",")),

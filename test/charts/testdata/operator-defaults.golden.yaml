@@ -82,6 +82,7 @@ rules:
   - list
   - watch
   - patch
+  - delete
 - apiGroups:
   - batch
   resources:
@@ -138,6 +139,7 @@ rules:
   - get
   - create
   - update
+  - delete
 - apiGroups:
   - monitoring.coreos.com
   resources:

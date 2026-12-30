@@ -170,6 +170,7 @@ rules:
   - list
   - watch
   - patch
+  - delete
 - apiGroups:
   - batch
   resources:
@@ -303,6 +304,7 @@ rules:
   - list
   - watch
   - patch
+  - delete
 - apiGroups:
   - batch
   resources:

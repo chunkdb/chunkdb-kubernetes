@@ -94,7 +94,7 @@ func TestControllerBackups(t *testing.T) {
 		t.Fatal("no CronJob")
 	}
 	if args := strings.Join(job.Spec.JobTemplate.Spec.Template.Spec.Containers[0].Args, " "); !strings.Contains(args,
-		"chunks://chunkdb_backup@world-0-0.world-members.maps.svc:4242,world-1-0.world-members.maps.svc:4242,world-2-0.world-members.maps.svc:4242/") {
+		"chunks://chunkdb_backup@world-0-0.world-members.maps.svc:4242,world-1-0.world-members.maps.svc:4242,world-2-0.world-members.maps.svc:4242,world.maps.svc:4242/") {
 		t.Errorf("arguments %s", args)
 	}
 	condition := func(status metav1.ConditionStatus, text string) {
@@ -223,5 +223,50 @@ func TestControllerLeavesAForeignCronJob(t *testing.T) {
 	}
 	if slices.ContainsFunc(r.writes, func(w string) bool { return strings.HasPrefix(w, "delete cronjobs") }) {
 		t.Error("the operator wanted to delete it")
+	}
+}
+
+// The job asks the members of the present, and never only one that has left.
+func TestControllerBacksUpTheMembersOfThePresent(t *testing.T) {
+	t.Parallel()
+	for name, test := range map[string]struct {
+		members int32
+		change  func(*rig)
+		want    []string
+	}{
+		"replace the only member": {1, func(r *rig) { r.annotate("world-0", objects.ReplaceAnnotation, "true") }, []string{"world-1"}},
+		"shrink":                  {3, func(r *rig) { r.change(func(g *v1beta1.ChunkdbGroup) { g.Spec.Members = 1 }) }, nil},
+	} {
+		t.Run(name, func(t *testing.T) {
+			spec := withBackups()
+			spec.Members = test.members
+			r := newRig(t, 1, spec)
+			r.until("a healthy group", 80, r.healthy)
+			r.turns()
+			asked := func() (names []string) {
+				uri := r.cronJob().Spec.JobTemplate.Spec.Template.Spec.Containers[0].Args[1]
+				for _, address := range strings.Split(uri, ",") {
+					if name, _, found := strings.Cut(address, "-0.world-members."); found {
+						names = append(names, name[strings.LastIndex(name, "@")+1:])
+					}
+				}
+				return names
+			}
+			before := asked()
+			test.change(r)
+			voters := func() (names []string) {
+				for _, m := range r.group().Status.Members {
+					if m.Voter {
+						names = append(names, m.Name)
+					}
+				}
+				return names
+			}
+			r.until("other voters", 200, func() bool { return r.healthy() && !slices.Equal(voters(), before) && len(voters()) == 1 })
+			r.turns()
+			if got := asked(); !slices.Equal(got, voters()) || test.want != nil && !slices.Equal(got, test.want) {
+				t.Errorf("the job asks %v, the voters are %v", got, voters())
+			}
+		})
 	}
 }

@@ -1,6 +1,6 @@
 # Run a group with the operator
 
-The operator creates replication groups from a resource, `ChunkdbGroup`, and keeps their Services, certificates and passwords. It is in development. This version creates a group, keeps its status, makes backups on a schedule, and takes the volumes of a deleted group over. It cannot yet change the number of members, restart or upgrade a member, replace one, enlarge a volume, restore a backup, or renew the certificates that it made. It reports such a change in the status and leaves the group alone. For a group with all these steps, use the [chart chunkdb](GROUP.md).
+The operator creates replication groups from a resource, `ChunkdbGroup`, and keeps their Services, certificates and passwords. It is in development. This version creates a group, keeps its status, changes the number of members, replaces a member, makes backups on a schedule, and takes the volumes of a deleted group over. It cannot yet restart or upgrade a member, enlarge a volume, restore a backup, or renew the certificates that it made. It reports such a change in the status and leaves the group alone. For a group with all these steps, use the [chart chunkdb](GROUP.md).
 
 ## Install
 
@@ -9,6 +9,8 @@ helm install chunkdb-operator charts/chunkdb-operator --namespace chunkdb-operat
 ```
 
 Two replicas run and one of them works. With `watchNamespaces` the operator has rights only in the namespaces that you name. [values.yaml](../charts/chunkdb-operator/values.yaml) explains every setting.
+
+Whoever may create or change a `ChunkdbGroup` can read every Secret of its namespace, because `podTemplate.volumes` can mount any of them into an image that the same person chooses. So give this right only to people who may read the Secrets.
 
 ## Create a group
 
@@ -50,7 +52,13 @@ Only pods of the same namespace can connect, unless you set `networkPolicy.clien
 
 ## Certificates and passwords
 
-Without `tls`, the operator makes a CA for the group and a certificate for 90 days. An event warns 30 days before its end. Set `tls.issuerRef` to use cert-manager, or `tls.secretName` for a Secret of your own with `tls.crt`, `tls.key` and `ca.crt`.
+Without `tls`, the operator makes a CA for the group and a certificate for 90 days. It does not renew the certificate yet. The condition `CertificateValid` becomes false 30 days before the end. Then delete the Secret with the certificate, and the operator makes a new one with the same CA. The servers take it by themselves within some minutes, without a restart:
+
+```sh
+kubectl -n maps delete secret world-tls
+```
+
+Set `tls.issuerRef` to use cert-manager, which renews the certificate, or `tls.secretName` for a Secret of your own with `tls.crt`, `tls.key` and `ca.crt`. If a renewed certificate comes from another CA, `world-ca` keeps the old CA beside the new one. To move a running group to another Secret, put the present CA into its `ca.crt` too. Otherwise the operator changes nothing and asks.
 
 The Secrets and the volumes stay when you delete the resource. Do not delete `world-operator`, `world-peer` or `world-ca-key` of a group that exists. The operator never makes new ones for it, because the members know the old ones.
 
@@ -102,8 +110,29 @@ kubectl -n maps describe chunkdbgroup world
 | `Healthy` | All members have a vote and keep up. |
 | `Progressing` | The operator works or waits. The message says for what. `False` with a problem means that it cannot go on. |
 | `NeedsDecision` | Only a person can go on. The message says what to do. |
+| `CertificateValid` | The certificate of the servers is valid for more than 30 days, has all names, and every member shows it. |
 | `BackupRecent` | The newest backup is as young as `backup.schedule` asks. Only with `backup`. |
+
+The operator writes the conditions. While it does not run, they keep their last value, so `Available` can say `True` for a group that has stopped. The group itself does not need the operator to go on or to elect a leader. Only the Services `world-leader` and `world-readers` stay as they were.
+
+## Change the number of members
+
+Set `spec.members` to 1, 3, 5 or 7. The operator changes one member at a time, and the group takes writes meanwhile. A new member copies the data first and gets its vote after that. A leader that has to leave hands over before it goes. `status.operation` shows the work, and an event tells its beginning and its end.
+
+A member that has left keeps its volume for seven days, or longer while the group tolerates no failure. After that the operator deletes the claim. The names of members are never used again, so a group can have the members 0, 1 and 3.
+
+## Replace a member
+
+The operator replaces a member by itself if its claim is deleted or its volume is lost. A node that does not answer is no reason, because its server may still run. Make sure that the node does not come back, and ask for a successor:
+
+```sh
+kubectl -n maps annotate statefulset world-1 chunkdb.eventvoid.dev/replace=true
+```
+
+The others must still be a majority. The new member gets the vote of the old one after it has copied the data. A pod on a dead node stays until you delete the node, and does not disturb the group.
 
 ## Delete a group
 
 `kubectl delete chunkdbgroup world` stops the members and keeps the volumes. A new resource with the same name continues with the same group and data. To delete the volumes too, set `volumes.onDelete: Delete` first.
+
+The deletion waits for the operator. If it does not run, the resource stays with a time in `metadata.deletionTimestamp` until it runs again. Uninstall the operator only after the groups are deleted. `kubectl delete --cascade=orphan` leaves the servers running, and a new resource with the same name adopts them.

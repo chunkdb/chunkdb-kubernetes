@@ -3,6 +3,7 @@ package controller
 import (
 	"context"
 	"maps"
+	"slices"
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
@@ -11,10 +12,12 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	"github.com/chunkdb/chunkdb-kubernetes/internal/objects"
 	"github.com/chunkdb/chunkdb-kubernetes/internal/plan"
+	"github.com/chunkdb/chunkdb-kubernetes/internal/server"
 )
 
 // readerLag is how many entries a member may be behind to serve reads. The server uses the same number for a healthy one.
@@ -36,11 +39,14 @@ func (w *work) upkeep(ctx context.Context, l *look) error {
 	if !l.seen.Shared {
 		return nil // The first step of a group makes these in its order.
 	}
+	if err := w.ensure(ctx, l.group, objects.CABundle(l.group, string(l.shared.bundle))); err != nil {
+		return err
+	}
 	for _, service := range objects.Services(l.group) {
 		if service.Name != objects.MembersService(l.group.Name) && !l.seen.Services {
 			continue // The planner says when the group opens for clients.
 		}
-		if _, err := w.ensure(ctx, l.group, service); err != nil {
+		if err := w.ensure(ctx, l.group, service); err != nil {
 			return err
 		}
 	}
@@ -49,7 +55,10 @@ func (w *work) upkeep(ctx context.Context, l *look) error {
 		if err := w.drop(ctx, l, &networkingv1.NetworkPolicy{}); err != nil {
 			return err
 		}
-	} else if _, err := w.ensure(ctx, l.group, policy); err != nil {
+	} else if err := w.ensure(ctx, l.group, policy); err != nil {
+		return err
+	}
+	if err := w.request(ctx, l); err != nil {
 		return err
 	}
 	if err := w.memory.attempt("backups", l.seen.Now, func() error { return w.scheduleBackups(ctx, l) }); err != nil {
@@ -60,20 +69,24 @@ func (w *work) upkeep(ctx context.Context, l *look) error {
 
 func (w *work) monitor(ctx context.Context, l *look) error {
 	if monitor := objects.PodMonitor(l.group); monitor != nil {
-		w.memory.noMonitor = false
-		_, err := w.ensure(ctx, l.group, monitor)
-		return err
+		delete(w.memory.none, objects.PodMonitorKind)
+		return w.ensure(ctx, l.group, monitor)
 	}
-	if w.memory.noMonitor {
+	return w.none(ctx, l, objects.PodMonitorKind)
+}
+
+// none deletes the object of another operator that the spec does not want any more. It looks once.
+func (w *work) none(ctx context.Context, l *look, kind schema.GroupVersionKind) error {
+	if w.memory.none[kind] {
 		return nil
 	}
 	none := &unstructured.Unstructured{}
-	none.SetGroupVersionKind(objects.PodMonitorKind)
+	none.SetGroupVersionKind(kind)
 	// Without the kind, or without the right to it, there is none.
 	if err := w.drop(ctx, l, none); err != nil && !meta.IsNoMatchError(err) && !apierrors.IsForbidden(err) {
 		return err
 	}
-	w.memory.noMonitor = true
+	w.memory.none[kind] = true
 	return nil
 }
 
@@ -145,4 +158,52 @@ func (w *work) labelPod(ctx context.Context, l *look, name string, pod *corev1.P
 func (l *look) isReady(name string) bool {
 	m := l.seen.Members[name]
 	return m.Pod != nil && m.Pod.Ready && !m.Pod.Deleting
+}
+
+const (
+	// certificatePause is the time between two questions for the certificate of a member that shows an old one.
+	certificatePause = time.Minute
+	// certificateLate is how long a member may show an old certificate. Kubernetes brings a new one into the pod within
+	// about two minutes, and the server takes it ten seconds later.
+	certificateLate = 5 * time.Minute
+)
+
+// compareCertificates asks each member that answers for the certificate that it shows, until it is the one in the Secret.
+func (w *work) compareCertificates(ctx context.Context, l *look) {
+	if l.shared == nil || l.shared.leaf == nil || w.memory.servers == nil || l.want.Deleted {
+		return
+	}
+	want := string(l.shared.leaf.Raw)
+	for name, r := range l.readings {
+		pod := l.pods[name]
+		if pod == nil || r.Err != nil && r.Err.Failure != server.BadCertificate {
+			continue
+		}
+		s := w.memory.shown[pod.UID]
+		if s.raw == want || !s.asked.IsZero() && l.seen.Now.Sub(s.asked) < certificatePause {
+			continue
+		}
+		shown, _ := w.memory.servers.Certificate(ctx, r.Target)
+		s.asked = l.seen.Now
+		switch {
+		case shown == nil:
+		case string(shown.Raw) == want:
+			s.raw, s.since = want, time.Time{}
+		case s.since.IsZero():
+			s.since = l.seen.Now
+		}
+		w.memory.shown[pod.UID] = s
+	}
+}
+
+// oldCertificates are the members that show another certificate than the one in the Secret for too long.
+func (w *work) oldCertificates(l *look) []string {
+	var names []string
+	for name, pod := range l.pods {
+		if s := w.memory.shown[pod.UID]; !s.since.IsZero() && l.seen.Now.Sub(s.since) >= certificateLate {
+			names = append(names, name)
+		}
+	}
+	slices.SortFunc(names, byNumber)
+	return names
 }

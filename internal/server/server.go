@@ -106,6 +106,9 @@ type Target struct {
 	// Address is a host and a port to connect to in place of the endpoint. The address of the pod works before the
 	// name of the member points to a new pod, and also if the endpoint is only for clients outside the cluster.
 	Address string
+	// Limit is the time for one read of the member. Zero is the usual one. A caller that asks often gives a member that
+	// was silent the last time less, so that a lost node does not hold it up.
+	Limit time.Duration
 }
 
 // dial returns the host and the port to connect to, and the name that the certificate must have.

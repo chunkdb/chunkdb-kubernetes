@@ -11,6 +11,7 @@
 package controller
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"io"
@@ -61,13 +62,9 @@ type Reconciler struct {
 	Operator objects.Operator
 	// Random gives passwords and keys.
 	Random io.Reader
-	// Leads is false while another replica may work. Without it this one always works.
-	Leads func() bool
 
 	groups sync.Map // types.NamespacedName to *memory
 }
-
-func (r *Reconciler) leads() bool { return r.Leads == nil || r.Leads() }
 
 // work is one turn of one group.
 type work struct {
@@ -121,6 +118,9 @@ func (w *work) run(ctx context.Context) (time.Duration, error) {
 	}
 
 	l, d, err := w.decide(ctx)
+	if ctx.Err() != nil {
+		return 0, ctx.Err() // The lease is lost, or the turn took too long.
+	}
 	var stop *problem
 	if errors.As(err, &stop) {
 		return w.standstill(ctx, l, stop)
@@ -132,10 +132,11 @@ func (w *work) run(ctx context.Context) (time.Duration, error) {
 		return w.standstill(ctx, l, ask(reasonClock, "the clock of the operator is off by %s from the clock of the API server, so the operator changes no member", off))
 	}
 
-	acts := d.Step.Kind != plan.StepWait && d.Step.Kind != plan.StepNone
+	acts, what := d.Step.Kind != plan.StepWait && d.Step.Kind != plan.StepNone, ""
 	if acts {
 		s := d.Step
-		err = w.memory.attempt(strings.Join([]string{string(s.Kind), s.Member, s.To, s.UID}, "/"), l.seen.Now, func() error {
+		what = strings.Join([]string{string(s.Kind), s.Member, s.To, s.UID}, "/")
+		err = w.memory.attempt(what, l.seen.Now, func() error {
 			log.FromContext(ctx).Info("step", "kind", s.Kind, "member", s.Member, "message", d.Message)
 			return w.carryOut(ctx, l, d)
 		})
@@ -152,7 +153,7 @@ func (w *work) run(ctx context.Context) (time.Duration, error) {
 	if err := w.finish(ctx, l, d, stop); err != nil {
 		return 0, err
 	}
-	if acts && stop == nil {
+	if acts && stop == nil && !w.memory.again(what) {
 		return soon, nil
 	}
 	return period, nil
@@ -162,6 +163,7 @@ func (w *work) run(ctx context.Context) (time.Duration, error) {
 // forth within a turn.
 func (w *work) finish(ctx context.Context, l *look, d plan.Decision, stop *problem) error {
 	var aside *problem
+	w.compareCertificates(ctx, l)
 	late := w.upkeep(ctx, l)
 	if errors.As(late, &aside) || errors.Is(late, errStale) {
 		late = nil
@@ -175,22 +177,25 @@ func (w *work) finish(ctx context.Context, l *look, d plan.Decision, stop *probl
 // decide looks at the group and asks the planner. Before a step that stops a server, deletes a volume or changes the
 // members it looks once more, and the planner has to name the same step again.
 func (w *work) decide(ctx context.Context) (*look, plan.Decision, error) {
-	l, err := w.observe(ctx, false)
+	l, err := w.observe(ctx, false, false)
 	if err != nil {
 		return l, plan.Decision{}, err
+	}
+	if adopted, err := w.adopt(ctx, l); err != nil || adopted {
+		return l, plan.Decision{}, cmp.Or(err, errStale)
 	}
 	d := plan.Next(l.want, l.seen)
 	if d.Step.Kind != plan.StepRefresh {
 		return l, d, nil
 	}
-	if l, err = w.observe(ctx, true); err != nil {
+	if l, err = w.observe(ctx, true, false); err != nil {
 		return l, plan.Decision{}, err
 	}
 	d = plan.Next(l.want, l.seen)
 	if !grave[d.Step.Kind] {
 		return l, d, nil
 	}
-	if l, err = w.observe(ctx, true); err != nil {
+	if l, err = w.observe(ctx, true, true); err != nil {
 		return l, plan.Decision{}, err
 	}
 	again := plan.Next(l.want, l.seen)

@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"maps"
 	"reflect"
+	"slices"
 	"strings"
 	"time"
 
@@ -49,7 +50,9 @@ func (w *work) owner(group *v1beta1.ChunkdbGroup, object client.Object) *problem
 			return trouble(reasonOldObject, "%s belongs to an earlier resource with this name, and Kubernetes has not deleted it yet", nameOf(object))
 		}
 	} else if labels := object.GetLabels(); labels[objects.GroupLabel] == group.Name && labels["app.kubernetes.io/managed-by"] == "chunkdb-operator" {
-		return nil // Volumes and Secrets have no owner.
+		// Volumes and Secrets never have an owner. Another object lost it when people deleted the resource and kept its
+		// objects (--cascade=orphan). The operator adopts it: see ensure and adopt.
+		return nil
 	}
 	return ask(reasonNameTaken, "%s exists and is not of this group; delete it or give the group another name", nameOf(object))
 }
@@ -70,8 +73,9 @@ func (w *work) create(ctx context.Context, object client.Object) error {
 	return errStale
 }
 
-// ensure makes an object or brings it back to its wanted form. It writes nothing if nothing differs.
-func (w *work) ensure(ctx context.Context, group *v1beta1.ChunkdbGroup, wanted client.Object) (bool, error) {
+// ensure makes an object or brings it back to its wanted form, and adopts it if it has no owner. It writes nothing if
+// nothing differs. Without an error the object is as wanted.
+func (w *work) ensure(ctx context.Context, group *v1beta1.ChunkdbGroup, wanted client.Object) error {
 	hash := hashOf(wanted)
 	notes := maps.Clone(wanted.GetAnnotations())
 	if notes == nil {
@@ -80,27 +84,60 @@ func (w *work) ensure(ctx context.Context, group *v1beta1.ChunkdbGroup, wanted c
 	notes[writtenAnnotation] = hash
 	wanted.SetAnnotations(notes)
 
+	key := kindOf(wanted) + "/" + wanted.GetName()
+	last := w.memory.written[key]
+	lately := last.hash == hash && w.Clock.Now().Sub(last.at) < rewriteAfter
+	var from client.Reader = w.Client
+	if lately {
+		from = w.Direct // The cache can be older than the last write.
+	}
 	present := wanted.DeepCopyObject().(client.Object)
-	switch err := w.Client.Get(ctx, client.ObjectKeyFromObject(wanted), present); {
+	switch err := from.Get(ctx, client.ObjectKeyFromObject(wanted), present); {
 	case apierrors.IsNotFound(err):
-		return true, w.create(ctx, wanted)
+		return w.create(ctx, wanted)
 	case err != nil:
-		return false, failure("read", wanted, err)
+		return failure("read", wanted, err)
 	}
 	if p := w.owner(group, present); p != nil {
-		return false, p
+		return p
 	}
 	changed := present.DeepCopyObject().(client.Object)
 	overlay(changed, wanted)
 	if present.GetAnnotations()[writtenAnnotation] == hash && equality.Semantic.DeepDerivative(changed, present) {
-		return false, nil
+		return nil
 	}
-	key := kindOf(wanted) + "/" + wanted.GetName()
-	if last := w.memory.written[key]; last.hash == hash && w.Clock.Now().Sub(last.at) < rewriteAfter {
-		return false, nil
+	if lately {
+		return trouble(reasonFought, "something in the cluster changes %s right after the operator has written it; the operator tries again after %s", nameOf(wanted), rewriteAfter)
+	}
+	if err := w.Client.Update(ctx, changed); err != nil {
+		return failure("change", wanted, err)
 	}
 	w.memory.written[key] = writing{hash, w.Clock.Now()}
-	return true, failure("change", wanted, w.Client.Update(ctx, changed))
+	return nil
+}
+
+// adopt takes the StatefulSets back that have lost their owner. It returns true if it changed one.
+func (w *work) adopt(ctx context.Context, l *look) (bool, error) {
+	if l.want.Paused || l.want.Deleted || !l.seen.Lease {
+		return false, nil
+	}
+	adopted := false
+	for _, name := range slices.Sorted(maps.Keys(l.sets)) {
+		set := l.sets[name]
+		if metav1.GetControllerOf(set) != nil || !set.DeletionTimestamp.IsZero() {
+			continue
+		}
+		if p := w.owner(l.group, set); p != nil {
+			return adopted, p
+		}
+		set = set.DeepCopy()
+		set.OwnerReferences = append(set.OwnerReferences, objects.OwnerReference(l.group))
+		if err := w.Client.Update(ctx, set); err != nil {
+			return adopted, failure("adopt", set, err)
+		}
+		adopted = true
+	}
+	return adopted, nil
 }
 
 // overlay puts the part of an object that the operator decides over the present one.
@@ -116,6 +153,9 @@ func overlay(present, wanted client.Object) {
 	maps.Copy(notes, wanted.GetAnnotations())
 	present.SetLabels(labels)
 	present.SetAnnotations(notes)
+	if metav1.GetControllerOf(present) == nil && len(wanted.GetOwnerReferences()) > 0 {
+		present.SetOwnerReferences(append(present.GetOwnerReferences(), wanted.GetOwnerReferences()...))
+	}
 	switch p := present.(type) {
 	case *corev1.Service:
 		spec := wanted.(*corev1.Service).Spec

@@ -10,6 +10,9 @@ import (
 	"github.com/chunkdb/chunkdb-kubernetes/api/v1beta1"
 )
 
+// CertificateKind is the kind of cert-manager.
+var CertificateKind = schema.GroupVersionKind{Group: "cert-manager.io", Version: "v1", Kind: "Certificate"}
+
 // PodMonitorKind is the kind of the Prometheus operator.
 var PodMonitorKind = schema.GroupVersionKind{Group: "monitoring.coreos.com", Version: "v1", Kind: "PodMonitor"}
 

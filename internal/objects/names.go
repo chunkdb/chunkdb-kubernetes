@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"strings"
 
+	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/util/intstr"
 
 	"github.com/chunkdb/chunkdb-kubernetes/api/v1beta1"
@@ -39,6 +40,16 @@ func TLSSecret(group *v1beta1.ChunkdbGroup) string {
 		return group.Spec.TLS.SecretName
 	}
 	return group.Name + "-tls"
+}
+
+// MountedTLSSecret is the name of the Secret with the certificate that the pods of a template use.
+func MountedTLSSecret(template corev1.PodSpec) string {
+	for _, volume := range template.Volumes {
+		if volume.Name == "chunkdb-tls" && volume.Secret != nil {
+			return volume.Secret.SecretName
+		}
+	}
+	return ""
 }
 
 // host is the name of the pod of a member inside the cluster.

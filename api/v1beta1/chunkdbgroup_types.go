@@ -498,6 +498,8 @@ const (
 	ConditionProgressing = "Progressing"
 	// ConditionBackupRecent is true while the newest backup is as young as the schedule asks.
 	ConditionBackupRecent = "BackupRecent"
+	// ConditionCertificateValid is false if the certificate of the servers ends soon, or if something is wrong with it.
+	ConditionCertificateValid = "CertificateValid"
 	// ConditionNeedsDecision is true while the operator waits for a person.
 	ConditionNeedsDecision = "NeedsDecision"
 )
@@ -585,7 +587,7 @@ type MemberStatus struct {
 	Voter bool `json:"voter,omitempty"`
 	// +optional
 	Endpoint string `json:"endpoint,omitempty"`
-	// Role as the server reports it.
+	// Role as the server reports it, or "left" after the member has left the group. Its volume stays for seven days then.
 	// +optional
 	Role string `json:"role,omitempty"`
 	// +optional

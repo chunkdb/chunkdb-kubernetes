@@ -32,6 +32,10 @@ var actions = map[plan.StepKind]action{
 	plan.StepCreateUsers:     createUsers,
 	plan.StepOpenServices:    openServices,
 	plan.StepAddMember:       changeMembers,
+	plan.StepRemoveMember:    changeMembers,
+	plan.StepReplaceMember:   changeMembers,
+	plan.StepTransfer:        changeMembers,
+	plan.StepDeletePod:       deletePod,
 	plan.StepStopSet:         stopSet,
 	plan.StepDeleteSet:       deleteSet,
 	plan.StepDeleteClaim:     deleteClaim,
@@ -40,22 +44,15 @@ var actions = map[plan.StepKind]action{
 
 // operations has every operation whose steps are all built. The operator does not begin another one, because it would
 // stop in the middle.
-var operations = map[plan.OperationKind]bool{}
+var operations = map[plan.OperationKind]bool{plan.OperationGrow: true, plan.OperationShrink: true, plan.OperationReplace: true}
 
 // unbuilt says for people what a step does that has no action yet.
 var unbuilt = map[plan.StepKind]string{
-	plan.StepResizeClaim:   "raise the size of a volume",
-	plan.StepRunRestore:    "restore a backup",
-	plan.StepDeletePod:     "restart a member",
-	plan.StepTransfer:      "hand over the leadership",
-	plan.StepRemoveMember:  "remove a member",
-	plan.StepReplaceMember: "replace a member",
+	plan.StepResizeClaim: "raise the size of a volume",
+	plan.StepRunRestore:  "restore a backup",
 }
 
 var unbuiltOperations = map[plan.OperationKind]string{
-	plan.OperationGrow:    "add a member to a complete group",
-	plan.OperationShrink:  "remove a member",
-	plan.OperationReplace: "replace a member",
 	plan.OperationRestart: "restart or upgrade a member",
 }
 
@@ -177,11 +174,20 @@ func deleteSet(ctx context.Context, w *work, l *look, s plan.Step) error {
 	return w.delete(ctx, set)
 }
 
+// deletePod lets the StatefulSet start a member with its present template. Only a kubelet ends the pod, so it stays
+// while its node does not report. The operator never forces it, because the server may still run.
+func deletePod(ctx context.Context, w *work, l *look, s plan.Step) error {
+	pod := l.pods[s.Member]
+	if pod == nil || string(pod.UID) != s.UID {
+		return errStale
+	}
+	return w.delete(ctx, pod)
+}
+
 func setBudget(ctx context.Context, w *work, l *look, s plan.Step) error {
 	wanted := objects.DisruptionBudget(l.group, s.MinAvailable)
 	if wanted != nil {
-		_, err := w.ensure(ctx, l.group, wanted)
-		return err
+		return w.ensure(ctx, l.group, wanted)
 	}
 	budget := &policyv1.PodDisruptionBudget{}
 	if err := w.Direct.Get(ctx, w.key, budget); err != nil {
@@ -195,7 +201,7 @@ func setBudget(ctx context.Context, w *work, l *look, s plan.Step) error {
 
 func openServices(ctx context.Context, w *work, l *look, _ plan.Step) error {
 	for _, service := range objects.Services(l.group) {
-		if _, err := w.ensure(ctx, l.group, service); err != nil {
+		if err := w.ensure(ctx, l.group, service); err != nil {
 			return err
 		}
 	}
@@ -205,6 +211,22 @@ func openServices(ctx context.Context, w *work, l *look, _ plan.Step) error {
 func createUsers(ctx context.Context, w *work, l *look, s plan.Step) error {
 	leader, ok := l.readings[s.Leader]
 	if !ok {
+		return errStale
+	}
+	if l.shared.passwords[objects.AdminLogin] == "" {
+		name := objects.LoginSecretName(l.group, objects.AdminLogin)
+		if l.group.Spec.AdminSecretName != "" {
+			return ask(reasonSecretMissing, "the Secret %s with the password of the user %s does not exist", name, objects.AdminLogin.User)
+		}
+		// Nobody has used the first one yet.
+		w.memory.shared = nil
+		text, err := w.secretText()
+		if err != nil {
+			return err
+		}
+		if err := w.create(ctx, objects.LoginSecret(l.group, objects.AdminLogin, text)); err != nil {
+			return err
+		}
 		return errStale
 	}
 	return w.settle(s, w.memory.servers.CreateUsers(ctx, leader, l.shared.userPasswords()))
